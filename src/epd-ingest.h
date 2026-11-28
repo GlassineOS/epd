@@ -1,24 +1,22 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright GlassineOS contributors */
-/* epd-ingest — , pass A: sway's frames (dma-bufs from a GLES sway,
- * turned into panel grey on the GPU.
+/* epd-ingest — sway's frames (dma-bufs from a GLES sway) into panel grey,
+ * by the CPU through each buffer's mapping (epd_ingest_frame_cpu), and
+ * dizzy on the GPU.
  *
- * The CPU convert (glassine-epdd-desktop wl_rect, epd-grey.h: XRGB -> the grey value q
- * (luma or luminance) -> gamma LUT, rotated into the panel-order grey image)
- * as a fragment shader with the same integer math, so the result is
- * byte-identical. The grey goes into an RGBA8
- * texture of 4 panel pixels per texel; for now only the damaged part is read
- * back (glReadPixels: the sampled path, never a write-combined CPU mapping)
- * into the caller's grey image, and today's CPU chain goes on from there.
+ * The convert is glassine-epdd-desktop's (wl_rect, epd-grey.h: XRGB -> the
+ * grey value q (luma or luminance) -> gamma LUT, rotated into the
+ * panel-order grey image; R8 frames, sway's grey output: the LUT only).
  *
- * Its own EGL display (platform device, the render node) and context, used
- * from one thread (glassine-epdd-desktop's main loop): independent of epd-gpu (the drive
- * frames in the stream thread, a surfaceless display that it may terminate).
- * A frame that does not finish within the timeout marks the context dead: from
- * then on every call fails and nothing of it is freed (freeing waits on the
- * dead fences, uninterruptibly: ) -- until epd_ingest_revive finds that
- * fence signaled after all (the GPU was slow, not hung: a 952 ms
- * frame under the first A2 grey mode left ingest on the CPU for good). */
+ * Its own EGL display (platform device, the render node) and context, for
+ * the GPU dizzy, used from one thread (glassine-epdd-desktop's main loop):
+ * independent of epd-gpu (the drive frames in the stream thread, a
+ * surfaceless display that it may terminate). A dizzy job that does not
+ * finish within the timeout marks the context dead: from then on every GL
+ * call fails and nothing of it is freed (freeing waits on the dead fences,
+ * uninterruptibly) -- until epd_ingest_revive finds that fence signaled
+ * after all (the GPU was slow, not hung). The CPU frames need no GL and
+ * work with a dead context. */
 #ifndef EPD_INGEST_H
 #define EPD_INGEST_H
 #include <stdint.h>
@@ -34,8 +32,8 @@ epd_ingest *epd_ingest_open(int pw, int ph, const uint8_t lut[256]);
 void epd_ingest_close(epd_ingest *g);
 const char *epd_ingest_renderer(epd_ingest *g);
 int epd_ingest_dead(const epd_ingest *g);
-/* dead by a timeout whose fence has signaled since: alive again (1; the
- * mirror's tiles all invalid), else 0. Never blocks; the ingest's thread */
+/* dead by a timeout whose fence has signaled since: alive again (1), else
+ * 0. Never blocks; the ingest's thread */
 int epd_ingest_revive(epd_ingest *g);
 /* the XRGB frames' gamma LUT (indexed by q), and their q: lum = luminance,
  * 0 = luma (the default; epd-grey.h). The LUT must match the mode */
@@ -44,29 +42,22 @@ void epd_ingest_mode(epd_ingest *g, int lum);
 /* the R8 frames' LUT (sway's grey output: q by the formula sway announced);
  * open sets it to lut */
 void epd_ingest_lut8(epd_ingest *g, const uint8_t lut[256]);
-/* a single-plane dma-buf of w x h (portrait: w = ph, h = pw); fourcc
- * XRGB8888/ARGB8888, modifier (DRM_FORMAT_MOD_INVALID: implicit). A handle
- * >= 0, or -1 */
+/* a single-plane dma-buf of w x h (portrait: w = ph, h = pw; R8: panel
+ * order, w = pw, h = ph); fourcc XRGB8888/ARGB8888/R8, a linear modifier
+ * (DRM_FORMAT_MOD_LINEAR, or DRM_FORMAT_MOD_INVALID: implicit; any other is
+ * refused). A handle >= 0, or -1 */
 int epd_ingest_import(epd_ingest *g, int fd, int w, int h, int stride, int offset, uint32_t fourcc, uint64_t modifier);
 void epd_ingest_drop(epd_ingest *g, int buf);
-/* rects of buffer buf (clipped to it) into grey (pw x ph, panel order: buffer
- * pixel (x, y) -> grey[x * pw + pw - 1 - y]); columns are widened to multiples
- * of 4 (the same frame's pixels: harmless). 0, or -1: not done (dead, or the GPU
- * did not finish within timeout_ms: then dead) */
-int epd_ingest_frame(epd_ingest *g, int buf, const epd_ingest_rect *r, int n, uint8_t *grey, int timeout_ms);
-/* the same, with where the time went (seconds; t may be NULL): gpu = the draw
- * calls until their fence signalled (our shader, plus whatever the GPU's one
- * ring ran before it, plus any wait for the buffer's producer the caller did
- * not do first), read = glReadPixels */
-typedef struct { double gpu, read, sync; } epd_ingest_times;
-int epd_ingest_frame_t(epd_ingest *g, int buf, const epd_ingest_rect *r, int n, uint8_t *grey, int timeout_ms,
-                       epd_ingest_times *t);
-/* the same frame by the CPU (no GPU job): buffer buf's mapping
- * (epd_ingest_map: mmap of the import's own dup of the fd, at the first call,
- * until drop), read under DMA_BUF_IOCTL_SYNC START|READ .. END|READ, the same
- * bytes as epd_ingest_frame_t into grey (widened columns too; the rects
- * epd_ingest_stale). t: sync = the START ioctl (the producer's fences), read
- * = the convert, gpu 0. Needs no GL (a dead context too). 0, or -1: no mapping */
+/* where a CPU frame's time went (seconds): sync = the START ioctl (the
+ * producer's fences), read = the convert */
+typedef struct { double read, sync; } epd_ingest_times;
+/* rects of buffer buf (clipped to it) into grey (pw x ph, panel order:
+ * buffer pixel (x, y) -> grey[x * pw + pw - 1 - y]); columns are widened to
+ * multiples of 4 (the same frame's pixels: harmless). Through buffer buf's
+ * mapping (epd_ingest_map: mmap of the import's own dup of the fd, at the
+ * first call, until drop), read under DMA_BUF_IOCTL_SYNC START|READ ..
+ * END|READ. t may be NULL. Needs no GL (a dead context too). 0, or -1: no
+ * mapping */
 int epd_ingest_frame_cpu(epd_ingest *g, int buf, const epd_ingest_rect *r, int n, uint8_t *grey, epd_ingest_times *t);
 /* (epd-ingest-cpu.h): how epd_ingest_frame_cpu
  * converts; all three off = 's code path, unchanged. Read at every CPU
@@ -116,31 +107,13 @@ int epd_ingest_dizzy_submit(epd_ingest *g, const uint8_t *grey, int gs, int x0, 
 int epd_ingest_dizzy_collect(epd_ingest *g, uint8_t *out, int os, int timeout_ms);
 int epd_ingest_dizzy(epd_ingest *g, const uint8_t *grey, int gs, int x0, int y0, int w, int h, const uint8_t lv[256],
                      uint8_t *out, int os, int timeout_ms);
-/* Two forms : EPD_GDZ_BLOCK (the default of the GPU
- * path: epd-dizzy.h's block dizzy, no shared memory, no barriers, =
- * epd_dizzy_block over the rect with the default tables, NOT the layered
- * form's dots) and EPD_GDZ_LAYERED (the shader above, = epd_dizzy).
- * epd_ingest_dizzy_form sets it (a bad value: returns the current one). The
- * _v calls take `view`: grey is a view of this ingest's output (the caller's
- * grey image the frames fill); where the rect was drawn by the GPU since
- * the caller last wrote it (epd_ingest_stale), the block form reads the
- * output texture itself and skips the upload (epd_ingest_dizzy_src: 1 when
- * the last job did). Tests: GLASSINE_GDZ_FORM=layered|block, and _seed puts a grey
- * image into the output as if drawn (x0, w multiples of 4) */
+/* Two forms: EPD_GDZ_BLOCK (the default of the GPU path: epd-dizzy.h's
+ * block dizzy, no shared memory, no barriers, = epd_dizzy_block over the
+ * rect with the default tables, NOT the layered form's dots) and
+ * EPD_GDZ_LAYERED (the shader above, = epd_dizzy). epd_ingest_dizzy_form
+ * sets it (a bad value: returns the current one). Tests:
+ * GLASSINE_GDZ_FORM=layered|block */
 enum { EPD_GDZ_BLOCK, EPD_GDZ_LAYERED };
 int epd_ingest_dizzy_form(epd_ingest *g, int form);
-int epd_ingest_dizzy_submit_v(epd_ingest *g, const uint8_t *grey, int gs, int x0, int y0, int w, int h, const uint8_t lv[256], int view);
-int epd_ingest_dizzy_v(epd_ingest *g, const uint8_t *grey, int gs, int x0, int y0, int w, int h, const uint8_t lv[256],
-                       uint8_t *out, int os, int timeout_ms, int view);
-int epd_ingest_dizzy_src(const epd_ingest *g);
-int epd_ingest_dizzy_seed(epd_ingest *g, const uint8_t *grey, int gs, int x0, int y0, int w, int h);
-/* diagnostics: the greys of a rect (x0, w multiples of 4) as the block shader
- * fetches them from the output (how 0: a compute program with its tx), or as
- * glReadPixels reads the output (how 1); into grey, gs apart */
-int epd_ingest_dizzy_peek(epd_ingest *g, int x0, int y0, int w, int h, uint8_t *grey, int gs, int how);
-
-/* the caller wrote its grey image itself (buffer rect r, as epd_ingest_frame):
- * the block dizzy no longer reads the GPU's output there */
-void epd_ingest_stale(epd_ingest *g, epd_ingest_rect r);
 
 #endif
