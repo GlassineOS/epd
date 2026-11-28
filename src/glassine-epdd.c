@@ -174,7 +174,7 @@ static void frame(epd_stream *s, int c, const struct glassine_epd_msg *m)
             epd_rect r = { x0, y0, x1 - x0 + 1, y1 - y0 + 1 };
             int page = (long)r.w * r.h * 2 > (long)W * H;
             if (page) r = (epd_rect){ 0, 0, W, H };
-            epd_stream_submit(s, r, EPD_GC16, page, grey + (size_t)r.y * W + r.x, W);
+            epd_stream_submit(s, r, EPD_GC16, page, grey, W);    /* (grey in panel coordinates, as epd_submit reads it) */
         }
     }
     send(c, &done, sizeof done, MSG_NOSIGNAL);
@@ -217,7 +217,7 @@ static void sleep_panel(epd_stream *s)
             if (y > y1) y1 = y;
         }
     epd_rect r = { x0, y0, x1 - x0 + 1, y1 - y0 + 1 };
-    epd_stream_submit(s, r, EPD_GC16, 0, grey + (size_t)r.y * W + r.x, W);
+    epd_stream_submit(s, r, EPD_GC16, 0, grey, W);
     epd_stream_wait_idle(s);
     /* only a light that is on is switched off and remembered: a client that
      * dims the light itself (TWRP sets 0 before it blanks) keeps that job, and
