@@ -709,7 +709,8 @@ static int stagger_suite(const char *wbf)
         if (getenv("STAG_STRIPE")) epd_stream_stag_stripe = atoi(getenv("STAG_STRIPE"));
         if (getenv("STAG_VERBOSE")) epd_stream_verbose = 1;
     }
-    epd_stream *s = hopen(wbf, 1);
+    int direct = getenv("STAG_DIRECT") != NULL;    /* (handoff=lock: the submitter's takes are marked, placed at the next upload) */
+    epd_stream *s = hopen(wbf, !direct);
     if (epd_stream_gpu_dead(s)) { fprintf(stderr, "epd-stream host: stagger: no GPU drive frames (skipped)\n"); epd_stream_close(s); return 0; }
     hfill((epd_rect){ 1800, 1380, 40, 20 }, 0);     /* (the link up first: before it the inbox's steps arrive at once) */
     epd_stream_submit(s, (epd_rect){ 1800, 1380, 40, 20 }, EPD_DU, 0);
@@ -756,14 +757,17 @@ static int stagger_suite(const char *wbf)
     for (size_t i = 0; i < sizeof lv; i++) nw += lv[i] != 30;
     fprintf(stderr, "epd-stream host: stagger (lanes): %llu runs (%llu exits), %llu steps, %llu frames; check %llu frames (%llu bad, %llu px), "
             "state bad %llu, self %llu (%llu bad); lanes: %llu arms, acks after %llu frames in all, %llu late, syncs %.2f ms; "
-            "ends quiet %llu other %llu; pool: %llu arms, %llu run-end passes; %ld pixels not white, %.1f s\n",
+            "ends quiet %llu other %llu; pool: %llu arms, %llu run-end passes; lines: %llu left wanting, %llu took WANT at a takeover, %llu WANT boxes; "
+            "%ld pixels not white, %s, %.1f s\n",
             (unsigned long long)st.stag_entries, (unsigned long long)st.stag_exits, (unsigned long long)st.stag_subs,
             (unsigned long long)st.stag_frames, (unsigned long long)st.stag_chk_frames, (unsigned long long)st.stag_chk_frames_bad,
             (unsigned long long)st.stag_chk_px_bad, (unsigned long long)st.stag_chk_state_bad, (unsigned long long)st.stag_chk_self,
             (unsigned long long)st.stag_chk_self_bad,
             (unsigned long long)st.stag_lane_arms, (unsigned long long)st.stag_lane_ack_frames, (unsigned long long)st.stag_lane_ack_late,
             st.stag_lane_sync_ms_sum, (unsigned long long)st.stag_end_quiet, (unsigned long long)st.stag_end_other,
-            (unsigned long long)st.stag_lane_par, (unsigned long long)st.stag_lane_xpar, nw, hnow() - t0);
+            (unsigned long long)st.stag_lane_par, (unsigned long long)st.stag_lane_xpar,
+            (unsigned long long)st.stag_lane_wait, (unsigned long long)st.stag_take_want, (unsigned long long)st.stag_want_boxes,
+            nw, direct ? "direct path" : "inbox", hnow() - t0);
     CHECK(st.stag_entries >= 2 && st.stag_exits == st.stag_entries, "stagger: %llu runs, %llu exits", (unsigned long long)st.stag_entries,
           (unsigned long long)st.stag_exits);
     CHECK(st.stag_chk_frames > 0 && !st.stag_chk_frames_bad && !st.stag_chk_state_bad && !st.stag_chk_self_bad,

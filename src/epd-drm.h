@@ -63,6 +63,10 @@ typedef struct {
      * all acks, the runs' dma-buf sync time (ms, summed) */
     uint64_t stag_warms, stag_warm_px, stag_first;
     uint64_t stag_lane_owed;                /* fit: lane pixels owed to a GC16 (a grey of the plane) */
+    /* the line map: lines left with WANT at a place (an owed or standing grey,
+     * busy, evicting), lines that took WANT at a takeover (a lane target not
+     * reached), WANT boxes given to the engine at a run's end */
+    uint64_t stag_lane_wait, stag_take_want, stag_want_boxes;
     uint64_t stag_lane_arms, stag_lane_ack_frames, stag_lane_ack_late, stag_lane_dskip, stag_lane_finarmed, stag_lane_par;
     /* ... run ends' evicts / takeovers on the pool, the evicts' time (ms) */
     uint64_t stag_lane_xpar, stag_evicts;
