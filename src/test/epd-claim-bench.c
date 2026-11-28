@@ -229,7 +229,6 @@ static void claim_banded(epd_engine *e, epd_claim_plan *pl, epd_claim_out *out)
 {
     double t0 = tnow();
     const int W = pl->r.w;
-    if (!pl->tg) pl->tg = pend_tg(e, pl->pend);
     memset(out, 0, sizeof *out);
     for (int c = 0; c < EPD_LUT_CUTS; c++) out->mslot[c] = pl->mown[c] ? pl->mown[c] - 1 : -1;
     for (int k = 0; k < EPD_CL_OWNERS; k++) { out->x0[k] = INT32_MAX; out->y0[k] = out->x1[k] = out->y1[k] = -1; }
@@ -314,7 +313,7 @@ static void job_pk(int i, int n)
 static void claim_packed(epd_engine *e, epd_claim_plan *pl, epd_claim_out *out)
 {
     double t0 = tnow();
-    epd_claim_prep(e, pl, &PJ);
+    epd_claim_prep(pl, &PJ);
     J.e = e; ppl = pl;
     int n = nthr > pl->r.h ? pl->r.h : nthr;
     if (n < 1) n = 1;
@@ -502,7 +501,6 @@ static void rect_copy(epd_engine *e, epd_rect r, uint8_t **to, int save)
 static int hook_pixels(void *ctx, epd_engine *e, epd_claim_plan *pl, epd_claim_out *out)
 {
     (void)ctx;
-    if (!pl->tg) pl->tg = pend_tg(e, pl->pend);
     epd_rect r = pl->r;
     C[cur_sc].claims++;
     C[cur_sc].px += (unsigned long)r.w * r.h;
@@ -578,10 +576,9 @@ static void s8_prof_pk(epd_engine *e, epd_claim_plan *pl, epd_claim_out *out)
 {
     epd_pk *k = e->pk;
     double t0 = tnow();
-    if (!pl->tg) pl->tg = pend_tg(e, pl->pend);
     uint16_t *w0 = k->W + (size_t)pl->r.y * EPD_PK_S + pl->r.x;
     epd_pk_w_begin(e);
-    epd_claim_prep(e, pl, &cl_j);
+    epd_claim_prep(pl, &cl_j);
     double t1 = tnow();
     s8_inner = pk_band_init(pl, &cl_j, &cl_b[0]);
     double t2 = tnow();
@@ -601,7 +598,6 @@ static void s8_prof_pk(epd_engine *e, epd_claim_plan *pl, epd_claim_out *out)
 static int hook_s8(void *ctx, epd_engine *e, epd_claim_plan *pl, epd_claim_out *out)
 {
     (void)ctx;
-    if (!pl->tg) pl->tg = pend_tg(e, pl->pend);
     epd_rect r = pl->r;
     C[cur_sc].claims++;
     C[cur_sc].px += (unsigned long)r.w * r.h;
@@ -672,7 +668,6 @@ static int hook_finish(void *ctx, epd_engine *e, uint64_t fin)
 static int hook_prof(void *ctx, epd_engine *e, epd_claim_plan *pl, epd_claim_out *out)
 {
     (void)ctx;
-    if (!pl->tg) pl->tg = pend_tg(e, pl->pend);
     C[cur_sc].claims++;
     C[cur_sc].px += (unsigned long)pl->r.w * pl->r.h;
     if (pl->lazy) { C[cur_sc].lazy++; epd_claim_pixels(e, pl, out); return 0; }

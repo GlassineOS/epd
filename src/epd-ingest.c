@@ -118,30 +118,6 @@ struct epd_ingest {
     int dead;
     GLsync dead_f;                      /* the fence a timeout abandoned (epd_ingest_revive) */
     char name[128];
-    /* stage 5 (epd_ingest_mirror). valid: per TILE x TILE panel
-     * tile, 1 = the target above (out) equals the caller's grey image there
-     * (a frame of ours covered it whole since the caller last wrote it) */
-    int ttw, tth;
-    uint8_t *valid;
-    int mir;                            /* the mirror is on (gsh = shadow) */
-    GLuint gsh[2], fgsh[2];             /* the mirror (RGBA8 like out) + the commit pass's scratch */
-    GLuint pcommit, pmake;
-    GLint uc_box, uc_how, uc_all;
-    GLuint dtex;                        /* the dither's thresholds (epd-dither.h, 64 x 64 R8UI, unit 5) */
-    int dpat, dpat_up;                  /* the pattern asked for / in dtex (-1: none yet) */
-    int nfence;                         /* EGL_ANDROID_native_fence_sync (else the producer waits) */
-    PFNEGLCREATESYNCKHRPROC eglCreateSyncKHR;
-    PFNEGLDESTROYSYNCKHRPROC eglDestroySyncKHR;
-    PFNEGLDUPNATIVEFENCEFDANDROIDPROC eglDupNativeFenceFDANDROID;
-    struct layer {
-        GLuint tex, fbo;
-        EGLImageKHR img;
-        epd_gt_buf b;                   /* its dma-buf (exported) */
-        int fence;                      /* sync_file of the last draw, -1 none */
-        int used;                       /* a handle out (lmu) */
-    } lay[EPD_GT_MAX];
-    int nlay;
-    pthread_mutex_t lmu;                /* lay[].used, .fence: the engine releases from its thread */
     struct gdz {                        /* dizzy on the GPU (epd_ingest_dizzy): 0 = not tried, 1 = up, -1 = none */
         int st;
         PFNGLDISPATCHCOMPUTEPROC glDispatchCompute;
@@ -182,9 +158,7 @@ struct epd_ingest {
      * (epd_ingest_stale): drawn[row * tw + texel]; the block dizzy reads out
      * where its rect is all drawn (no upload) */
     uint8_t *drawn;
-    epd_gt_provider pv;
 };
-#define TILE 32
 
 #ifndef EGL_PLATFORM_DEVICE_EXT
 #define EGL_PLATFORM_DEVICE_EXT 0x313F
@@ -385,11 +359,7 @@ epd_ingest *epd_ingest_open(int pw, int ph, const uint8_t lut[256])
     if (!g) return NULL;
     g->pw = pw; g->ph = ph; g->tw = pw / 4;
     g->hfd = -1;
-    g->ttw = (pw + TILE - 1) / TILE; g->tth = (ph + TILE - 1) / TILE;
-    pthread_mutex_init(&g->lmu, NULL);
-    for (int i = 0; i < EPD_GT_MAX; i++) g->lay[i].fence = -1;
-    if (!(g->valid = calloc((size_t)g->ttw * g->tth, 1))) { free(g); return NULL; }
-    if (!(g->drawn = calloc((size_t)g->tw * ph, 1))) { free(g->valid); free(g); return NULL; }
+    if (!(g->drawn = calloc((size_t)g->tw * ph, 1))) { free(g); return NULL; }
     char node[64] = "";
     g->dpy = open_display(node, sizeof node);
     if (g->dpy == EGL_NO_DISPLAY || !eglInitialize(g->dpy, NULL, NULL)) {
@@ -403,7 +373,6 @@ epd_ingest *epd_ingest_open(int pw, int ph, const uint8_t lut[256])
         goto fail;
     }
     g->mods = has_ext(ex, "EGL_EXT_image_dma_buf_import_modifiers");
-    g->nfence = has_ext(ex, "EGL_ANDROID_native_fence_sync") && has_ext(ex, "EGL_KHR_fence_sync");
     eglBindAPI(EGL_OPENGL_ES_API);
     /* GLASSINE_EPD_INGEST_PRIO=1 or /etc/glassine/gpu-prio-ingest: a high priority context
      * (msm ring 0, beside sway and the drive frames) instead of the apps' ring 2,
@@ -510,12 +479,6 @@ void epd_ingest_close(epd_ingest *g)
             eglMakeCurrent(g->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g->ctx);
             for (int i = 0; i < MAXIMG; i++) epd_ingest_drop(g, i);
         }
-        for (int i = 0; i < g->nlay; i++) {      /* (the engine must be done with them: exit) */
-            struct layer *l = &g->lay[i];
-            if (l->img) g->eglDestroyImageKHR(g->dpy, l->img);
-            for (int k = 0; k < l->b.planes; k++) close(l->b.fd[k]);
-            if (l->fence >= 0) close(l->fence);
-        }
         if (g->himg && g->eglDestroyImageKHR) g->eglDestroyImageKHR(g->dpy, g->himg);
         eglMakeCurrent(g->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if (g->ctx != EGL_NO_CONTEXT) eglDestroyContext(g->dpy, g->ctx);
@@ -525,7 +488,6 @@ void epd_ingest_close(epd_ingest *g)
     icpu_sync_stop(&g->sy);             /* (after the drops: they flushed it) */
     icpu_pool_stop(&g->pool);
     for (int i = 0; i < ICPU_BANDS_MAX; i++) free(g->pbnc[i]);
-    free(g->valid);
     free(g->drawn);
     free(g->bounce);
     free(g->dz.bt);
@@ -552,7 +514,6 @@ int epd_ingest_revive(epd_ingest *g)
     g->glDeleteSync(g->dead_f);
     g->dead_f = NULL;
     g->dead = 0;
-    memset(g->valid, 0, (size_t)g->ttw * g->tth);         /* (the mirror: nothing trusted) */
     memset(g->drawn, 0, (size_t)g->tw * g->ph);
     while (g->glGetError() != GL_NO_ERROR) {}
     return 1;
@@ -704,20 +665,6 @@ void epd_ingest_cols(const epd_ingest *g, epd_ingest_rect r, int *c0, int *c1)
     *c0 = t0 * 4; *c1 = t1 * 4;
 }
 
-/* tiles wholly inside panel cols [c0, c1) x rows [r0, r1): out = the caller's grey */
-static void tiles_valid(epd_ingest *g, int c0, int c1, int r0, int r1)
-{
-    for (int ty = (r0 + TILE - 1) / TILE; ty < g->tth; ty++) {
-        int y0 = ty * TILE, y1 = y0 + TILE < g->ph ? y0 + TILE : g->ph;
-        if (y1 > r1 || y0 < r0) break;
-        for (int tx = (c0 + TILE - 1) / TILE; tx < g->ttw; tx++) {
-            int x0 = tx * TILE, x1 = x0 + TILE < g->pw ? x0 + TILE : g->pw;
-            if (x1 > c1) break;
-            g->valid[ty * g->ttw + tx] = 1;
-        }
-    }
-}
-
 static double ing_now(void)
 {
     struct timespec ts;
@@ -777,9 +724,8 @@ int epd_ingest_frame_t(epd_ingest *g, int buf, const epd_ingest_rect *r, int n, 
     }
     if (tm) { tm->gpu = tb - ta; tm->read = ing_now() - tb; }
     if (g->glGetError() != GL_NO_ERROR) { fprintf(stderr, "epd-ingest: GL error in a frame\n"); return -1; }
-    for (int i = 0; i < n; i++) {               /* the caller's image = out where a rect covered a tile whole */
+    for (int i = 0; i < n; i++) {               /* the caller's image = out where a rect covered it */
         if (!texels(g, r[i], &t0, &t1, &r0, &r1)) continue;
-        tiles_valid(g, t0 * 4, t1 * 4, r0, r1);
         for (int row = r0; row < r1; row++) memset(g->drawn + (size_t)row * g->tw + t0, 1, (size_t)(t1 - t0));
     }
     return 0;
@@ -1763,60 +1709,7 @@ int epd_ingest_dizzy_peek(epd_ingest *g, int x0, int y0, int w, int h, uint8_t *
     return g->glGetError() == GL_NO_ERROR ? 0 : -1;
 }
 
-/* ---- stage 5: the shadow mirror and GPU targets ----
- *
- * gsh[0] holds the caller's shadow in out's layout (RGBA8, texel (x / 4, y) =
- * panel pixels x .. x + 3 of row y). A commit pass writes its texels into
- * gsh[1], they are blitted back (a pass can't read what it writes). Units: 2
- * = out (bound at open), 3 = gsh[0], 4 = whatever is being created. */
-static const char *fs_commit =
-    "#version 300 es\n"
-    "precision highp float; precision highp int;\n"
-    "uniform sampler2D G;      /* out: the ingest's grey */\n"
-    "uniform sampler2D S;      /* gsh[0]: shadow */\n"
-    "uniform ivec4 box;        /* panel cols [x, y) x rows [z, w) */\n"
-    "uniform int how, all;     /* EPD_INGEST_C_*, commit's `all` */\n"
-    "uniform highp usampler2D T; /* the dither's thresholds: epd_dither_table()[row & 63][col & 63] */\n"
-    "out vec4 o;\n"
-    /* glassine-epdd-desktop commit: commit_bw_row (C_BW), commit_q4_row (C_Q4),
-     * commit_bw2_row (C_DITHER, C_THRESH at 127), memcpy (C_ALL); the same
-     * integer arithmetic per pixel */
-    "uint px(uint v, uint s, int row, int col) {\n"
-    "  uint hv = v >> 4;\n"
-    "  bool bw = hv == 0u || hv == 15u;\n"
-    "  if (how == 1) return ((s ^ v) >> 4) != 0u && !bw ? s : v;\n"
-    "  if (how < 2 || how > 4) return v;\n"
-    "  uint t = how == 3 ? 127u : texelFetch(T, ivec2(col & 63, row & 63), 0).r, q;\n"
-    "  if (how == 4) {\n"
-    "    uint t3 = v * 3u;\n"
-    "    uint k = uint(t3 >= 255u) + uint(t3 >= 510u) + uint(t3 >= 765u);\n"
-    "    k += uint(t3 - k * 255u > t);\n"
-    "    q = k * 85u;\n"
-    "  } else q = v > t ? 255u : 0u;\n"
-    "  return s == v && all == 0 ? s : bw ? v : q;\n"
-    "}\n"
-    "void main() {\n"
-    "  ivec2 c = ivec2(gl_FragCoord.xy);\n"
-    "  uvec4 g = uvec4(round(texelFetch(G, c, 0) * 255.0)), s = uvec4(round(texelFetch(S, c, 0) * 255.0)), r = s;\n"
-    "  bool rin = c.y >= box.z && c.y < box.w;\n"
-    "  int x = c.x * 4;\n"
-    "  if (rin && x >= box.x && x < box.y) r.r = px(g.r, s.r, c.y, x);\n"
-    "  if (rin && x + 1 >= box.x && x + 1 < box.y) r.g = px(g.g, s.g, c.y, x + 1);\n"
-    "  if (rin && x + 2 >= box.x && x + 2 < box.y) r.b = px(g.b, s.b, c.y, x + 2);\n"
-    "  if (rin && x + 3 >= box.x && x + 3 < box.y) r.a = px(g.a, s.a, c.y, x + 3);\n"
-    "  o = vec4(r) / 255.0;\n"
-    "}\n";
-/* a target: epd_target_make's levels, (grey & 0xF0) >> 3, 4 per texel */
-static const char *fs_make =
-    "#version 300 es\n"
-    "precision highp float; precision highp int;\n"
-    "uniform sampler2D S;\n"
-    "out vec4 o;\n"
-    "void main() {\n"
-    "  uvec4 s = uvec4(round(texelFetch(S, ivec2(gl_FragCoord.xy), 0) * 255.0));\n"
-    "  o = vec4((s & 240u) >> 3) / 255.0;\n"
-    "}\n";
-
+/* ---- helpers ---- */
 static GLuint link_fs(epd_ingest *g, const char *fsrc)
 {
     GLuint v = shader(g, GL_VERTEX_SHADER, vs), f = shader(g, GL_FRAGMENT_SHADER, fsrc);
@@ -1836,294 +1729,11 @@ static GLuint link_fs(epd_ingest *g, const char *fsrc)
     return p;
 }
 
-static GLuint fbo_on(epd_ingest *g, GLuint tex)
-{
-    GLuint f;
-    g->glGenFramebuffers(1, &f);
-    g->glBindFramebuffer(GL_FRAMEBUFFER, f);
-    g->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
-    GLenum st = g->glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    g->glBindFramebuffer(GL_FRAMEBUFFER, g->fbo);
-    return st == GL_FRAMEBUFFER_COMPLETE ? f : 0;
-}
-
-static GLuint rgba_tex(epd_ingest *g)
-{
-    GLuint t;
-    g->glGenTextures(1, &t);
-    g->glBindTexture(GL_TEXTURE_2D, t);
-    g->glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, g->tw, g->ph);
-    g->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    g->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    return t;
-}
-
-/* a layer: a texture of ours exported as a dma-buf (EGL_MESA_image_dma_buf_export:
- * whatever layout the driver picked; the engine's display imports it with the
- * modifier). 0 / -1 */
-static int layer_new(epd_ingest *g, struct layer *l)
-{
-    PFNEGLEXPORTDMABUFIMAGEQUERYMESAPROC eq = (void *)eglGetProcAddress("eglExportDMABUFImageQueryMESA");
-    PFNEGLEXPORTDMABUFIMAGEMESAPROC ex = (void *)eglGetProcAddress("eglExportDMABUFImageMESA");
-    if (!eq || !ex) return -1;
-    g->glActiveTexture(GL_TEXTURE4);
-    l->tex = rgba_tex(g);
-    if (!(l->fbo = fbo_on(g, l->tex))) return -1;
-    const EGLint at[] = { EGL_GL_TEXTURE_LEVEL_KHR, 0, EGL_NONE };
-    l->img = g->eglCreateImageKHR(g->dpy, g->ctx, EGL_GL_TEXTURE_2D_KHR, (EGLClientBuffer)(uintptr_t)l->tex, at);
-    if (l->img == EGL_NO_IMAGE_KHR) { l->img = NULL; return -1; }
-    int fourcc = 0, np = 0;
-    EGLuint64KHR mod = 0;
-    if (!eq(g->dpy, l->img, &fourcc, &np, &mod) || np < 1 || np > 4) return -1;
-    EGLint st[4] = { 0 }, of[4] = { 0 };
-    int fd[4] = { -1, -1, -1, -1 };
-    if (!ex(g->dpy, l->img, fd, st, of)) return -1;
-    l->b = (epd_gt_buf){ .w = g->tw, .h = g->ph, .fourcc = (uint32_t)fourcc, .modifier = mod, .planes = np };
-    for (int k = 0; k < np; k++) { l->b.fd[k] = fd[k]; l->b.pitch[k] = st[k]; l->b.offset[k] = of[k]; }
-    return 0;
-}
-
-static int pv_buf(void *ctx, int gt, epd_gt_buf *b)
-{
-    epd_ingest *g = ctx;
-    if (gt < 1 || gt > g->nlay) return -1;
-    *b = g->lay[gt - 1].b;
-    return 0;
-}
-
-static int pv_fence(void *ctx, int gt)
-{
-    epd_ingest *g = ctx;
-    if (gt < 1 || gt > g->nlay) return -1;
-    pthread_mutex_lock(&g->lmu);
-    int f = g->lay[gt - 1].fence >= 0 ? dup(g->lay[gt - 1].fence) : -1;
-    pthread_mutex_unlock(&g->lmu);
-    return f;
-}
-
-static void pv_release(void *ctx, int gt)
-{
-    epd_ingest *g = ctx;
-    if (gt < 1 || gt > g->nlay) return;
-    pthread_mutex_lock(&g->lmu);
-    g->lay[gt - 1].used = 0;
-    pthread_mutex_unlock(&g->lmu);
-}
-
-const epd_gt_provider *epd_ingest_provider(epd_ingest *g) { return g->nlay ? &g->pv : NULL; }
-
-static void restore(epd_ingest *g)                  /* the frame path's state */
-{
-    g->glUseProgram(g->prog);
-    g->glBindFramebuffer(GL_FRAMEBUFFER, g->fbo);
-    g->glViewport(0, 0, g->tw, g->ph);
-}
-
-int epd_ingest_mirror(epd_ingest *g, const uint8_t *shadow, int layers)
-{
-    if (!current(g)) return -1;
-    if (!g->pcommit) {                              /* once */
-        if (!(g->pcommit = link_fs(g, fs_commit)) || !(g->pmake = link_fs(g, fs_make))) return -1;
-        g->glActiveTexture(GL_TEXTURE5);            /* (stays bound there) */
-        g->glGenTextures(1, &g->dtex);
-        g->glBindTexture(GL_TEXTURE_2D, g->dtex);
-        g->glTexStorage2D(GL_TEXTURE_2D, 1, GL_R8UI, 64, 64);
-        g->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        g->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        g->dpat_up = -1;
-        g->glUseProgram(g->pcommit);
-        g->glUniform1i(g->glGetUniformLocation(g->pcommit, "G"), 2);
-        g->glUniform1i(g->glGetUniformLocation(g->pcommit, "S"), 3);
-        g->glUniform1i(g->glGetUniformLocation(g->pcommit, "T"), 5);
-        g->uc_box = g->glGetUniformLocation(g->pcommit, "box");
-        g->uc_how = g->glGetUniformLocation(g->pcommit, "how");
-        g->uc_all = g->glGetUniformLocation(g->pcommit, "all");
-        g->glUseProgram(g->pmake);
-        g->glUniform1i(g->glGetUniformLocation(g->pmake, "S"), 3);
-        g->glActiveTexture(GL_TEXTURE3);
-        for (int i = 1; i >= 0; i--) {              /* (gsh[0] stays bound on unit 3) */
-            g->gsh[i] = rgba_tex(g);
-            if (!(g->fgsh[i] = fbo_on(g, g->gsh[i]))) { restore(g); fprintf(stderr, "epd-ingest: mirror framebuffer incomplete\n"); return -1; }
-        }
-        g->eglCreateSyncKHR = (void *)eglGetProcAddress("eglCreateSyncKHR");
-        g->eglDestroySyncKHR = (void *)eglGetProcAddress("eglDestroySyncKHR");
-        g->eglDupNativeFenceFDANDROID = (void *)eglGetProcAddress("eglDupNativeFenceFDANDROID");
-        if (!g->eglCreateSyncKHR || !g->eglDestroySyncKHR || !g->eglDupNativeFenceFDANDROID) g->nfence = 0;
-        g->pv = (epd_gt_provider){ 0, pv_buf, pv_fence, pv_release, g };
-    }
-    if (layers > EPD_GT_MAX) layers = EPD_GT_MAX;
-    while (g->nlay < layers) {
-        struct layer *l = &g->lay[g->nlay];
-        if (layer_new(g, l)) {
-            fprintf(stderr, "epd-ingest: no exportable target layer (%d made)\n", g->nlay);
-            if (l->img) g->eglDestroyImageKHR(g->dpy, l->img);
-            *l = (struct layer){ .fence = -1 };
-            break;
-        }
-        g->nlay++;
-    }
-    g->pv.n = g->nlay;
-    restore(g);
-    while (g->glGetError() != GL_NO_ERROR) ;
-    if (!g->nlay) return -1;
-    g->mir = 1;
-    epd_ingest_mirror_upload(g, (epd_ingest_rect){ 0, 0, g->pw, g->ph }, shadow);
-    if (g->glGetError() != GL_NO_ERROR) { g->mir = 0; fprintf(stderr, "epd-ingest: GL error in the mirror setup\n"); return -1; }
-    return 0;
-}
-
-/* pr clipped to the panel and widened to whole texels: texels [*t0, *t1) x rows [*r0, *r1); 0 = empty */
-static int ptexels(const epd_ingest *g, epd_ingest_rect pr, int *t0, int *t1, int *r0, int *r1)
-{
-    int x0 = pr.x < 0 ? 0 : pr.x, y0 = pr.y < 0 ? 0 : pr.y;
-    int x1 = pr.x + pr.w > g->pw ? g->pw : pr.x + pr.w, y1 = pr.y + pr.h > g->ph ? g->ph : pr.y + pr.h;
-    if (x1 <= x0 || y1 <= y0) return 0;
-    *t0 = x0 / 4; *t1 = (x1 + 3) / 4; *r0 = y0; *r1 = y1;
-    return 1;
-}
-
-void epd_ingest_mirror_upload(epd_ingest *g, epd_ingest_rect pr, const uint8_t *shadow)
-{
-    int t0, t1, r0, r1;
-    if (!g->mir || !ptexels(g, pr, &t0, &t1, &r0, &r1) || !current(g)) return;
-    g->glActiveTexture(GL_TEXTURE3);
-    g->glBindTexture(GL_TEXTURE_2D, g->gsh[0]);
-    g->glPixelStorei(GL_UNPACK_ROW_LENGTH, g->tw);
-    g->glTexSubImage2D(GL_TEXTURE_2D, 0, t0, r0, t1 - t0, r1 - r0, GL_RGBA, GL_UNSIGNED_BYTE, shadow + (size_t)r0 * g->pw + (size_t)t0 * 4);
-    g->glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-}
-
 void epd_ingest_stale(epd_ingest *g, epd_ingest_rect r)
 {
     int x0 = r.x < 0 ? 0 : r.x, y0 = r.y < 0 ? 0 : r.y;      /* buffer rect -> panel rows x0..x1, cols pw - y1 .. pw - y0 */
     int x1 = r.x + r.w > g->ph ? g->ph : r.x + r.w, y1 = r.y + r.h > g->pw ? g->pw : r.y + r.h;
     if (x1 <= x0 || y1 <= y0) return;
     int c0 = g->pw - y1, c1 = g->pw - y0;
-    for (int ty = x0 / TILE; ty <= (x1 - 1) / TILE; ty++)
-        for (int tx = c0 / TILE; tx <= (c1 - 1) / TILE; tx++) g->valid[ty * g->ttw + tx] = 0;
     for (int row = x0; row < x1; row++) memset(g->drawn + (size_t)row * g->tw + c0 / 4, 0, (size_t)((c1 + 3) / 4 - c0 / 4));
-}
-
-void epd_ingest_dither(epd_ingest *g, int pattern) { g->dpat = pattern; }
-
-/* dtex := the table of g->dpat (glassine-epdd-desktop builds its own from the same header) */
-static void dither_up(epd_ingest *g)
-{
-    uint8_t t[64][64];
-    epd_dither_table(t, g->dpat);
-    if (g->dpat_up >= 0) g->glFinish();         /* (A509: an upload into a texture still in use can vanish) */
-    g->glActiveTexture(GL_TEXTURE5);
-    g->glBindTexture(GL_TEXTURE_2D, g->dtex);
-    g->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 64, 64, GL_RED_INTEGER, GL_UNSIGNED_BYTE, t);
-    g->dpat_up = g->dpat;
-}
-
-int epd_ingest_mirror_commit(epd_ingest *g, epd_ingest_rect pr, int all, int how)
-{
-    int t0, t1, r0, r1;
-    if (!g->mir) return -1;
-    if (!ptexels(g, pr, &t0, &t1, &r0, &r1)) return 0;
-    int c0 = pr.x < 0 ? 0 : pr.x, c1 = pr.x + pr.w > g->pw ? g->pw : pr.x + pr.w;
-    for (int ty = r0 / TILE; ty <= (r1 - 1) / TILE; ty++)
-        for (int tx = c0 / TILE; tx <= (c1 - 1) / TILE; tx++) if (!g->valid[ty * g->ttw + tx]) return -1;
-    if (!current(g)) return -1;
-    if (g->dpat_up != g->dpat) dither_up(g);
-    g->glUseProgram(g->pcommit);
-    g->glUniform4i(g->uc_box, c0, c1, r0, r1);
-    g->glUniform1i(g->uc_how, how);
-    g->glUniform1i(g->uc_all, all != 0);
-    g->glBindFramebuffer(GL_FRAMEBUFFER, g->fgsh[1]);
-    g->glViewport(0, 0, g->tw, g->ph);
-    g->glScissor(t0, r0, t1 - t0, r1 - r0);
-    g->glDrawArrays(GL_TRIANGLES, 0, 3);
-    g->glBindFramebuffer(GL_READ_FRAMEBUFFER, g->fgsh[1]);
-    g->glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g->fgsh[0]);
-    g->glBlitFramebuffer(t0, r0, t1, r1, t0, r0, t1, r1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-    restore(g);
-    return 0;
-}
-
-int epd_ingest_target(epd_ingest *g, epd_ingest_rect pr)
-{
-    int t0, t1, r0, r1;
-    if (!g->mir || !ptexels(g, pr, &t0, &t1, &r0, &r1)) return 0;
-    pthread_mutex_lock(&g->lmu);
-    int k;
-    for (k = 0; k < g->nlay && g->lay[k].used; k++) ;
-    if (k < g->nlay) g->lay[k].used = 1;
-    pthread_mutex_unlock(&g->lmu);
-    if (k == g->nlay) return 0;
-    if (!current(g)) { pv_release(g, k + 1); return 0; }
-    struct layer *l = &g->lay[k];
-    g->glUseProgram(g->pmake);
-    g->glBindFramebuffer(GL_FRAMEBUFFER, l->fbo);
-    g->glViewport(0, 0, g->tw, g->ph);
-    g->glScissor(t0, r0, t1 - t0, r1 - r0);
-    g->glDrawArrays(GL_TRIANGLES, 0, 3);
-    restore(g);
-    int fd = -1;
-    if (g->nfence) {                                /* the engine waits for it on its GPU */
-        const EGLint at[] = { EGL_SYNC_NATIVE_FENCE_FD_ANDROID, EGL_NO_NATIVE_FENCE_FD_ANDROID, EGL_NONE };
-        EGLSyncKHR s = g->eglCreateSyncKHR(g->dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, at);
-        if (s != EGL_NO_SYNC_KHR) {
-            g->glFlush();                           /* (the fence fd exists once flushed) */
-            fd = g->eglDupNativeFenceFDANDROID(g->dpy, s);
-            g->eglDestroySyncKHR(g->dpy, s);
-        }
-    }
-    if (fd < 0) {                                   /* no native fence: done before it is handed out */
-        GLsync f = g->glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-        GLenum w = f ? g->glClientWaitSync(f, GL_SYNC_FLUSH_COMMANDS_BIT, 500 * 1000000ull) : GL_WAIT_FAILED;
-        if (w == GL_TIMEOUT_EXPIRED || w == GL_WAIT_FAILED) {
-            fprintf(stderr, "epd-ingest: a target not drawn in 500 ms: ingest abandoned\n");
-            ing_abandon(g, w == GL_TIMEOUT_EXPIRED ? f : NULL);
-            pv_release(g, k + 1);
-            return 0;
-        }
-        g->glDeleteSync(f);
-    }
-    pthread_mutex_lock(&g->lmu);
-    if (l->fence >= 0) close(l->fence);
-    l->fence = fd;
-    pthread_mutex_unlock(&g->lmu);
-    if (g->glGetError() != GL_NO_ERROR) { fprintf(stderr, "epd-ingest: GL error drawing a target\n"); pv_release(g, k + 1); return 0; }
-    return k + 1;
-}
-
-/* the GPU done with what was queued, at most timeout_ms; 0 / -1 (then dead) */
-static int ing_finish(epd_ingest *g, int timeout_ms)
-{
-    GLsync f = g->glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-    GLenum w = f ? g->glClientWaitSync(f, GL_SYNC_FLUSH_COMMANDS_BIT, (GLuint64)timeout_ms * 1000000) : GL_WAIT_FAILED;
-    if (w == GL_TIMEOUT_EXPIRED || w == GL_WAIT_FAILED) { ing_abandon(g, w == GL_TIMEOUT_EXPIRED ? f : NULL); return -1; }
-    g->glDeleteSync(f);
-    return 0;
-}
-
-int epd_ingest_mirror_read(epd_ingest *g, uint8_t *out)
-{
-    if (!g->mir || !current(g) || ing_finish(g, 2000)) return -1;
-    g->glBindFramebuffer(GL_FRAMEBUFFER, g->fgsh[0]);
-    g->glReadPixels(0, 0, g->tw, g->ph, GL_RGBA, GL_UNSIGNED_BYTE, out);       /* (PACK_ROW_LENGTH = tw) */
-    restore(g);
-    return g->glGetError() == GL_NO_ERROR ? 0 : -1;
-}
-
-int epd_ingest_target_read(epd_ingest *g, int gt, epd_ingest_rect pr, uint8_t *out, int timeout_ms)
-{
-    int t0, t1, r0, r1;
-    if (gt < 1 || gt > g->nlay || !ptexels(g, pr, &t0, &t1, &r0, &r1) || !current(g) || ing_finish(g, timeout_ms)) return -1;
-    uint8_t *row = malloc((size_t)(t1 - t0) * 4);
-    if (!row) return -1;
-    int x0 = pr.x < 0 ? 0 : pr.x, w = (pr.x + pr.w > g->pw ? g->pw : pr.x + pr.w) - x0;
-    g->glBindFramebuffer(GL_FRAMEBUFFER, g->lay[gt - 1].fbo);
-    g->glPixelStorei(GL_PACK_ROW_LENGTH, 0);
-    for (int y = r0; y < r1; y++) {
-        g->glReadPixels(t0, y, t1 - t0, 1, GL_RGBA, GL_UNSIGNED_BYTE, row);
-        memcpy(out + (size_t)(y - r0) * w, row + (x0 - t0 * 4), (size_t)w);
-    }
-    g->glPixelStorei(GL_PACK_ROW_LENGTH, g->tw);
-    free(row);
-    restore(g);
-    return g->glGetError() == GL_NO_ERROR ? 0 : -1;
 }

@@ -22,7 +22,6 @@
 #ifndef EPD_INGEST_H
 #define EPD_INGEST_H
 #include <stdint.h>
-#include "epd-gtarget.h"
 #include "epd-knobs.h"        /* the knobs' declarations (epd_ingest_kernel, ...) */
 
 typedef struct epd_ingest epd_ingest;
@@ -140,37 +139,8 @@ int epd_ingest_dizzy_seed(epd_ingest *g, const uint8_t *grey, int gs, int x0, in
  * glReadPixels reads the output (how 1); into grey, gs apart */
 int epd_ingest_dizzy_peek(epd_ingest *g, int x0, int y0, int w, int h, uint8_t *grey, int gs, int how);
 
-/* ---- stage 5: the shadow mirror and GPU targets ----
- * The caller's panel image `shadow` (pw x ph, what the panel shows) kept on
- * the GPU, so update targets are drawn there instead of copied by the CPU
- * (epd-gtarget.h). The caller keeps it equal, under the lock that guards
- * shadow: a commit of grey from this ingest goes through
- * epd_ingest_mirror_commit (the same per-pixel functions as glassine-epdd-desktop's
- * commit, on the GPU from the ingest's own grey), every other write of
- * shadow through epd_ingest_mirror_upload (before the next commit or
- * target). Rects here are panel pixels: x = column, y = row (pr). */
-enum { EPD_INGEST_C_ALL, EPD_INGEST_C_BW, EPD_INGEST_C_DITHER, EPD_INGEST_C_THRESH, EPD_INGEST_C_Q4 };   /* = epd-policy.h C_* */
-/* on: the mirror := shadow (all of it), the layers allocated (once; up to
- * EPD_GT_MAX). 0, or -1 (and a message): not available */
-int epd_ingest_mirror(epd_ingest *g, const uint8_t *shadow, int layers);
-void epd_ingest_mirror_upload(epd_ingest *g, epd_ingest_rect pr, const uint8_t *shadow);
-/* glassine-epdd-desktop commit(how, all) of the grey this ingest last put into the caller's
- * grey image over pr. -1: not done (the image is not the ingest's there: the
- * CPU wrote it, epd_ingest_stale; or no mirror): upload instead */
-int epd_ingest_mirror_commit(epd_ingest *g, epd_ingest_rect pr, int all, int how);
-/* the commit's dither (C_DITHER, C_Q4): EPD_DITHER_* of epd-dither.h (default
- * blue), from the next commit; the caller's CPU commit must use the same */
-void epd_ingest_dither(epd_ingest *g, int pattern);
-/* the caller wrote its grey image itself (buffer rect r, as epd_ingest_frame) */
+/* the caller wrote its grey image itself (buffer rect r, as epd_ingest_frame):
+ * the block dizzy no longer reads the GPU's output there */
 void epd_ingest_stale(epd_ingest *g, epd_ingest_rect r);
-/* the levels ((shadow & 0xF0) >> 3) of the mirror over pr (clipped) into a
- * free layer: its handle (> 0), or 0 (none free, or no mirror). Fenced: the
- * provider's fence (or, without native fences, waited for here) */
-int epd_ingest_target(epd_ingest *g, epd_ingest_rect pr);
-const epd_gt_provider *epd_ingest_provider(epd_ingest *g);
-/* tests and check modes (wait for the GPU): the whole mirror (pw x ph), and a
- * layer's levels over pr (pr.w per row). 0 / -1 */
-int epd_ingest_mirror_read(epd_ingest *g, uint8_t *out);
-int epd_ingest_target_read(epd_ingest *g, int gt, epd_ingest_rect pr, uint8_t *out, int timeout_ms);
 
 #endif

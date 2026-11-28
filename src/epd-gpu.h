@@ -18,7 +18,6 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "epd-engine.h"
-#include "epd-gtarget.h"
 #include "epd-stagger.h"
 
 typedef struct epd_gpu epd_gpu;
@@ -81,67 +80,11 @@ int epd_gpu_error(epd_gpu *g);        /* GL error since the last call (0 = none)
  * the GPU, never through its write-combined CPU mapping) */
 void epd_gpu_read(epd_gpu *g, int target, uint32_t *words);
 
-/* the engine's per-pixel state on the GPU (gpe): level, target,
- * busy, panel model, DC record and stale kept in textures; a claim's pixel
- * pass (epd_claim_pixels) and the finish of runs done there. Taken from e at
- * open; epd_gpu_gpe_upload puts a rect of e there again. 0 / -1 */
-int epd_gpu_gpe_open(epd_gpu *g, const epd_engine *e);
-void epd_gpu_gpe_upload(epd_gpu *g, const epd_engine *e, epd_rect r);
-/* the whole state from e into new S and D textures (waits for the GPU): no
- * upload into a texture the passes have stored into (tests: the recovery
- * after a difference). 0 / -1 */
-int epd_gpu_gpe_reseed(epd_gpu *g, const epd_engine *e);
-/* the pixel pass of plan pl; out as epd_claim_pixels (a lazy plan first gets
- * its slots from a probe pass: epd_claim_take_slots). Waits for the GPU, at
- * most timeout_ms (-2: hung, see epd_gpu_finish). -1: not done */
-int epd_gpu_gpe_claim(epd_gpu *g, const epd_engine *e, epd_claim_plan *pl, epd_claim_out *out, int timeout_ms);
-/* the same in two (the deferred claims, epd_set_defer): submit dispatches
- * the passes with a fence and returns (a lazy plan's probe still waits);
- * collect waits for them, at most timeout_ms (0: only looks, 1 = not done
- * yet), and gives the report (-2 hung, -1 failed). One claim at a time;
- * cancel forgets one never to be collected (the GPU dropped) */
-int epd_gpu_gpe_submit(epd_gpu *g, const epd_engine *e, epd_claim_plan *pl, int timeout_ms);
-int epd_gpu_gpe_collect(epd_gpu *g, epd_claim_out *out, int timeout_ms);
-void epd_gpu_gpe_cancel(epd_gpu *g);
-/* the runs in slots (bit s = run[s], their rects in e) finish: their pixels
- * reach their target */
-void epd_gpu_gpe_finish(epd_gpu *g, const epd_engine *e, uint64_t slots);
-/* epd_pend_query of pending p on the GPU's state (waits; -2 hung) */
-int epd_gpu_gpe_query(epd_gpu *g, const epd_pend *p, uint64_t *mask, int *nonbw, int timeout_ms);
-/* drive frames (epd_gpu_render) from the engine state directly: no
- * epd_gpu_state packs needed (1), or from the packed codes (0) */
-void epd_gpu_gpe_drive(epd_gpu *g, int on);
 /* per-pass profile (tests): with epd_gpu_prof_on the GPU is finished after
- * each pass and its seconds added to epd_gpu_prof[pass] */
-enum { EPD_GPU_PROF_UPLOAD, EPD_GPU_PROF_PROBE, EPD_GPU_PROF_CLAIM, EPD_GPU_PROF_REDUCE, EPD_GPU_PROF_WAIT,
-       EPD_GPU_PROF_READ, EPD_GPU_PROF_FIN, EPD_GPU_PROF_QUERY, EPD_GPU_PROF_N };
-/* epd_gpu_gpe_debug: every gpe pass finished + GL errors printed, the limits at open */
-extern void (*epd_gpu_gpe_debug_hook)(const char *what);   /* with it: called after each finished pass */
-/* the gpe's compute shape, chosen at epd_gpu_gpe_open from the environment:
- * GLASSINE_GPE_RPT (pixels per invocation, 1..32), GLASSINE_GPE_GATOM (1: the claim and
- * query passes aggregate with global atomics, no partials + reduce),
- * GLASSINE_GPE_TEXREAD (1, default: state reads through the texture path; 0 =
- * imageLoad, which misses earlier dispatches' writes on the A509),
- * GLASSINE_GPE_PMAP (1, default: the results mapped once, GL_EXT_buffer_storage
- * where the driver has it; 0 = a map per read), GLASSINE_GPE_WY (the claim/query
- * workgroup's rows, 1..6: 32 x WY invocations, default 4; rpt * WY = the
- * rows a workgroup covers); "rpt .., .." (", wy N" when not 4, ", results
- * mapped per read" without the persistent map) */
-const char *epd_gpu_gpe_shape(const epd_gpu *g);
-int epd_gpu_gpe_selftest(epd_gpu *g);    /* the reduce pass on known partials (device check), 0 ok */
-/* epd_gpu_gpe_noatom: timing experiment: the claim's per-pixel shared atomics off (wrong results) */
+ * each stagger frame's pass and its seconds added to epd_gpu_prof[pass]
+ * (CLAIM: the compute pass, FIN: the template pass) */
+enum { EPD_GPU_PROF_CLAIM, EPD_GPU_PROF_FIN, EPD_GPU_PROF_N };
 extern double epd_gpu_prof[EPD_GPU_PROF_N];
-/* the whole state (tests; waits) */
-void epd_gpu_gpe_read(epd_gpu *g, uint8_t *level, uint8_t *target, uint8_t *busy, uint8_t *op, int16_t *dc, uint8_t *stale);
-/* stage 5: update targets drawn on another display (epd-ingest's
- * layers, epd-gtarget.h): every layer imported now; from then on a claim or
- * query of a pending with a GPU target (gt) copies it from its layer into T
- * on the GPU (after the producer's fence) instead of uploading. NULL: off.
- * 0, or -1 (an import failed: off) */
-int epd_gpu_gpe_provider(epd_gpu *g, const epd_gt_provider *pv);
-/* a GPU target's levels over r into out (r.w per row; the CPU's fallback),
- * read through the GPU. 0, -1 failed, -2 the GPU did not finish in timeout_ms */
-int epd_gpu_gpe_target_read(epd_gpu *g, int gt, epd_rect r, uint8_t *out, int timeout_ms);
 /* Staggered cut steps (epd-stagger.h) on the GPU: the state in textures, one
  * compute pass per frame (one invocation per wire word) + the drive shader's
  * template pass; bit-exact with epd_stag_rows. open: GLES 3.1 (0 / -1);

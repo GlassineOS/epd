@@ -92,9 +92,6 @@ void epd_stream_set_hv(epd_stream *s, int hv) { (void)s; (void)hv; }
 int epd_stream_levels_lost(epd_stream *s) { (void)s; return 0; }
 int epd_stream_gpu_dead(epd_stream *s) { (void)s; return 0; }
 void epd_stream_set_rt_umin(epd_stream *s, int v) { (void)s; (void)v; }
-void epd_stream_set_gt(epd_stream *s, const struct epd_gt_provider *pv) { (void)s; (void)pv; }
-uint32_t epd_stream_submit_gt(epd_stream *s, epd_rect r, int mode, int full, int gt, const uint8_t *grey, int stride)
-{ (void)s; (void)r; (void)mode; (void)full; (void)gt; (void)grey; (void)stride; return 0; }
 void epd_stream_park(epd_stream *s, int on) { (void)s; (void)on; }
 /* drive_prof and the stagger cells : nothing to profile or shape here */
 void epd_stream_prof(epd_stream *s, int on, int every_s, const char *csv) { (void)s; (void)on; (void)every_s; (void)csv; }

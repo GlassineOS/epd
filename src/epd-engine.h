@@ -107,10 +107,6 @@ typedef struct {
      * finishing runs (their bit cleared) */
     uint64_t bmask;
     int bvalid;
-    /* stage 5: the target made on the GPU (a handle of the
-     * caller's, epd_submit_gt; 0 none). target is then NULL until the CPU
-     * needs the levels (epd_target_ops fetch: once, kept beside the handle) */
-    int gt;
     int job;                                /* its claim is out as a job (epd_set_overlap): submit leaves it alone */
 } epd_pend;
 
@@ -177,22 +173,6 @@ typedef struct {
     uint64_t flash_skipped;                 /* pixels a flash left alone (stats) */
     uint32_t tpl[EPD_WORDS];
     const struct epd_pixel_ops *px;         /* epd_set_pixel_ops */
-    const struct epd_target_ops *tops;      /* epd_set_target_ops */
-    /* epd_set_defer: the claim whose report is still to come (on), its runs
-     * started over its whole rect r (slot per owner, -1 none); px: the ops
-     * that collect it (NULL: out is the CPU's, done); nend: nrun at the end
-     * of its epd_schedule (nrun_max once exact; -1 not yet) */
-    int defer;
-    struct {
-        int on;
-        const struct epd_pixel_ops *px;
-        epd_rect r;
-        uint32_t id;
-        int slot[EPD_CL_OWNERS];
-        int nend;
-        epd_claim_out out;
-    } dfr;
-    uint64_t deferred, settle_waits;        /* claims deferred / settled with a wait (stats) */
     /* banded claims and the job (epd_set_band_ops, epd_set_overlap) */
     const struct epd_band_ops *bops;
     int overlap;
@@ -208,18 +188,15 @@ typedef struct {
     struct epd_pk *pk;                      /* packed and check: D/W/T (NULL: arrays) */
 } epd_engine;
 
-/* A claim (an update starting, epd_schedule) in three parts, so its per-pixel
- * part can run elsewhere (on the GPU, epd-gpe): the plan (run
- * slots, tables; CPU), the pixel pass over the rect (epd_claim_pixels on the
- * CPU), and the runs started from what the pass took (CPU). */
+/* A claim (an update starting, epd_schedule) in three parts: the plan (run
+ * slots, tables), the pixel pass over the rect (epd_claim_pixels, banded:
+ * epd_set_band_ops), and the runs started from what the pass took. */
 #define EPD_RUN_SLOTS (EPD_MAX_UPD - 2)     /* the last two slots: heal runs */
 #define EPD_HEAL_B (EPD_RUN_SLOTS + 1)      /* busy >= this: a heal run's pixel */
 #define EPD_MT_D 31                         /* matched cuts: DC record range of the table */
 typedef struct {
     epd_rect r;                             /* the update's rect (clipped) */
-    const uint8_t *tg;                      /* its target levels, r.w per row (NULL: only on the GPU, gt) */
-    int gt;                                 /* the pending's GPU target (epd_pend gt; 0 none) */
-    epd_pend *pend;                         /* the pending (epd_claim_pixels fetches tg from it when NULL) */
+    const uint8_t *tg;                      /* its target levels, r.w per row */
     int fm;                                 /* also drives unchanged pixels: 0 no, 1 all (full), 2 the stale ones (flash) */
     int split;                              /* A2_OR_DU: black/white -> black/white to oa, the rest to od */
     uint8_t oa, od;                         /* their busy values (slot + 1; od 0 = none) */
@@ -231,7 +208,7 @@ typedef struct {
     uint8_t mown[EPD_LUT_CUTS];
     /* lazy: fewer free slots than cuts the pass may pick: the pass takes one
      * per cut on first use (sa, sd: not those), so the cuts that occur first
-     * get them (the GPU pass can't: it takes the CPU's in that case) */
+     * get them */
     int lazy, sa, sd;
     const int8_t (*mnet)[1024];
     const uint8_t (*best)[2 * EPD_MT_D + 1];
@@ -277,29 +254,20 @@ typedef struct {
     unsigned long long px, fin_px;
 } epd_sched_times;
 extern epd_sched_times epd_sched_t;
-/* a lazy plan's matched slots, given the cuts its pixels want in the order the
- * lazy pass meets them (raster order): taken as that pass would, then the
- * plan is no longer lazy (the GPU's pass: a probe finds the order) */
-void epd_claim_take_slots(const epd_engine *e, epd_claim_plan *pl, const int *cuts, int n);
-/* The per-pixel parts done elsewhere (on the GPU). pixels: a
- * claim's pixel pass, 0 = done (else epd_claim_pixels does it); finish: the
- * runs in slots (bit s = run[s], still set) end in epd_advance, 0 = their
- * pixels are done (else the CPU does them). NULL = all on the CPU. */
+/* The per-pixel parts hooked (test/epd-claim-bench: its comparisons of the
+ * claim kernels). pixels: a claim's pixel pass, 0 = done (else
+ * epd_claim_pixels does it); finish: the runs in slots (bit s = run[s],
+ * still set) end in epd_advance, 0 = their pixels are done (else the engine
+ * does them). NULL = none. */
 typedef struct epd_pixel_ops {
     int (*pixels)(void *ctx, epd_engine *e, epd_claim_plan *pl, epd_claim_out *out);
     int (*finish)(void *ctx, epd_engine *e, uint64_t slots);
     /* for pending p: *mask = the slots < EPD_HEAL_B with pixels over p->r in
      * flight elsewhere than p's target; *nonbw = 1 if a pixel there that is
      * idle and changes (any, if p->full) is not black/white -> black/white.
-     * With pixel ops set, query is required (the CPU's arrays may be stale) */
+     * With pixel ops set, query is required */
     void (*query)(void *ctx, epd_engine *e, const epd_pend *p, uint64_t *mask, int *nonbw);
     void *ctx;
-    /* deferred claims (epd_set_defer; NULL = pixels, synchronously): submit
-     * starts plan pl's pass, 0 = started (else pixels or the CPU does it);
-     * collect gives its report into out: 0, 1 = not done yet (wait 0 only),
-     * -1 lost (the runs keep their whole rect, the counters are lost) */
-    int (*submit)(void *ctx, epd_engine *e, epd_claim_plan *pl);
-    int (*collect)(void *ctx, epd_engine *e, epd_claim_out *out, int wait);
 } epd_pixel_ops;
 /* the claim pass on the unified state's packed
  * words instead of the six arrays, per pixel
@@ -478,7 +446,7 @@ typedef struct {
     } tl;
 } epd_claim_band;
 int epd_claim_bandable(const epd_claim_plan *pl);
-void epd_claim_prep(epd_engine *e, epd_claim_plan *pl, epd_claim_job *j);
+void epd_claim_prep(epd_claim_plan *pl, epd_claim_job *j);
 void epd_claim_rows(epd_engine *e, const epd_claim_plan *pl, const epd_claim_job *j, epd_claim_band *b, int ya, int yb);
 void epd_claim_merge(const epd_claim_plan *pl, epd_claim_band *const *b, int n, epd_claim_out *out);
 /* banded claims. epd_claim_bands = N > 1:
@@ -529,37 +497,6 @@ void epd_finish_rows_packed(epd_engine *e, const epd_run *r, int own, int y0, in
 /* the query on the CPU's arrays (reference; tests) */
 void epd_pend_query(const epd_engine *e, const epd_pend *p, uint64_t *mask, int *nonbw);
 void epd_set_pixel_ops(epd_engine *e, const epd_pixel_ops *ops);
-/* deferred claims: a claim's runs start at once over its whole
- * rect (every owner the plan has a slot for) and get their exact rects (the
- * empty ones freed) and its counters when its report is there: settled at the
- * next epd_schedule (looked at, not waited for), before any decision there
- * that reads runs or free slots, and before one of its runs could end in
- * epd_advance (waited for). Drive frames are the same (a run drives only the
- * pixels it owns); epd_frames_until_free and epd_idle may see the over-
- * estimate for a frame, nrun_max and the counters come a frame later. Not
- * deferred: lazy plans, matched ones without nonblock. Without pixel ops
- * (the CPU) the pass is done at once and only its report waits (tests).
- * on = 0 settles first. */
-void epd_set_defer(epd_engine *e, int on);
-/* the deferred claim's report taken in (wait 0: only if there; 1 = still
- * waiting); 0 when none is left. Callers: before the state is read or
- * replaced elsewhere (the GPU's state brought down, the ops changed) */
-int epd_claim_settle(epd_engine *e, int wait);
-/* stage 5: targets made on the GPU (the caller's handles, > 0;
- * epd_submit_gt). release: the engine is done with one (any thread, under
- * the caller's lock); fetch: its levels over r into out (r.w per row), 0 /
- * -1 (then white is assumed: a GPU that hung, its contents lost). Only the
- * CPU's pixel paths fetch (check mode, a CPU fallback), in the thread that
- * runs epd_schedule */
-typedef struct epd_target_ops {
-    void (*release)(void *ctx, int gt);
-    int (*fetch)(void *ctx, int gt, epd_rect r, uint8_t *out);
-    void *ctx;
-} epd_target_ops;
-void epd_set_target_ops(epd_engine *e, const epd_target_ops *ops);
-/* every pending's GPU target fetched to the CPU now and its handle released
- * (before the GPU that reads them goes away) */
-void epd_pend_targets_cpu(epd_engine *e);
 
 int epd_init(epd_engine *e, const uint8_t *wbf, size_t n, int celsius);
 void epd_free(epd_engine *e);
@@ -672,7 +609,7 @@ uint8_t *epd_target_make(epd_rect *r, const uint8_t *grey, int stride);
  * for every k < n, back when all ran; epd_stream_upd_run's shape) */
 uint8_t *epd_target_make_par(epd_rect *r, const uint8_t *grey, int stride,
                              void (*run)(void *, void (*)(void *, int), void *, int), void *ctx, int parts);
-/* the targets' buffers (epd_target_make, the merges, pend_tg): blocks of
+/* the targets' buffers (epd_target_make, the merges): blocks of
  * 128 KB and more are pooled (epd_target_pool of them, 0 = off; default 4)
  * instead of mapped and unmapped per update (musl). epd_target_free takes any
  * malloc block; a pooled one may also go to free. Stats: since the last call */
@@ -680,12 +617,6 @@ uint8_t *epd_target_alloc(size_t n);
 void epd_target_free(void *p);
 void epd_target_pool_stats(unsigned long *hit, unsigned long *miss, int *kept);
 uint32_t epd_submit_target(epd_engine *e, epd_rect r, int mode, int full, uint8_t *t, const uint8_t *grey, int stride);
-/* the same with a GPU target: handle gt (epd_target_ops) holds the levels of
- * grey over r, made by the caller; the engine owns it from here (released
- * when the update is gone, also when it is dropped at once: 0). A merge or
- * absorb makes the union on the CPU from grey (as epd_submit_target) and
- * releases the handles it replaces */
-uint32_t epd_submit_gt(epd_engine *e, epd_rect r, int mode, int full, int gt, const uint8_t *grey, int stride);
 /* Start what can start. Returns the number of running updates (0 = nothing
  * to send). */
 int epd_schedule(epd_engine *e);

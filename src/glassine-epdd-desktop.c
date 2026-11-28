@@ -222,19 +222,6 @@
  * 3 or pad); default off. the old check read the scanout
  * mapping (~450 ms a frame) and so over-drove (inverted) the
  * panel: new GPU paths get dry=on runs first
- * gpe=off|on|check mainline engine, with gpu=on: the engine's per-pixel state on the
- * GPU: claims, finishes and blocked tests there, the
- * drive frames read it / the same with the CPU doing every pass too,
- * each claim compared, every 64th the whole state (a difference turns
- * it off). Reexecs (env GLASSINE_EPDD_GPE = 0 / 1 / 2 or check); default
- * off. A GPU hang with the state on it: levels assumed white + a
- * full flash
- * gtarget=off|on|check with gpe=on and sway's dma-bufs through the ingest: the
- * update targets drawn on the GPU (stage 5) from a
- * mirror of the shadow there, no CPU copy per hand-off / the same,
- * every target read back and compared with the CPU's (a
- * difference turns it off). Reexecs (env GLASSINE_EPDD_GTARGET = 0 / 1 /
- * 2 or check); default off
  * reload re-read /etc/glassine/eink.conf (also done when it changes)
  * cut=auto|N DU frame cut (0..5: 22..17 frames at
  * 24 C, 267..210 ms; ). auto (default): 5 during motion runs,
@@ -319,7 +306,7 @@
  * gold+fifo update parts): SCHED_FIFO 50 (default, today) or
  * SCHED_OTHER nice -10 (no rt_umin then); the stream thread
  * stays FIFO either way. GLASSINE_WORKER_RT; live (at the next job)
- * stagger=on|off motion runs' cut A2 steps (gpu=on, gpe=off): staggered on the
+ * stagger=on|off motion runs' cut A2 steps (gpu=on): staggered on the
  * GPU instead of stepped whole: each pixel steps
  * on its own blue-noise phase group, 1/len of the area starts a
  * step each frame, so new content shows from the next frame
@@ -797,14 +784,14 @@ static void drive_prof_apply(void)
  * live-only setting keeps, and every reexec dropped it): each
  * key=value of a ctl line is kept (the newest per key, in order), handed to the
  * new image in GLASSINE_EPDD_LIVE and applied after its first eink.conf. Not kept:
- * what reexecs or runs once by itself (gpu= gpe= gtarget= bench= src=
+ * what reexecs or runs once by itself (gpu= bench= src=
  * gpu_hang_test=, any =check) and the CSV paths. */
 #define LIVE_MAX 64
 static char live_kv[LIVE_MAX][96];
 static int live_n;
 static void live_note(const char *line)
 {
-    static const char *skip[] = { "gpu", "gpe", "gtarget", "bench", "src", "gpu_hang_test", "drive_prof_csv", "main_prof_csv" };
+    static const char *skip[] = { "gpu", "bench", "src", "gpu_hang_test", "drive_prof_csv", "main_prof_csv" };
     const char *t = line;
     while (*t) {
         while (*t == ' ' || *t == '\t' || *t == '\n') t++;
@@ -864,9 +851,21 @@ static void upd_parse(const char *cmd)
     }
 }
 
+/* knobs whose code paths were deleted: a line that still names one (an old
+ * eink.conf "@" line, a control line) is ignored, with one log line each */
+static void removed_knobs(const char *cmd)
+{
+    static const char *const gone[] = { "gpe=", "gtarget=" };
+    for (size_t i = 0; i < sizeof gone / sizeof *gone; i++)
+        for (const char *v = cmd; (v = strstr(v, gone[i])); v++)
+            if (v == cmd || !(isalnum((unsigned char)v[-1]) || v[-1] == '_'))
+                fprintf(stderr, "glassine-epdd-desktop: %.*s: removed (its code path is gone), ignored\n", (int)strcspn(v, " \t\n"), v);
+}
+
 static void apply_cmd(const char *cmd)
 {
     const char *v;
+    removed_knobs(cmd);
     /* the engine's, the drive's, the GPU's and the ingest's knobs: the list
      * (epd-knobs.h) and its parser (epd-knobs-ctl.h); the rest are the daemon's */
     epd_knobs_ctl(cmd, NULL, eng);
@@ -974,7 +973,7 @@ static void apply_cmd(const char *cmd)
         fprintf(stderr, "glassine-epdd-desktop: dizzy_still=%s\n", dizzy_still_serial ? "serial" : "layered");
     }
     if (strstr(cmd, "stagger"))
-        fprintf(stderr, "glassine-epdd-desktop: stagger=%s ctl %d%s pay %s%d cap %d k %d linger %d ms direct %s stripe %d%s%.0d%s%.0d (needs gpu=on, gpe=off; from the next motion run)\n",
+        fprintf(stderr, "glassine-epdd-desktop: stagger=%s ctl %d%s pay %s%d cap %d k %d linger %d ms direct %s stripe %d%s%.0d%s%.0d (needs gpu=on; from the next motion run)\n",
                 epd_stream_stagger ? epd_stream_stag_check ? "check" : "on" : "off", epd_stream_stag_ctl,
                 epd_stream_stag_a21 ? epd_stream_stag_ctl == 3 ? " A2/1" : " (a21 needs ctl 3)" : "",
                 epd_stream_stag_payrule ? "panel, frames " : "", epd_stream_stag_pay, epd_stream_stag_cap, epd_stream_stag_k, epd_stream_stag_linger,
@@ -1083,117 +1082,10 @@ static int ahead_due(const boxlist *pd)
     return r - (int)epd_wl_chain_pct(wl, 75, 80);
 }
 
-/* ---- stage 5: update targets drawn on the GPU (gtarget=) ----
- * The ingest keeps a mirror of `shadow` on the GPU: a commit of grey the
- * ingest made goes through epd_ingest_mirror_commit (the same per-pixel
- * functions, on the GPU), every other shadow write (X frames, the pen, the
- * sleep banner, frames the CPU converted) is marked here and uploaded before
- * the next commit or target. The engine then gets a handle (a layer drawn
- * from the mirror) instead of the CPU's copy. The ingest's GL context is the
- * main thread's: targets are taken there only (the pen thread's updates stay
- * CPU copies). gt_dirty, gt_live: buf_mu */
-static epd_ingest *ing;             /* (the dma-buf ingest, below) */
-static int gt_mode;                 /* 0 off, 1 on, 2 check */
-static int gt_live, gt_tried;       /* the mirror is up and given to the engine / set up once */
-static int gt_refused;              /* consecutive refusals by the engine (its gpe off) */
+/* the dma-buf ingest (below); its GL context is the main thread's */
+static epd_ingest *ing;
 static pthread_t main_th;
-#define GT_DIRTY 64
-static epd_ingest_rect gt_dirty[GT_DIRTY];
-static int gt_ndirty;
-static struct { unsigned long subs, cpu, chk, bad, gcommits, ucommits, ups; unsigned long long uppx; } tmt;
-
-static long rect_area(epd_ingest_rect r) { return (long)r.w * r.h; }
-
-/* a shadow write the mirror does not have (panel rect: x = column, y = row) */
-static void gt_mark(epd_ingest_rect r)
-{
-    if (!gt_live || r.w <= 0 || r.h <= 0) return;
-    if (gt_ndirty) {                /* a pen stroke: pieces next to each other, one rect */
-        epd_ingest_rect *l = &gt_dirty[gt_ndirty - 1];
-        int x0 = l->x < r.x ? l->x : r.x, y0 = l->y < r.y ? l->y : r.y;
-        int x1 = l->x + l->w > r.x + r.w ? l->x + l->w : r.x + r.w, y1 = l->y + l->h > r.y + r.h ? l->y + l->h : r.y + r.h;
-        epd_ingest_rect u = { x0, y0, x1 - x0, y1 - y0 };
-        if (rect_area(u) <= rect_area(*l) + rect_area(r) + 4096) { *l = u; return; }
-    }
-    if (gt_ndirty == GT_DIRTY) { gt_ndirty = 1; gt_dirty[0] = (epd_ingest_rect){ 0, 0, PW, PH }; return; }
-    gt_dirty[gt_ndirty++] = r;
-}
-
-static void gt_flush(void)
-{
-    for (int i = 0; i < gt_ndirty; i++) {
-        epd_ingest_mirror_upload(ing, gt_dirty[i], shadow);
-        tmt.ups++; tmt.uppx += (unsigned long long)rect_area(gt_dirty[i]);
-    }
-    gt_ndirty = 0;
-}
-
-static void gt_off(const char *why)
-{
-    if (!gt_live) return;
-    gt_live = 0;
-    gt_ndirty = 0;
-    epd_stream_set_gt(eng, NULL);   /* (pending GPU targets become CPU copies) */
-    fprintf(stderr, "glassine-epdd-desktop: GPU update targets OFF (%s)\n", why);
-}
-
-/* once: the ingest open (sway's first dma-buf), the engine with its state on
- * the GPU; main thread, buf_mu */
-static void gt_setup(void)
-{
-    gt_tried = 1;
-    if (!eng || epd_stream_gpu != 1 || !epd_stream_gpe || epd_stream_gpu_dead(eng)) {
-        fprintf(stderr, "glassine-epdd-desktop: no GPU update targets (they need gpu=on gpe=on)\n");
-        return;
-    }
-    if (epd_ingest_mirror(ing, shadow, EPD_GT_MAX)) return;
-    gt_live = 1;
-    gt_ndirty = 0;
-    gt_refused = 0;
-    epd_stream_set_gt(eng, epd_ingest_provider(ing));
-    fprintf(stderr, "glassine-epdd-desktop: GPU update targets on%s\n", gt_mode == 2 ? ", checked against the CPU's" : "");
-}
-
-static int gt_main(void) { return pthread_equal(pthread_self(), main_th); }
-
-/* gtarget=check: the layer read back == the CPU's target */
-static int gt_check(int h, epd_rect r)
-{
-    epd_rect c = r;
-    uint8_t *t = epd_target_make(&c, shadow, PW);
-    if (!t) return 1;               /* (empty: nothing to compare) */
-    uint8_t *b = malloc((size_t)c.w * c.h);
-    long bad = -1;
-    if (b && epd_ingest_target_read(ing, h, (epd_ingest_rect){ c.x, c.y, c.w, c.h }, b, 500) == 0) {
-        bad = 0;
-        for (long i = 0; i < (long)c.w * c.h; i++) bad += b[i] != t[i];
-    }
-    if (bad) fprintf(stderr, "glassine-epdd-desktop: GPU target %d,%d %dx%d: %s\n", c.x, c.y, c.w, c.h,
-                     bad < 0 ? "no readback" : "differs from the CPU's");
-    if (bad > 0) fprintf(stderr, "glassine-epdd-desktop: (%ld px)\n", bad);
-    epd_target_free(t); free(b);
-    if (bad) tmt.bad++; else tmt.chk++;
-    return bad == 0;
-}
-
-/* the hand-off with a GPU target: 1 = done, 0 = the caller submits the CPU copy */
-static int gt_submit(epd_rect r, int mode, int full)
-{
-    if (!gt_live || !gt_main() || epd_ingest_dead(ing)) return 0;
-    gt_flush();
-    int h = epd_ingest_target(ing, (epd_ingest_rect){ r.x, r.y, r.w, r.h });
-    if (h <= 0) return 0;
-    const epd_gt_provider *pv = epd_ingest_provider(ing);
-    if (gt_mode == 2 && !gt_check(h, r)) { pv->release(pv->ctx, h); gt_off("a target differed"); return 0; }
-    if (!epd_stream_submit_gt(eng, r, mode, full, h, shadow, PW)) {
-        pv->release(pv->ctx, h);
-        if (++gt_refused >= 16) gt_off("the engine refuses them: its state is off the GPU");
-        return 0;
-    }
-    gt_refused = 0;
-    tmt.subs++;
-    return 1;
-}
+static int ing_main(void) { return pthread_equal(pthread_self(), main_th); }
 
 static void eng_update(const struct onyx_epdc_update *u)
 {
@@ -1207,10 +1099,7 @@ static void eng_update(const struct onyx_epdc_update *u)
     /* update_mode 2 (engine only): a flash of just the pixels that need one (epd_submit full 2) */
     epd_rect r = { u->x, u->y, u->width, u->height };
     int full = u->update_mode == 2 ? 2 : u->update_mode == 1;
-    if (!gt_submit(r, mode, full)) {
-        if (gt_live) tmt.cpu++;
-        epd_stream_submit(eng, r, mode, full, shadow, PW);
-    }
+    epd_stream_submit(eng, r, mode, full, shadow, PW);
     tm.submit += tsec() - t0;
     tm.sub++;
     if (MP_ON && pthread_equal(pthread_self(), main_thread)) {     /* (the pen thread's submits: not the burst's) */
@@ -2193,8 +2082,7 @@ static void scan(const frame *f, int all, boxlist *out)
 
 /* the ordered dither's thresholds, dith[row & 63][col & 63] (epd-dither.h:
  * 64 x 64 blue noise decorrelated from the stagger's groups, or the old 8 x 8
- * Bayer: dither_pattern=). The GPU commit (epd_ingest_dither) builds the same
- * table from the same header */
+ * Bayer: dither_pattern=) */
 static int dith_pat = -1;
 static uint8_t dith[64][64];
 /* dith's rows across the panel, dith_row[r][c] = dith[r][c & 63]: commit's
@@ -2568,7 +2456,7 @@ static int dz_make(const frame *f, int k, int locked)
     dzp[k].g = NULL;
     const uint8_t *ru = dz_take(f, dzp[k].lv, locked, &rntx);
     dzp[k].gpu = dzp[k].gview = 0;
-    if (dizzy_gpu && !serial && !ru && ing && gt_main()) {     /* (the GPU's: the rect whole, no bands) */
+    if (dizzy_gpu && !serial && !ru && ing && ing_main()) {     /* (the GPU's: the rect whole, no bands) */
         if (!dzj.started) dz_bands(dzp[k].lv, f->g, f->s, 0, 0, 0, 0, 0, NULL, 0);   /* (dz_lv, once) */
         /* a wlsrc frame (sway: the greys are the ingest's own output, as commit_gpu tells them) needs no upload */
         int view = wl_is_view(f);
@@ -2619,7 +2507,7 @@ static int commit_dizzy(const frame *f, int all)
 
 /* commit (see commit_ebuf), row by row and branch-free: the
  * per-pixel loops were ~3.5 ms per full-window update on the host, ~0.3 now */
-/* commit_cpu's rows [pa, pb) (dither_table and thr127 made by the caller) */
+/* commit's rows [pa, pb) (dither_table and thr127 made by the caller) */
 static uint8_t thr127[PW];                     /* C_THRESH's threshold row: 127 */
 static long commit_rows(const frame *f, int all, int how, int pa, int pb)
 {
@@ -2715,7 +2603,7 @@ static void scan_job(const frame *f, int all, boxlist *out)
     upd_run(upd_ctx, upd_scan_part, &j, n);
     scan_collect(f, out);
 }
-/* commit_cpu's plain rows in parts (the caller rules out ebuf and dizzy) */
+/* commit's plain rows in parts (the caller rules out ebuf and dizzy) */
 static long commit_rows_job(const frame *f, int all, int how)
 {
     struct upd_job j;
@@ -2730,7 +2618,7 @@ static long commit_rows_job(const frame *f, int all, int how)
     return left;
 }
 
-static long commit_cpu(const frame *f, int all, int how)
+static long commit(const frame *f, int all, int how)
 {
     if (ebuf) return commit_ebuf(f, all, how);  /* stock kernel: the ebuf writes */
     if (how == C_DITHER && cur_pattern() == EPD_DITHER_DIZZY && commit_dizzy(f, all) == 0) return 0;
@@ -2738,30 +2626,11 @@ static long commit_cpu(const frame *f, int all, int how)
     return commit_rows(f, all, how, f->b.x0, f->b.x1);
 }
 
-/* commit, and the shadow's GPU mirror kept equal (gtarget=): a view of wlsrc
- * (sway's frame) the ingest converted is committed there on the GPU too,
- * anything else marked for upload. Main thread, buf_mu */
-static long commit(const frame *f, int all, int how)
-{
-    if (gt_mode && !gt_live && !gt_tried && ing && !ebuf && gt_main()) gt_setup();
-    if (gt_live && (epd_ingest_dead(ing) || epd_stream_gpu_dead(eng))) gt_off("the GPU hung");
-    if (!gt_live) return commit_cpu(f, all, how);
-    gt_flush();                     /* (the GPU's commit reads the mirror) */
-    long left = commit_cpu(f, all, how);
-    epd_ingest_rect pr = { f->bx0, f->b.x0, f->w, f->h };
-    epd_ingest_dither(ing, ord_pattern());
-    int dz = how == C_DITHER && cur_pattern() == EPD_DITHER_DIZZY;  /* (dizzy: no GPU twin, uploaded) */
-    if (!dz && wl_is_view(f) &&
-        epd_ingest_mirror_commit(ing, pr, all, how) == 0) tmt.gcommits++;
-    else { gt_mark(pr); tmt.ucommits++; }
-    return left;
-}
-
 /* the burst's commit in parts where commit is the plain CPU rows (no
- * GPU mirror, no ebuf, no dizzy), else commit as before */
+ * ebuf, no dizzy), else commit as before */
 static long commit_pool(const frame *f, int all, int how)
 {
-    if (!upd_run || gt_mode || ebuf || (how == C_DITHER && cur_pattern() == EPD_DITHER_DIZZY)) return commit(f, all, how);
+    if (!upd_run || ebuf || (how == C_DITHER && cur_pattern() == EPD_DITHER_DIZZY)) return commit(f, all, how);
     return commit_rows_job(f, all, how);
 }
 
@@ -3961,7 +3830,6 @@ static box ink_seg(const inkend *e, epdb_stroke *st, const epdb_point *pt, int h
     double us = (tsec() - t0) * 1e6;
     pst.n++; pst.us += us;
     if (us > pst.max_us) pst.max_us = us;
-    if (w.x0 < w.x1 && w.y0 < w.y1) gt_mark((epd_ingest_rect){ w.x0, w.y0, w.x1 - w.x0, w.y1 - w.y0 });
     if (halo && hb.x0 < hb.x1 && hb.y0 < hb.y1) {
         if (halo_pend.x0 >= halo_pend.x1) { halo_pend = hb; halo_t = tsec(); }
         else {
@@ -4081,7 +3949,6 @@ static box halo_flush(void)
     pthread_mutex_lock(&buf_mu);
     epdb_target t = pen_target(1);
     epdb_box w = epdb_halo_flush(&t, halo_pend);
-    if (w.x0 < w.x1 && w.y0 < w.y1) gt_mark((epd_ingest_rect){ w.x0, w.y0, w.x1 - w.x0, w.y1 - w.y0 });
     pst.halo_n++;
     pthread_mutex_unlock(&buf_mu);
     halo_pend = (epdb_box){ 0, 0, 0, 0 };
@@ -4224,7 +4091,6 @@ static box sleep_banner(int W, int H)
             shadow[o] = g;
             if (ebuf) ebuf[o] = 0xFF000000u | g << 16 | g << 8 | g;
         }
-    gt_mark((epd_ingest_rect){ PW - bar.y1, bar.x0, bar.y1 - bar.y0, bar.x1 - bar.x0 });   /* panel cols PW-y1.., rows x0.. */
     return bar;
 }
 
@@ -4273,7 +4139,6 @@ static void pill_draw(void)
             shadow[o] = g;
             if (ebuf) ebuf[o] = 0xFF000000u | g << 16 | g << 8 | g;
         }
-    gt_mark((epd_ingest_rect){ PW - b.y1, b.x0, b.y1 - b.y0, b.x1 - b.x0 });
 }
 
 static void on_quit(int sig) { (void)sig; quit_sig = 1; }
@@ -5057,10 +4922,6 @@ int main(int argc, char **argv)
         epd_adapter_waveform(&adapter, wbf, sizeof wbf);        /* (env, epd.conf, the default) */
         const char *gpu = getenv("GLASSINE_EPDD_GPU");
         epd_stream_gpu = !gpu ? 0 : !strcmp(gpu, "check") ? 2 : !strcmp(gpu, "pad") ? 3 : atoi(gpu);
-        const char *gpe = getenv("GLASSINE_EPDD_GPE");
-        epd_stream_gpe = !gpe ? 0 : !strcmp(gpe, "check") ? 2 : atoi(gpe);
-        const char *gte = getenv("GLASSINE_EPDD_GTARGET");
-        gt_mode = !gte ? 0 : !strcmp(gte, "check") ? 2 : atoi(gte);
         {                               /* (the update job's env, before the workers start) */
             static const char *const ek[][2] = { { "GLASSINE_UPDATE_JOB", "update_job" }, { "GLASSINE_UPDATE_CPUS", "update_cpus" },
                                                  { "GLASSINE_UPDATE_RT", "update_rt" }, { "GLASSINE_WORKER_RT", "worker_rt" } };
@@ -5308,12 +5169,6 @@ int main(int argc, char **argv)
             const char *gv = strstr(cmd, "gpu=");
             if (gv) setenv("GLASSINE_EPDD_GPU", !strncmp(gv + 4, "on", 2) ? "1" : !strncmp(gv + 4, "check", 5) ? "2" :
                                            !strncmp(gv + 4, "pad", 3) ? "3" : "0", 1);
-            const char *ge = strstr(cmd, "gpe=");
-            if (ge) setenv("GLASSINE_EPDD_GPE", !strncmp(ge + 4, "on", 2) ? "1" : !strncmp(ge + 4, "check", 5) ? "2" : "0", 1);
-            if (ge && !gv) gv = ge;     /* reexecs as gpu= does */
-            const char *gt = strstr(cmd, "gtarget=");
-            if (gt) setenv("GLASSINE_EPDD_GTARGET", !strncmp(gt + 8, "on", 2) ? "1" : !strncmp(gt + 8, "check", 5) ? "2" : "0", 1);
-            if (gt && !gv) gv = gt;
             const char *dv = strstr(cmd, "dry=");
             if (dv) setenv("GLASSINE_EPDD_HV", !strncmp(dv + 4, "on", 2) ? "0" : "1", 1);
             if (dv && eng) epd_stream_set_hv(eng, strncmp(dv + 4, "on", 2) != 0);  /* live, no reexec */
@@ -5471,16 +5326,6 @@ int main(int argc, char **argv)
                     fprintf(stderr, "glassine-epdd-desktop: jit_size=%s: frames (avg lead ms) small %llu (%.1f) mid %llu (%.1f) large %llu (%.1f) stagger %llu (%.1f)\n",
                             epd_stream_jit_size ? "on" : "off", JL(0), JL(1), JL(2), JL(3));
 #undef JL
-                if (es.gpe_claims || es.gpe_queries || es.gpe_syncs)
-                    fprintf(stderr, "glassine-epdd-desktop: gpe: %llu claims (%llu lazy) avg %.2f max %.2f ms, %llu blocked tests, "
-                            "%llu state checks avg %.1f max %.1f ms, %llu syncs down avg %.1f max %.1f ms\n",
-                            (unsigned long long)es.gpe_claims, (unsigned long long)es.gpe_lazy, AVG(gpe, gpe_claims),
-                            (unsigned long long)es.gpe_queries, (unsigned long long)es.gpe_checked, AVG(gpe_chk, gpe_checked),
-                            (unsigned long long)es.gpe_syncs, AVG(gpe_sync, gpe_syncs));
-                if (es.gpe_deferred)
-                    fprintf(stderr, "glassine-epdd-desktop: gpe deferred claims: %llu, %llu collected avg %.3f max %.2f ms, %llu settled inside a pass\n",
-                            (unsigned long long)es.gpe_deferred, (unsigned long long)es.gpe_collects, AVG(gpe_col, gpe_collects),
-                            (unsigned long long)es.gpe_settle_waits);
                 if (dzs.n)
                     fprintf(stderr, "glassine-epdd-desktop: dizzy: %lu commits (%lu serial, %lu on the GPU, %lu of those without an upload) avg %.2f max %.2f ms (under buf_mu avg %.2f), %.1f Mpx/s; reuse %s: %lu of %lu tiles (%lu shifted)\n",
                             dzs.n, dzs.serial, dzs.gpu, dzs.gview, dzs.ms / dzs.n, dzs.max, dzs.lk / dzs.n, dzs.ms > 0 ? dzs.px / dzs.ms / 1e3 : 0,
@@ -5532,12 +5377,6 @@ int main(int argc, char **argv)
                 }
 #endif
                 epd_dmabuf_sync_sites(stderr);
-                if (gt_live || tmt.subs || tmt.cpu)
-                    fprintf(stderr, "glassine-epdd-desktop: GPU targets: %lu hand-offs with one (engine %llu), %lu CPU copies, %lu checked equal, "
-                            "%lu differed; mirror: %lu commits on the GPU, %lu by upload, %lu uploads %.0f kpx\n",
-                            tmt.subs, (unsigned long long)es.gt_subs, tmt.cpu, tmt.chk, tmt.bad, tmt.gcommits, tmt.ucommits,
-                            tmt.ups, tmt.uppx / 1e3);
-                memset(&tmt, 0, sizeof tmt);
                 fprintf(stderr, "glassine-epdd-desktop: step timeline: %llu hand-offs: copy avg %.2f max %.2f, lock wait avg %.2f max %.2f, "
                         "engine avg %.2f max %.2f ms; %llu frames: schedule avg %.2f max %.2f, advance avg %.2f max %.2f ms (under the lock)\n",
                         (unsigned long long)es.sub_n, AVG(sub_make, sub_n), AVG(sub_lock, sub_n), AVG(sub_tgt, sub_n),

@@ -579,8 +579,8 @@ int epd_init(epd_engine *e, const uint8_t *wbf, size_t n, int celsius)
  * least TPOOL_MIN bytes are kept (up to epd_target_pool of them, the largest
  * win) and handed out again, best fit. Plain malloc blocks: a free of one
  * is still right, epd_target_free of any malloc block too. Every user writes
- * all n bytes before reading them (levels_of over every row, pend_tg's fetch
- * or memset), so the output is the same byte for byte */
+ * all n bytes before reading them (levels_of over every row), so the output
+ * is the same byte for byte */
 #define TPOOL_MAX 8
 #define TPOOL_MIN ((size_t)128 * 1024)
 static struct { void *p; size_t cap; } tpool[TPOOL_MAX];
@@ -642,39 +642,12 @@ void epd_target_pool_stats(unsigned long *hit, unsigned long *miss, int *kept)
 static void matched_free(epd_engine *e);
 static void job_free(epd_engine *e);
 
-/* stage 5: a pending's target levels on the CPU. A GPU target
- * (gt) is fetched once and kept beside its handle (the GPU passes go on
- * reading the handle); a fetch that fails (the GPU hung, its contents lost)
- * gives white, as gpe_lost assumes for the levels (a full flash follows) */
-static const uint8_t *pend_tg(epd_engine *e, epd_pend *p)
-{
-    if (p->target) return p->target;
-    size_t n = (size_t)p->r.w * p->r.h;
-    if (!(p->target = epd_target_alloc(n))) { fprintf(stderr, "epd-engine: no memory for a target\n"); abort(); }
-    if (!e->tops || !e->tops->fetch || e->tops->fetch(e->tops->ctx, p->gt, p->r, p->target)) memset(p->target, 30, n);
-    return p->target;
-}
-
-/* the pending's target is gone (both halves) */
+/* the pending's target is gone */
 static void pend_drop(epd_engine *e, epd_pend *p)
 {
+    (void)e;
     epd_target_free(p->target);
     p->target = NULL;
-    if (p->gt && e->tops && e->tops->release) e->tops->release(e->tops->ctx, p->gt);
-    p->gt = 0;
-}
-
-void epd_set_target_ops(epd_engine *e, const epd_target_ops *ops) { e->tops = ops; }
-
-void epd_pend_targets_cpu(epd_engine *e)
-{
-    for (int i = 0; i < e->npend; i++) {
-        epd_pend *p = &e->pend[i];
-        if (!p->gt) continue;
-        pend_tg(e, p);
-        if (e->tops && e->tops->release) e->tops->release(e->tops->ctx, p->gt);
-        p->gt = 0;
-    }
 }
 
 void epd_free(epd_engine *e)
@@ -808,23 +781,11 @@ uint32_t epd_submit(epd_engine *e, epd_rect r, int mode, int full, const uint8_t
     return t ? epd_submit_target(e, r, mode, full, t, grey, stride) : 0;
 }
 
-static uint32_t submit(epd_engine *e, epd_rect r, int mode, int full, uint8_t *t, int gt, const uint8_t *grey, int stride);
+static uint32_t submit(epd_engine *e, epd_rect r, int mode, int full, uint8_t *t, const uint8_t *grey, int stride);
 
 uint32_t epd_submit_target(epd_engine *e, epd_rect r, int mode, int full, uint8_t *t, const uint8_t *grey, int stride)
 {
-    return submit(e, r, mode, full, t, 0, grey, stride);
-}
-
-uint32_t epd_submit_gt(epd_engine *e, epd_rect r, int mode, int full, int gt, const uint8_t *grey, int stride)
-{
-    return submit(e, r, mode, full, NULL, gt, grey, stride);
-}
-
-/* the new update's own target: t (CPU) or gt (GPU), dropped */
-static void drop_new(epd_engine *e, uint8_t *t, int gt)
-{
-    epd_target_free(t);
-    if (gt && e->tops && e->tops->release) e->tops->release(e->tops->ctx, gt);
+    return submit(e, r, mode, full, t, grey, stride);
 }
 
 /* the fold's order of the modes, by what a waveform can show (0: unknown, never folded):
@@ -874,12 +835,9 @@ static int rect_within(epd_rect a, epd_rect b)          /* a inside b */
  * for runs neither rect had (rects that meet at a corner stay apart);
  * - content: when every folded one is of grey's buffer (grey, stride: the
  * daemon's shadow), grey's newest image over the box (as the absorb and the
- * merge; the same bytes with CPU or GPU targets, so both engines stay equal).
- * Else (another buffer, no gap) the folded targets oldest first, the new
- * one's over them = per pixel the newest update covering it, what the queue
- * would have shown in the end; nothing fetched from the GPU for it (a
- * GPU-only pending of another buffer folds only where the new rect covers it
- * whole);
+ * merge). Else (another buffer, no gap) the folded targets oldest first, the
+ * new one's over them = per pixel the newest update covering it, what the
+ * queue would have shown in the end;
  * - mode: the strongest (fold_rank); same rank: the newest (two cut A2
  * steps: the newest length, as the absorb). Flags: none < flash < full.
  * A not started pending holds no credit (matched cuts, payback, heal, the DC
@@ -889,8 +847,8 @@ static int rect_within(epd_rect a, epd_rect b)          /* a inside b */
  * box outside the new rect would see the folded content move behind it: then
  * nothing is folded (the old queue; the next submit tries again).
  * Running updates are never touched. Counts: merged, one per folded pending.
- * The new update's t / gt are replaced (or kept when the box is its rect). */
-static void fold(epd_engine *e, epd_rect *rp, int *modep, int *fullp, int *flashp, uint8_t **tp, int *gtp,
+ * The new update's t is replaced (or kept when the box is its rect). */
+static void fold(epd_engine *e, epd_rect *rp, int *modep, int *fullp, int *flashp, uint8_t **tp,
                  const uint8_t *grey, int stride)
 {
     const epd_rect r0 = *rp;
@@ -900,7 +858,7 @@ static void fold(epd_engine *e, epd_rect *rp, int *modep, int *fullp, int *flash
     epd_rect U = r0;
     long gap = 0;
     /* same: every folded one the new rect doesn't cover is of grey's buffer
-     * (the box's content: grey) — else composed from the targets (the CPU's) */
+     * (the box's content: grey) — else composed from the targets */
     int n = 0, same = grey != NULL;
     for (int grew = 1; grew;) {
         grew = 0;
@@ -909,8 +867,7 @@ static void fold(epd_engine *e, epd_rect *rp, int *modep, int *fullp, int *flash
             if (in[i] || q->job || q->kept || !fold_rank(q->mode) || !overlap(q->r, U)) continue;
             int inside = rect_within(q->r, r0);
             int sq = same && (inside || (q->src == grey && q->stride == stride));
-            /* not of grey's buffer: composed, so its target and the new one's on the CPU, and no gap */
-            if (!sq && (!inside && (!q->target || !*tp))) continue;
+            /* not of grey's buffer: composed, so no gap */
             epd_rect b = rect_box(U, q->r), c = rect_and(U, q->r);
             long g = gap + rect_area(b) - (rect_area(U) + rect_area(q->r) - rect_area(c));
             if (g > 0 && (!sq || g * 8 > rect_area(b))) continue;
@@ -925,8 +882,8 @@ static void fold(epd_engine *e, epd_rect *rp, int *modep, int *fullp, int *flash
     uint8_t *ut = NULL;
     if (U.w != r0.w || U.h != r0.h) {           /* (else the new target is the box's) */
         if (!(ut = epd_target_alloc((size_t)U.w * U.h))) return;
-        if (same)                               /* one buffer: its newest image (as the absorb; the same */
-            for (int y = 0; y < U.h; y++)       /* bytes whether the targets are the CPU's or the GPU's) */
+        if (same)                               /* one buffer: its newest image (as the absorb) */
+            for (int y = 0; y < U.h; y++)
                 levels_of(ut + (size_t)y * U.w, grey + (size_t)(U.y + y) * stride + U.x, U.w);
         else {                                  /* composed: oldest first, the new one's over them */
             for (int i = 0; i < e->npend; i++) {
@@ -954,13 +911,13 @@ static void fold(epd_engine *e, epd_rect *rp, int *modep, int *fullp, int *flash
         k++;
     }
     e->npend = k;
-    if (ut) { drop_new(e, *tp, *gtp); *tp = ut; *gtp = 0; }
+    if (ut) { epd_target_free(*tp); *tp = ut; }
     *rp = U; *modep = mode; *fullp = lv != 0; *flashp = lv == 1;
 }
 
-static uint32_t submit(epd_engine *e, epd_rect r, int mode, int full, uint8_t *t, int gt, const uint8_t *grey, int stride)
+static uint32_t submit(epd_engine *e, epd_rect r, int mode, int full, uint8_t *t, const uint8_t *grey, int stride)
 {
-    if (!clip(&r) || e->npend >= EPD_MAX_PENDING) { drop_new(e, t, gt); return 0; }
+    if (!clip(&r) || e->npend >= EPD_MAX_PENDING) { epd_target_free(t); return 0; }
     int flash = full == 2;
     full = full != 0;
     /* non-blocking payback: a cut-A2 step takes in every update that waits for
@@ -984,8 +941,8 @@ static uint32_t submit(epd_engine *e, epd_rect r, int mode, int full, uint8_t *t
                 uint8_t *ut = epd_target_alloc((size_t)u.w * u.h);
                 if (!ut) break;
                 for (int y = 0; y < u.h; y++) levels_of(ut + (size_t)y * u.w, grey + (size_t)(u.y + y) * stride + u.x, u.w);
-                drop_new(e, t, gt); pend_drop(e, q);
-                t = ut; gt = 0; r = u;
+                epd_target_free(t); pend_drop(e, q);
+                t = ut; r = u;
                 memmove(q, q + 1, (size_t)(e->npend - i - 1) * sizeof *q);
                 e->npend--;
                 e->absorbed++;
@@ -1007,7 +964,7 @@ static uint32_t submit(epd_engine *e, epd_rect r, int mode, int full, uint8_t *t
         e->npend--;
         e->superseded++;
     }
-    fold(e, &r, &mode, &full, &flash, &t, &gt, grey, stride);
+    fold(e, &r, &mode, &full, &flash, &t, grey, stride);
     /* merge: a pen stroke arrives as a stream of small touching pieces; queued one by
      * one, each waits for the previous (they overlap) and the line oozes out in blobs.
      * So grow the newest still-pending update of the same kind that the piece touches
@@ -1031,13 +988,13 @@ static uint32_t submit(epd_engine *e, epd_rect r, int mode, int full, uint8_t *t
         uint8_t *ut = epd_target_alloc((size_t)u.w * u.h);
         if (!ut) break;
         for (int y = 0; y < u.h; y++) levels_of(ut + (size_t)y * u.w, grey + (size_t)(u.y + y) * stride + u.x, u.w);
-        pend_drop(e, q); drop_new(e, t, gt);
+        pend_drop(e, q); epd_target_free(t);
         q->r = u; q->target = ut; q->bvalid = 0;
         e->merged++;
         return q->id;
     }
     epd_pend *p = &e->pend[e->npend++];
-    p->r = r; p->mode = mode; p->full = full; p->target = t; p->gt = gt; p->id = e->next_id++;
+    p->r = r; p->mode = mode; p->full = full; p->target = t; p->id = e->next_id++;
     p->src = grey; p->stride = stride; p->kept = 0; p->flash = flash; p->bvalid = 0; p->job = 0;
     if (!e->next_id) e->next_id = 1;
     return p->id;
@@ -1640,7 +1597,7 @@ static int claim_plan(epd_engine *e, epd_pend *p, int sa, int ma, int sd, int md
         sa = sd; ma = md; la = ld; nfa = nfd; sd = -1; ld = NULL; split = 0;
     }
     memset(pl, 0, offsetof(epd_claim_plan, pre));
-    pl->r = p->r; pl->tg = p->target; pl->gt = p->gt; pl->pend = p;
+    pl->r = p->r; pl->tg = p->target;
     pl->fm = p->flash ? 2 : p->full ? 1 : 0;
     pl->split = split;
     net_of(la, nfa, pl->neta);
@@ -1817,7 +1774,6 @@ static void claim_pixels_soa(epd_engine *e, epd_claim_plan *pl, epd_claim_out *o
     static uint8_t fl[EPD_W], cq[EPD_W];        /* the gather's passes (gather_bw_row) */
     static uint16_t mcol[EPD_W];                /* their matched columns: bit c = cut c */
     static uint16_t xl[EPD_W + 1];              /* (pass B's list) */
-    if (!pl->tg) pl->tg = pend_tg(e, pl->pend);     /* (a GPU target: its levels fetched) */
     if (epd_tile_stat_on) tile_stat(e, pl);
     memset(out, 0, sizeof *out);
     for (int c = 0; c < EPD_LUT_CUTS; c++) out->mslot[c] = pl->mown[c] ? pl->mown[c] - 1 : -1;
@@ -2849,9 +2805,8 @@ int epd_claim_bandable(const epd_claim_plan *pl)
     return !pl->lazy && pl->npre <= 4;
 }
 
-void epd_claim_prep(epd_engine *e, epd_claim_plan *pl, epd_claim_job *j)
+void epd_claim_prep(epd_claim_plan *pl, epd_claim_job *j)
 {
-    if (!pl->tg) pl->tg = pend_tg(e, pl->pend);     /* (a GPU target: its levels fetched) */
     if (pl->mt)
         for (int k = 0; k < 4; k++) {               /* (as claim_pixels_soa's ctab) */
             int i = ((k & 2) ? 30 : 0) << 5 | ((k & 1) ? 30 : 0);
@@ -3273,7 +3228,7 @@ static epd_claim_band cl_b[EPD_CLAIM_BANDS_MAX];    /* (one per band: 's static 
 static void claim_pixels_packed(epd_engine *e, epd_claim_plan *pl, epd_claim_out *out)
 {
     int n = claim_nbands(pl);
-    epd_claim_prep(e, pl, &cl_j);
+    epd_claim_prep(pl, &cl_j);
     if (epd_tile_stat_on) tile_stat(e, pl);
     band_set c = { e, pl, &cl_j, cl_b, n, 1, NULL, 0 };
     if (n > 1) { e->banded++; bands_run(e, band_part, &c, n); }
@@ -3282,7 +3237,7 @@ static void claim_pixels_packed(epd_engine *e, epd_claim_plan *pl, epd_claim_out
 }
 static void claim_pixels_soa_bands(epd_engine *e, epd_claim_plan *pl, epd_claim_out *out, int n)
 {
-    epd_claim_prep(e, pl, &cl_j);
+    epd_claim_prep(pl, &cl_j);
     if (epd_tile_stat_on) tile_stat(e, pl);
     band_set c = { e, pl, &cl_j, cl_b, n, 0, NULL, 0 };
     e->banded++;
@@ -3313,7 +3268,6 @@ static void claim_pixels_check(epd_engine *e, epd_claim_plan *pl, epd_claim_out 
         pk = malloc((size_t)EPD_W * EPD_H * 7);
         if (!sv || !pk) { free(sv); free(pk); sv = pk = NULL; claim_pixels_soa(e, pl, out); return; }
     }
-    if (!pl->tg) pl->tg = pend_tg(e, pl->pend);
     const epd_rect r = pl->r;
     static epd_claim_plan p2;
     epd_claim_out po;
@@ -3367,12 +3321,11 @@ static void pk_claim_whole(epd_engine *e, epd_claim_plan *pl, epd_claim_out *out
 static void claim_pixels_pk(epd_engine *e, epd_claim_plan *pl, epd_claim_out *out)
 {
     epd_pk *k = e->pk;
-    if (!pl->tg) pl->tg = pend_tg(e, pl->pend);
     uint16_t *w0 = k->W + (size_t)pl->r.y * EPD_PK_S + pl->r.x;
     epd_pk_w_rows(e, pl->r.y, pl->r.y + pl->r.h);
     if (!epd_claim_bandable(pl)) { epd_claim_kernel_soa++; pk_claim_whole(e, pl, out, w0, EPD_PK_S); return; }
     int n = claim_nbands(pl);
-    epd_claim_prep(e, pl, &cl_j);
+    epd_claim_prep(pl, &cl_j);
     if (epd_tile_stat_on) tile_stat(e, pl);
     band_set c = { e, pl, &cl_j, cl_b, n, 2, w0, EPD_PK_S };
     if (n > 1) { e->banded++; bands_run(e, band_part, &c, n); }
@@ -3404,7 +3357,6 @@ static void claim_pixels_arrays(epd_engine *e, epd_claim_plan *pl, epd_claim_out
 static void claim_pixels_cst(epd_engine *e, epd_claim_plan *pl, epd_claim_out *out)
 {
     static epd_claim_plan p2;                   /* (before the arrays' pass: a lazy plan takes its slots there) */
-    if (!pl->tg) pl->tg = pend_tg(e, pl->pend);
     p2 = *pl;
     claim_pixels_arrays(e, pl, out);
     epd_claim_out po;
@@ -3558,43 +3510,22 @@ void epd_finish_rows_packed(epd_engine *e, const epd_run *r, int own, int y0, in
     }
 }
 
-void epd_claim_take_slots(const epd_engine *e, epd_claim_plan *pl, const int *cuts, int n)
-{
-    int ms[EPD_LUT_CUTS];
-    for (int c = 0; c < EPD_LUT_CUTS; c++) ms[c] = pl->mown[c] ? pl->mown[c] - 1 : -1;
-    for (int k = 0; k < n; k++) {
-        int c = cuts[k];
-        if (c < 0 || c >= EPD_LUT_CUTS || pl->mown[c] || c == pl->cs) continue;
-        int s = slot_free(e, pl->sa, pl->sd, ms, EPD_LUT_CUTS, NULL, 0);
-        if (s < 0) break;               /* (none free: none will be, as the lazy pass finds) */
-        pl->mown[c] = (uint8_t)(s + 1);
-        ms[c] = s;
-    }
-    pl->lazy = 0;
-}
-
 static epd_rect ext_rect(const epd_claim_plan *pl, const epd_claim_out *o, int k)
 {
     return (epd_rect){ pl->r.x + o->x0[k], pl->r.y + o->y0[k], o->x1[k] - o->x0[k] + 1, o->y1[k] - o->y0[k] + 1 };
 }
 
-/* out NULL (a deferred claim, epd_set_defer): every run the plan has a slot
- * for, over the whole rect, its slots noted in e->dfr (epd_claim_settle makes
- * them exact; the counters come then too) */
 static void claim_start(epd_engine *e, epd_pend *p, const epd_claim_plan *pl, const claim_runs *cr, const epd_claim_out *out)
 {
     mtab *mt = cr->mt;
     const uint8_t *la = cr->la;
     int nfa = cr->nfa;
-    if (out) {
-        e->preempted += out->preempted; e->snapped_px += out->snapped; e->matched_px += out->matched;
-        e->healed_px += out->healed; e->flash_skipped += out->flash_skipped;
-    } else
-        for (int k = 0; k < EPD_CL_OWNERS; k++) e->dfr.slot[k] = -1;
-    /* matched: the A2 runs of this update end together (matched_lut; never
-     * deferred: which cuts took pixels sets the length) */
+    e->preempted += out->preempted; e->snapped_px += out->snapped; e->matched_px += out->matched;
+    e->healed_px += out->healed; e->flash_skipped += out->flash_skipped;
+    /* matched: the A2 runs of this update end together (matched_lut; which
+     * cuts took pixels sets the length) */
     int mlen = 0;
-    for (int c = 0; mt && out && c < EPD_LUT_CUTS; c++) {
+    for (int c = 0; mt && c < EPD_LUT_CUTS; c++) {
         int nf;
         if (out->mslot[c] < 0 || out->x1[EPD_CL_M0 + c] < 0 || !lut(e, p->full, EPD_A2, c ? mt->n0 - c : 0, &nf)) continue;
         if (nf > mlen) mlen = nf;
@@ -3603,9 +3534,8 @@ static void claim_start(epd_engine *e, epd_pend *p, const epd_claim_plan *pl, co
     if (mlen > nfa) la = matched_lut(e, mt, p->full, pl->cs, mlen, &nfa);
     for (int k = 0; k < 2; k++) {
         int slot = k ? cr->sd : cr->sa, o = k ? EPD_CL_D : EPD_CL_A;
-        if ((out && out->x1[o] < 0) || slot < 0) continue;
-        epd_rect r = out ? ext_rect(pl, out, o) : pl->r;
-        if (!out) e->dfr.slot[o] = slot;
+        if (out->x1[o] < 0 || slot < 0) continue;
+        epd_rect r = ext_rect(pl, out, o);
         /* a scroll step's DU part (the pixels coming from grey: A2 has no drive
          * from grey levels, DU takes ~19 frames) holds up no later step: they
          * start around it (device: every scroll from a still page,
@@ -3616,53 +3546,19 @@ static void claim_start(epd_engine *e, epd_pend *p, const epd_claim_plan *pl, co
         e->nrun++;
     }
     for (int c = 0; mt && c < EPD_LUT_CUTS; c++) {   /* the matched lengths' runs */
-        int ms = out ? out->mslot[c] : pl->mown[c] ? pl->mown[c] - 1 : -1;
-        if (ms < 0 || (out && out->x1[EPD_CL_M0 + c] < 0)) continue;
+        int ms = out->mslot[c];
+        if (ms < 0 || out->x1[EPD_CL_M0 + c] < 0) continue;
         int nf;
         const uint8_t *l = matched_lut(e, mt, p->full, c, mlen, &nf);
-        e->run[ms] = (epd_run){ .r = out ? ext_rect(pl, out, EPD_CL_M0 + c) : pl->r, .mode = EPD_A2, .full = p->full, .frame = 0,
+        e->run[ms] = (epd_run){ .r = ext_rect(pl, out, EPD_CL_M0 + c), .mode = EPD_A2, .full = p->full, .frame = 0,
                                 .nframes = nf, .lut = l, .id = p->id, .payback = e->nonblock && c < pl->cs };
         e->nrun++;
-        if (!out) e->dfr.slot[EPD_CL_M0 + c] = ms;
     }
-    if (cr->hs >= 0 && (!out || out->x1[EPD_CL_H] >= 0)) {     /* the heal run */
-        e->run[cr->hs] = (epd_run){ .r = out ? ext_rect(pl, out, EPD_CL_H) : pl->r, .mode = EPD_A2, .full = 0, .frame = 0,
+    if (cr->hs >= 0 && out->x1[EPD_CL_H] >= 0) {     /* the heal run */
+        e->run[cr->hs] = (epd_run){ .r = ext_rect(pl, out, EPD_CL_H), .mode = EPD_A2, .full = 0, .frame = 0,
                                     .nframes = cr->hnf, .lut = cr->hlut, .id = p->id, .payback = 1 };
         e->nrun++;
-        if (!out) e->dfr.slot[EPD_CL_H] = cr->hs;
     }
-}
-
-int epd_claim_settle(epd_engine *e, int wait)
-{
-    if (!e->dfr.on) return 0;
-    e->dfr.on = 0;                              /* (first: a collect that fails may turn the ops off, which settles) */
-    if (e->dfr.px) {
-        int r = e->dfr.px->collect(e->dfr.px->ctx, e, &e->dfr.out, wait);
-        if (r == 1) { e->dfr.on = 1; return 1; }
-        if (r) return 0;                        /* lost: the runs keep the whole rect */
-        e->settle_waits += wait != 0;
-    }
-    const epd_claim_out *o = &e->dfr.out;
-    e->preempted += o->preempted; e->snapped_px += o->snapped; e->matched_px += o->matched;
-    e->healed_px += o->healed; e->flash_skipped += o->flash_skipped;
-    int freed = 0;
-    for (int k = 0; k < EPD_CL_OWNERS; k++) {
-        int sl = e->dfr.slot[k];
-        epd_run *u = sl >= 0 ? &e->run[sl] : NULL;
-        if (!u || !u->nframes || u->id != e->dfr.id) continue;
-        if (o->x1[k] < 0) { memset(u, 0, sizeof *u); e->nrun--; freed++; continue; }   /* took no pixel */
-        epd_rect r = e->dfr.r;
-        u->r = (epd_rect){ r.x + o->x0[k], r.y + o->y0[k], o->x1[k] - o->x0[k] + 1, o->y1[k] - o->y0[k] + 1 };
-    }
-    if (e->dfr.nend >= 0 && e->dfr.nend - freed > e->nrun_max) e->nrun_max = e->dfr.nend - freed;
-    return 0;
-}
-
-void epd_set_defer(epd_engine *e, int on)
-{
-    if (!on) epd_claim_settle(e, 1);
-    e->defer = on;
 }
 
 /* ---- (rule 1): the job (epd_set_overlap) -----
@@ -3780,8 +3676,6 @@ static void job_start(epd_engine *e, epd_pend *p, const epd_claim_plan *pl, cons
         if (bad) { fprintf(stderr, "epd-engine: no memory for a claim job\n"); abort(); }
     }
     J->pl = *pl; J->cr = *cr;
-    if (!J->pl.tg) J->pl.tg = pend_tg(e, p);
-    J->pl.pend = NULL;                          /* (the pending list moves: found by id at the apply) */
     int k = job_kernel();
     J->pkd = e->cst == 1;
     J->whole = !epd_claim_bandable(&J->pl);
@@ -3790,7 +3684,7 @@ static void job_start(epd_engine *e, epd_pend *p, const epd_claim_plan *pl, cons
     int n = __atomic_load_n(&epd_claim_bands, __ATOMIC_RELAXED);
     n = n < 1 ? 1 : n > EPD_CLAIM_BANDS_MAX ? EPD_CLAIM_BANDS_MAX : n;
     J->n = J->whole || J->pl.r.h < n ? 1 : n;
-    if (!J->whole) epd_claim_prep(e, &J->pl, &J->j);
+    if (!J->whole) epd_claim_prep(&J->pl, &J->j);
     if (epd_tile_stat_on && !J->whole) tile_stat(e, &J->pl);
     J->id = p->id; p->job = 1;
     J->eff = e->fcount + (unsigned long)ahead;
@@ -3954,7 +3848,7 @@ static int claim(epd_engine *e, epd_pend *p, int sa, int ma, int sd, int md)
     epd_claim_out out;
     const int pf = epd_sched_prof;
     double q0 = pf ? sched_prof_now() : 0, q1 = 0;
-    int ahead = e->overlap && !e->px && !e->defer && (job_kernel() != 2 || e->cst == 1) && e->cst != 2 &&
+    int ahead = e->overlap && !e->px && (job_kernel() != 2 || e->cst == 1) && e->cst != 2 &&
                 (long)p->r.w * p->r.h >= EPD_BAND_MIN_PX ? 2 : 0;
     if (!claim_plan(e, p, sa, ma, sd, md, &pl, &cr, ahead) ||
         (ahead && pl.lazy && !claim_plan(e, p, sa, ma, sd, md, &pl, &cr, ahead = 0))) {   /* (lazy: inline, now) */
@@ -3963,26 +3857,12 @@ static int claim(epd_engine *e, epd_pend *p, int sa, int ma, int sd, int md)
     }
     if (pf) { q1 = sched_prof_now(); epd_sched_t.plan += q1 - q0; epd_sched_t.claims++; epd_sched_t.px += (unsigned long long)pl.r.w * pl.r.h; }
     if (ahead) { job_start(e, p, &pl, &cr, ahead); if (pf) epd_sched_t.pix += sched_prof_now() - q1; return 1; }
-    /* deferred (epd_set_defer): the pass started (pixel ops) or done (the
-     * CPU), its report kept for epd_claim_settle (the last one settled: the
-     * slots claim_plan saw were exact) */
-    int dfr = e->defer && !e->dfr.on && !pl.lazy && !(cr.mt && !e->nonblock);
-    const epd_pixel_ops *px = e->px;
-    if (dfr && px) dfr = px->submit && px->collect && !px->submit(px->ctx, e, &pl) && e->px == px;
-    else if (dfr) epd_claim_pixels(e, &pl, &e->dfr.out);
-    if (!dfr && (!e->px || !e->px->pixels || e->px->pixels(e->px->ctx, e, &pl, &out)))
+    if (!e->px || !e->px->pixels || e->px->pixels(e->px->ctx, e, &pl, &out))
         epd_claim_pixels(e, &pl, &out);
     double q2 = pf ? sched_prof_now() : 0;
     if (pf) epd_sched_t.pix += q2 - q1;
     for (int i = 0; i < e->npend; i++) if (overlap(e->pend[i].r, pl.r)) e->pend[i].bvalid = 0;
-    if (!dfr) {
-        claim_start(e, p, &pl, &cr, &out);
-        if (pf) epd_sched_t.start += sched_prof_now() - q2;
-        return 0;
-    }
-    claim_start(e, p, &pl, &cr, NULL);
-    e->dfr.on = 1; e->dfr.px = px; e->dfr.r = pl.r; e->dfr.id = p->id; e->dfr.nend = -1;
-    e->deferred++;
+    claim_start(e, p, &pl, &cr, &out);
     if (pf) epd_sched_t.start += sched_prof_now() - q2;
     return 0;
 }
@@ -4011,8 +3891,7 @@ static int blocked_row_w(const uint16_t *restrict w, const uint8_t *restrict tg,
 
 void epd_pend_query(const epd_engine *e, const epd_pend *p, uint64_t *mask, int *nonbw)
 {
-    /* (a GPU target fetched once: the levels don't change, the cache does) */
-    const uint8_t *t0 = pend_tg((epd_engine *)e, (epd_pend *)p);
+    const uint8_t *t0 = p->target;
     uint64_t m = 0;
     int nb = 0;
     for (int y = 0; !e->busy && y < p->r.h; y++) {     /* (packed) */
@@ -4060,10 +3939,10 @@ static int pend_blocked_(epd_engine *e, epd_pend *p)
         return p->bmask != 0;
     }
     for (int y = 0; !e->busy && y < p->r.h; y++)       /* (packed) */
-        if (blocked_row_w(e->pk->W + (size_t)(p->r.y + y) * EPD_PK_S + p->r.x, pend_tg(e, p) + (size_t)y * p->r.w, p->r.w)) return 1;
+        if (blocked_row_w(e->pk->W + (size_t)(p->r.y + y) * EPD_PK_S + p->r.x, p->target + (size_t)y * p->r.w, p->r.w)) return 1;
     for (int y = 0; e->busy && y < p->r.h; y++) {
         size_t o = (size_t)(p->r.y + y) * EPD_W + p->r.x;
-        if (blocked_row(e->busy + o, e->target + o, pend_tg(e, p) + (size_t)y * p->r.w, p->r.w)) return 1;
+        if (blocked_row(e->busy + o, e->target + o, p->target + (size_t)y * p->r.w, p->r.w)) return 1;
     }
     return 0;
 }
@@ -4076,7 +3955,6 @@ static int splittable(const epd_engine *e, const epd_pend *p)
 
 int epd_schedule(epd_engine *e)
 {
-    epd_claim_settle(e, 0);                     /* (normally there: the frame's wait covered it) */
     if (epd_job_out(e) && !job_due(e)) return e->nrun;  /* (nothing starts while a job is out) */
     for (int i = 0; i < e->npend;) {
         epd_pend *p = &e->pend[i];
@@ -4091,15 +3969,11 @@ int epd_schedule(epd_engine *e)
          * over its rect) -> start around them */
         int split = 0;
         if (ok && blocked && splittable(e, p) && !p->kept) {   /* kept: its rest starts once, when free */
-            /* (a claim deferred in this pass: exact before runs or free slots
-             * are read; a query above already waited for the GPU) */
-            epd_claim_settle(e, 1);
             split = 1;
             for (int s = 0; split && s < EPD_MAX_UPD; s++)
                 if (e->run[s].nframes && !e->run[s].payback && overlap(e->run[s].r, p->r)) split = 0;
         }
         if (ok && blocked && !split) { ok = 0; e->wait_pixel++; }
-        if (ok) epd_claim_settle(e, 1);
         for (int s = 0; ok && s < RUN_SLOTS; s++) if (!e->run[s].nframes) { slot = s; break; }
         if (ok && slot < 0) e->wait_slot++;
         if (!ok || slot < 0) { i++; continue; }
@@ -4122,7 +3996,7 @@ int epd_schedule(epd_engine *e)
                     bw = !nb;
                 }
                 for (int y = 0; !e->px && bw && y < p->r.h; y++) {
-                    const uint8_t *tg = pend_tg(e, p) + (size_t)y * p->r.w;
+                    const uint8_t *tg = p->target + (size_t)y * p->r.w;
                     if (!e->busy) {             /* (packed) */
                         size_t q = (size_t)(p->r.y + y) * EPD_PK_S + p->r.x;
                         for (int x = 0; x < p->r.w; x++) {
@@ -4152,8 +4026,7 @@ int epd_schedule(epd_engine *e)
         memmove(p, p + 1, (size_t)(e->npend - i - 1) * sizeof *p);
         e->npend--;
     }
-    if (e->dfr.on) e->dfr.nend = e->nrun;      /* (nrun_max at the settle: the empty runs not counted) */
-    else if (e->nrun > e->nrun_max) e->nrun_max = e->nrun;
+    if (e->nrun > e->nrun_max) e->nrun_max = e->nrun;
     if (e->npend > e->npend_max) e->npend_max = e->npend;
     return e->nrun;
 }
@@ -4280,18 +4153,10 @@ static void finish_row(uint8_t *restrict bz, uint8_t *restrict lv, const uint8_t
         if (bz[x] == own) { lv[x] = et[x]; bz[x] = 0; }
 }
 
-void epd_set_pixel_ops(epd_engine *e, const epd_pixel_ops *ops)
-{
-    if (e->dfr.on && e->dfr.px && e->dfr.px != ops) e->dfr.on = 0;   /* (not collected: the runs keep their rect) */
-    e->px = ops;
-}
+void epd_set_pixel_ops(epd_engine *e, const epd_pixel_ops *ops) { e->px = ops; }
 
 void epd_advance(epd_engine *e, void (*done)(uint32_t id, void *arg), void *arg)
 {
-    for (int k = 0; e->dfr.on && k < EPD_CL_OWNERS; k++) {     /* (a deferred run ends: exact first) */
-        const epd_run *u = e->dfr.slot[k] >= 0 ? &e->run[e->dfr.slot[k]] : NULL;
-        if (u && u->nframes && u->id == e->dfr.id && u->frame + 1 >= u->nframes) epd_claim_settle(e, 1);
-    }
     e->fcount++;
     uint64_t fin = 0;
     for (int s = 0; s < EPD_MAX_UPD; s++) {

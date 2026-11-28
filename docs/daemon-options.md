@@ -63,8 +63,8 @@ The desktop session's panel daemon.
   output backend.
 - Environment read at start, in `main`: `GLASSINE_EPDD` (control lines, see
   [Control FIFO](control-fifo.md)), `GLASSINE_EPDD_WBF` (the waveform file, before the
-  config's), `GLASSINE_EPDD_GPU`, `GLASSINE_EPDD_GPE`, `GLASSINE_EPDD_GTARGET`
-  (GPU modes: `0`/`1`/`2`/`check`; `gpu` also `pad`), `GLASSINE_EPDD_HV` (`0`: no high
+  config's), `GLASSINE_EPDD_GPU`
+  (GPU mode: `0`/`1`/`2`/`check`/`pad`), `GLASSINE_EPDD_HV` (`0`: no high
   voltage, a dry run), `GLASSINE_EPDD_SRC`, and the knobs' `GLASSINE_*` variables (see
   [Runtime knobs](knobs.md)). `GLASSINE_EPDD_REEXEC`, `GLASSINE_EPDD_LIVE` and
   `GLASSINE_EPDD_EXECPROBE` are set by the daemon for its own re-exec; don't set them.

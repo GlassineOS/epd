@@ -81,7 +81,7 @@ static int dizzy_still_serial;
 static int dizzy_gpu, dizzy_form_layered;
 static uint8_t *wlsrc;
 static void *ing;
-static int gt_main(void) { return 0; }
+static int ing_main(void) { return 0; }
 enum { EPD_GDZ_BLOCK, EPD_GDZ_LAYERED };
 static int epd_ingest_dizzy_form(void *g, int form) { (void)g; return form; }
 static int epd_ingest_dizzy_src(const void *g) { (void)g; return 0; }

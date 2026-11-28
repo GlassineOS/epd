@@ -20,7 +20,6 @@
 
 #include <stdint.h>
 #include "epd-engine.h"
-#include "epd-gtarget.h"
 
 typedef struct epd_stream epd_stream;
 
@@ -53,17 +52,6 @@ typedef struct {
     uint64_t sub_n, sched_n;
     double sub_make_ms_sum, sub_make_ms_max, sub_lock_ms_sum, sub_lock_ms_max, sub_tgt_ms_sum, sub_tgt_ms_max;
     double sched_ms_sum, sched_ms_max, adv_ms_sum, adv_ms_max;
-    /* the engine state on the GPU (epd_stream_gpe): claims done there (lazy:
-     * slots from a probe), their time incl. the readback; blocked tests;
-     * check-mode whole-state compares; syncs down to the CPU's arrays */
-    uint64_t gpe_claims, gpe_lazy, gpe_queries, gpe_checked, gpe_syncs;
-    double gpe_ms_sum, gpe_ms_max, gpe_chk_ms_sum, gpe_chk_ms_max, gpe_sync_ms_sum, gpe_sync_ms_max;
-    /* GLASSINE_GPE_ASYNC=1 (deferred claims, epd_set_defer): claims deferred (their
-     * gpe_ms: the submit only), reports collected, the collects' time (the
-     * wait for the GPU incl.), settles inside an epd_schedule pass */
-    uint64_t gpe_deferred, gpe_collects, gpe_settle_waits;
-    double gpe_col_ms_sum, gpe_col_ms_max;
-    uint64_t gt_subs;                       /* stage 5: submits with a GPU target (epd_stream_submit_gt) */
     /* staggered cut steps (epd_stream_stagger): starts and ends,
      * their time (enter: the state up; exit: read back into the engine), the
      * cut steps taken, the frames (one GPU pass + finish each) */
@@ -88,9 +76,8 @@ typedef struct {
     int nrun_max, npend_max;
     /* the hand-off inbox (epd_stream_inbox): messages the drive
      * thread applied, the most in one drain, appends that waited for a slot
-     * (the ring full: the drive thread stuck in link work), GPU-target submits
-     * taken on a stale flag and turned into CPU copies */
-    uint64_t inbox_n, inbox_max, inbox_full, gt_fallback;
+     * (the ring full: the drive thread stuck in link work) */
+    uint64_t inbox_n, inbox_max, inbox_full;
 } epd_stats;
 
 /* hv: require the rails (1; the driver's hv parameter is set) or run without
@@ -100,16 +87,6 @@ uint32_t epd_stream_submit(epd_stream *s, epd_rect r, int mode, int full, const 
 /* ms until an update submitted over r now could start (what runs and waits
  * over r finishes; 0 = at once): glassine-epdd-desktop reads a motion run's next frame
  * just in time for it instead of every run_ms */
-/* stage 5: update targets made on the GPU (epd-gtarget.h). The
- * producer's layers, registered with the gpe in the stream thread once it
- * runs (NULL: none). Then epd_stream_submit_gt takes a handle instead of the
- * grey copy: the update's id (EPD_GT_DROPPED: taken, but nothing to do), or
- * 0 = refused (the gpe is off or the layers did not import yet): the handle
- * is still the caller's, who submits with epd_stream_submit instead. Before
- * the gpe or the GPU goes, pending GPU targets become CPU copies. */
-#define EPD_GT_DROPPED 0xffffffffu
-void epd_stream_set_gt(epd_stream *s, const struct epd_gt_provider *pv);
-uint32_t epd_stream_submit_gt(epd_stream *s, epd_rect r, int mode, int full, int gt, const uint8_t *grey, int stride);
 /* the last epd_stream_submit's parts in ms: target copy, lock wait, epd_submit_target */
 void epd_stream_last_submit(epd_stream *s, double *make_ms, double *lock_ms, double *tgt_ms);
 int epd_stream_free_ms(epd_stream *s, epd_rect r);
@@ -172,10 +149,8 @@ int epd_stream_gpu_dead(epd_stream *s);
 int epd_stream_levels_lost(epd_stream *s);
 /* epd_stream_gpu: before epd_stream_open: 1 drive frames on the GPU (-DEPD_GPU builds), 2 + checked against the CPU,
                                    3 only the GPU's scanout buffers, the CPU renders (diagnosis) */
-/* epd_stream_gpe: before epd_stream_open, with epd_stream_gpu 1: the engine's per-pixel state
-                                   on the GPU (1), checked against the CPU's (2); see epd-drm.c */
-/* staggered cut steps (see epd-drm.c; -DEPD_GPU, GPU drive frames,
- * gpe off): 1 on (default 0); ctl 1 the controller, pay its payback threshold */
+/* staggered cut steps (see epd-drm.c; -DEPD_GPU, GPU drive frames):
+ * 1 on (default 0); ctl 1 the controller, pay its payback threshold */
 /* epd_stream_stag_check: stagger=check: see epd-drm.c */
 /* epd_stream_stag_direct: stagger_direct=: see epd-drm.c */
 /* epd_stream_stag_warm: stagger_warm=on|off: see epd-drm.c (stag_warm) */
@@ -189,18 +164,17 @@ int epd_stream_levels_lost(epd_stream *s);
 /* epd_stream_stag_a21: stagger_a21= */
 /* epd_stream_jit: 1: render each frame just before it is due (default) */
 /* epd_stream_jit_size: 1: its lead by the next frame's size (epd-jit.h, default) / 0: one decaying max */
-/* 1 a submit, a GPU-target submit and
+/* 1 a submit and
  * the engine knobs (cut, temp, matched, nonblock, model, heal, snap) are
  * messages the drive thread applies in order at the top of its loop; the
  * submitter never waits for the stream lock (which the drive thread holds
  * through epd_schedule, 10-16 ms per hand-off before). Then epd_stream_submit
  * returns the stream's own id for the update (nonzero; the engine's ids stay
- * inside), epd_stream_submit_gt takes or refuses by the drive thread's last
- * published state, and epd_stream_free_ms reads a published view instead of
+ * inside), and epd_stream_free_ms reads a published view instead of
  * the engine. 0: the old direct path (live: glassine-epdd-desktop handoff=inbox|lock) */
 #ifdef EPD_HOST
 /* the host harness (-DEPD_HOST, test/epd-stream-test.c): every flipped scanout
- * buffer, every submit message applied (kind: 1 CPU target, 2 GPU target), and
+ * buffer, every submit message applied (kind: 1), and
  * a sleep inside epd_schedule's locked stretch (a long claim) */
 extern void (*epd_stream_host_flip)(uint32_t fb, const uint32_t *words, int lines);
 extern void (*epd_stream_host_applied)(uint32_t id, int kind, epd_rect r);
