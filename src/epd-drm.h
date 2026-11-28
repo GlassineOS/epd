@@ -46,11 +46,11 @@ typedef struct {
     uint64_t jit_n[4];
     double jit_lead_ms_sum[4];
     /* the step timeline: the hand-off (epd_stream_submit) split
-     * into the target copy (outside the lock), the wait for the lock and the
-     * engine's epd_submit_target under it; the stream thread's epd_schedule
+     * into the wait for the inbox (or the lock) and the engine's epd_submit
+     * on the drive thread; the stream thread's epd_schedule
      * and epd_advance (+ GPU finishing) under the lock, per rendered frame */
     uint64_t sub_n, sched_n;
-    double sub_make_ms_sum, sub_make_ms_max, sub_lock_ms_sum, sub_lock_ms_max, sub_tgt_ms_sum, sub_tgt_ms_max;
+    double sub_lock_ms_sum, sub_lock_ms_max, sub_tgt_ms_sum, sub_tgt_ms_max;
     double sched_ms_sum, sched_ms_max, adv_ms_sum, adv_ms_max;
     /* staggered cut steps (epd_stream_stagger): starts and ends,
      * their time (enter: the held steps armed; exit: the takeover), the
@@ -62,6 +62,7 @@ typedef struct {
      * evicts to their acks (summed over the runs), evicts taken over without
      * all acks, the runs' dma-buf sync time (ms, summed) */
     uint64_t stag_warms, stag_warm_px, stag_first;
+    uint64_t stag_lane_owed;                /* fit: lane pixels owed to a GC16 (a grey of the plane) */
     uint64_t stag_lane_arms, stag_lane_ack_frames, stag_lane_ack_late, stag_lane_dskip, stag_lane_finarmed, stag_lane_par;
     /* ... run ends' evicts / takeovers on the pool, the evicts' time (ms) */
     uint64_t stag_lane_xpar, stag_evicts;
@@ -81,13 +82,26 @@ typedef struct {
 /* hv: require the rails (1; the driver's hv parameter is set) or run without
  * them (0; dry run, nothing on the panel changes). */
 epd_stream *epd_stream_open(const char *wbf_path, int celsius, int hv);
-uint32_t epd_stream_submit(epd_stream *s, epd_rect r, int mode, int full, const uint8_t *grey, int stride);
+/* the content plane: grey[y * stride + x] the 8-bit grey of panel pixel
+ * (x, y), for the whole panel, set once before the first submit (the
+ * engine's epd_set_content). The stream reads it when it decides (a claim,
+ * an arm), without a lock: the caller writes it at any time and owes, for
+ * every write, a submit whose rect contains the written pixels. An update
+ * may show content newer than its submit, never older */
+void epd_stream_set_content(epd_stream *s, const uint8_t *grey, int stride);
+/* an update of rect r (clipped) to the content plane's greys: its id, 0 if
+ * empty or no content plane is set */
+uint32_t epd_stream_submit(epd_stream *s, epd_rect r, int mode, int full);
 /* ms until an update submitted over r now could start (what runs and waits
  * over r finishes; 0 = at once): glassine-epdd-desktop reads a motion run's next frame
  * just in time for it instead of every run_ms */
-/* the last epd_stream_submit's parts in ms: target copy, lock wait, epd_submit_target */
-void epd_stream_last_submit(epd_stream *s, double *make_ms, double *lock_ms, double *tgt_ms);
+/* the last epd_stream_submit's parts in ms: the inbox's (or the lock's) wait, the engine's epd_submit */
+void epd_stream_last_submit(epd_stream *s, double *lock_ms, double *tgt_ms);
 int epd_stream_free_ms(epd_stream *s, epd_rect r);
+/* whether an update submitted over r has not claimed yet (its content, the
+ * content plane there, not read: a second content written over r now would
+ * be the one it shows). glassine-epdd-desktop's grab waits on it (I10) */
+int epd_stream_unclaimed(epd_stream *s, epd_rect r);
 /* the engine's DC record (epd_dc_stats): largest |net drive frames|, pixels beyond limit */
 void epd_stream_dc(epd_stream *s, int limit, int *max_abs, long *over);
 /* the DC record (panel order, EPD_W x EPD_H) and the levels, copied under the lock */
@@ -199,15 +213,9 @@ void epd_stream_s4(epd_stream *s, char *b, size_t n);
  * part first (checked between update parts), so a claim or a frame waits at
  * most one update part. The stream thread never waits for an update job. A
  * second caller while a job runs (or n <= 1): every part on the caller.
- * epd_stream_set_upd_runner: the runner epd_stream_submit's target copy (the
- * levels) uses for rects of >= EPD_UPD_LEVELS_PX in EPD_UPD_LEVELS_PARTS row
- * parts (NULL: one pass, today). epd_stream_upd_fifo: 1 while the daemon runs
+ * epd_stream_upd_fifo: 1 while the daemon runs
  * update jobs at SCHED_FIFO (the stream thread then at 51, above them) */
 void epd_stream_upd_run(epd_stream *s, void (*fn)(void *, int), void *arg, int n);
-typedef void (*epd_upd_runner)(void *ctx, void (*fn)(void *, int), void *arg, int n);
-void epd_stream_set_upd_runner(epd_stream *s, epd_upd_runner run, void *ctx);
-#define EPD_UPD_LEVELS_PX (256 * 1024)
-#define EPD_UPD_LEVELS_PARTS 16
 /* jobs run, parts taken by workers / by the caller, jobs refused (busy: serial) */
 void epd_stream_upd_stats(epd_stream *s, unsigned long long *jobs, unsigned long long *wparts,
                           unsigned long long *cparts, unsigned long long *serial);

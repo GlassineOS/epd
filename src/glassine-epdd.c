@@ -158,7 +158,7 @@ static void frame(epd_stream *s, int c, const struct glassine_epd_msg *m)
         struct glassine_epd_rect all = { 0, 0, (int)surf_w(), (int)surf_h() };
         uint32_t n = m->nrect > GLASSINE_EPD_MAXRECT ? GLASSINE_EPD_MAXRECT : m->nrect;
         int x0 = W, y0 = H, x1 = -1, y1 = -1;
-        epd_stream_wait_idle(s);        /* a running update may still read grey */
+        epd_stream_wait_idle(s);        /* (pacing: a frame at a time; grey may change under a pending update, which reads it at its claim) */
         for (uint32_t i = 0; i < (n ? n : 1); i++) {
             struct glassine_epd_rect r = n ? m->rect[i] : all;
             epd_rect ch;
@@ -174,7 +174,7 @@ static void frame(epd_stream *s, int c, const struct glassine_epd_msg *m)
             epd_rect r = { x0, y0, x1 - x0 + 1, y1 - y0 + 1 };
             int page = (long)r.w * r.h * 2 > (long)W * H;
             if (page) r = (epd_rect){ 0, 0, W, H };
-            epd_stream_submit(s, r, EPD_GC16, page, grey, W);    /* (grey in panel coordinates, as epd_submit reads it) */
+            epd_stream_submit(s, r, EPD_GC16, page);             /* (its content: grey, the stream's content plane) */
         }
     }
     send(c, &done, sizeof done, MSG_NOSIGNAL);
@@ -217,7 +217,7 @@ static void sleep_panel(epd_stream *s)
             if (y > y1) y1 = y;
         }
     epd_rect r = { x0, y0, x1 - x0 + 1, y1 - y0 + 1 };
-    epd_stream_submit(s, r, EPD_GC16, 0, grey, W);
+    epd_stream_submit(s, r, EPD_GC16, 0);
     epd_stream_wait_idle(s);
     /* only a light that is on is switched off and remembered: a client that
      * dims the light itself (TWRP sets 0 before it blanks) keeps that job, and
@@ -279,6 +279,14 @@ static int serve(epd_stream *s, int c)
     }
 }
 
+/* the panel's start: the content plane (grey, white) registered, then the INIT */
+static void panel_start(epd_stream *s)
+{
+    memset(grey, 0xff, sizeof grey);
+    epd_stream_set_content(s, grey, W);     /* (every update's content, in panel coordinates) */
+    epd_stream_submit(s, (epd_rect){ 0, 0, W, H }, EPD_INIT, 1);
+}
+
 int main(int argc, char **argv)
 {
     const char *conf = "/etc/glassine/epd.conf", *sock = "/dev/socket/glassine-epd";
@@ -291,8 +299,7 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
     epd_stream *s = epd_stream_open(ad.waveform, celsius(), 1);
     if (!s) { fprintf(stderr, "glassine-epdd: no panel (waveform %s)\n", ad.waveform); return 1; }
-    memset(grey, 0xff, sizeof grey);
-    epd_stream_submit(s, (epd_rect){ 0, 0, W, H }, EPD_INIT, 1, grey, W);
+    panel_start(s);
 
     int l = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     struct sockaddr_un a = { .sun_family = AF_UNIX };

@@ -148,6 +148,7 @@ static epd_stream *hopen(const char *wbf, int inbox)
     memset(grey, 0xff, sizeof grey);
     epd_stream *s = epd_stream_open(wbf, 24, 1);
     if (!s) { fprintf(stderr, "epd-stream host: open failed\n"); exit(1); }
+    epd_stream_set_content(s, grey, EPD_W);     /* (every update's content: grey) */
     return s;
 }
 
@@ -168,7 +169,7 @@ static void blocker(epd_stream *s, epd_rect r)
 {
     hfill(r, 0x80);
     int n0 = __atomic_load_n(&nhash, __ATOMIC_ACQUIRE);
-    epd_stream_submit(s, r, EPD_GC16, 0, grey, EPD_W);
+    epd_stream_submit(s, r, EPD_GC16, 0);
     struct timespec ts = { 0, 1000000 };
     for (int k = 0; k < 2000 && __atomic_load_n(&nhash, __ATOMIC_ACQUIRE) < n0 + 2; k++) nanosleep(&ts, NULL);
 }
@@ -178,32 +179,32 @@ static void scene_frames(epd_stream *s)
     epd_rect card = { 0, 0, 768, 478 };
     for (int i = 0; i < 16; i++) hfill((epd_rect){ 16 + i * 46, 40, 46, 300 }, i * 17);
     hfill((epd_rect){ 16, 380, 736, 60 }, 0);
-    epd_stream_submit(s, card, EPD_GC16, 0, grey, EPD_W);
+    epd_stream_submit(s, card, EPD_GC16, 0);
     epd_stream_wait_idle(s);
     blocker(s, (epd_rect){ 300, 600, 1000, 300 });
     epd_rect q[4] = { { 300, 600, 200, 200 }, { 700, 600, 200, 200 }, { 1100, 600, 200, 200 }, { 400, 700, 200, 200 } };
-    for (int i = 0; i < 4; i++) { hfill(q[i], 0); epd_stream_submit(s, q[i], EPD_DU, 0, grey, EPD_W); }
+    for (int i = 0; i < 4; i++) { hfill(q[i], 0); epd_stream_submit(s, q[i], EPD_DU, 0); }
     epd_stream_wait_idle(s);
     blocker(s, (epd_rect){ 180, 990, 400, 100 });
     for (int i = 0; i < 8; i++) {           /* a pen stroke: touching pieces, merged from grey */
         epd_rect p = { 200 + i * 24, 1000 + i * 6, 30, 30 };
         hfill(p, 0);
-        epd_stream_submit(s, p, EPD_A2_OR_DU, 0, grey, EPD_W);
+        epd_stream_submit(s, p, EPD_A2_OR_DU, 0);
     }
     epd_stream_wait_idle(s);
     blocker(s, (epd_rect){ 1400, 200, 200, 200 });
     hfill((epd_rect){ 1400, 200, 200, 200 }, 0);
-    epd_stream_submit(s, (epd_rect){ 1450, 250, 100, 100 }, EPD_DU, 0, grey, EPD_W);
-    epd_stream_submit(s, (epd_rect){ 1400, 200, 200, 200 }, EPD_DU, 0, grey, EPD_W);   /* supersedes the first */
+    epd_stream_submit(s, (epd_rect){ 1450, 250, 100, 100 }, EPD_DU, 0);
+    epd_stream_submit(s, (epd_rect){ 1400, 200, 200, 200 }, EPD_DU, 0);   /* supersedes the first */
     epd_stream_wait_idle(s);
     memset(grey, 0xff, sizeof grey);
-    epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 0, grey, EPD_W);
+    epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 0);
     epd_stream_wait_idle(s);
 }
 
 #ifdef LIVE
 /* update : a scripted burst sequence through glassine-epdd-desktop's own
- * scan + commit (+ the levels of the big sends) into the stream, once per
+ * scan + commit into the stream, once per
  * placement: update_job=main (one pass), the stream's workers (gold + fifo),
  * the job's own pool at fifo and at nice, and the workers with worker_rt=nice.
  * Every step: two frames (a 1300 x 1672 window scrolled by 36 rows, and a
@@ -223,7 +224,6 @@ static uint64_t fnv(uint64_t h, const void *p, size_t n)
     for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; }
     return h;
 }
-static uint8_t upd_bgrey[EPD_W * EPD_H];
 static void update_suite(const char *wbf)
 {
     const char *se = getenv("GLASSINE_UPD_STEPS"), *so = getenv("GLASSINE_UPD_ONLY");
@@ -236,7 +236,6 @@ static void update_suite(const char *wbf)
     double ms[UPD_V], lvms[UPD_V];
     uint8_t *src = malloc((size_t)PW * PH);
     shadow = malloc((size_t)PW * PH);
-    memset(upd_bgrey, 0x80, sizeof upd_bgrey);
     static const int hows[5] = { C_ALL, C_BW, C_DITHER, C_THRESH, C_Q4 };
     int wrt0 = epd_stream_worker_rt;
     for (int v = 0; v < UPD_V; v++) {
@@ -251,7 +250,6 @@ static void update_suite(const char *wbf)
         upd_run = NULL; upd_ctx = NULL;
         if (v == 1 || v == 4 || v == 5) { upd_run = upd_tw; upd_ctx = s; }
         if (v == 2 || v == 3) { upd_pool_config(&upd_tp, NULL, 0, v == 3); upd_run = upd_pool_runner; upd_ctx = &upd_tp; }
-        epd_stream_set_upd_runner(s, upd_run, upd_ctx);
         memset(shadow, 0xff, (size_t)PW * PH);
         memset(src, 0xff, (size_t)PW * PH);
         ms[v] = lvms[v] = 0;
@@ -290,15 +288,18 @@ static void update_suite(const char *wbf)
             for (int i = 0; i < ch.n; i++) u = box_union(u, ch.b[i]);
             if (!box_empty(u)) {                /* (running before the boxes come: see blocker) */
                 int n0 = __atomic_load_n(&nhash, __ATOMIC_ACQUIRE);
-                epd_stream_submit(s, (epd_rect){ PW - u.y1, u.x0, u.y1 - u.y0, u.x1 - u.x0 }, EPD_GC16, 0, upd_bgrey, EPD_W);
+                hfill((epd_rect){ PW - u.y1, u.x0, u.y1 - u.y0, u.x1 - u.x0 }, 0x80);
+                epd_stream_submit(s, (epd_rect){ PW - u.y1, u.x0, u.y1 - u.y0, u.x1 - u.x0 }, EPD_GC16, 0);
                 struct timespec ts = { 0, 1000000 };
                 for (int w = 0; w < 2000 && __atomic_load_n(&nhash, __ATOMIC_ACQUIRE) < n0 + 2; w++) nanosleep(&ts, NULL);
             }
             double t2 = tsec();
-            for (int i = 0; i < ch.n; i++) {
+            for (int i = 0; i < ch.n; i++) {    /* (the boxes' committed grey into the stream's plane, then sent) */
                 box b = ch.b[i];
+                epd_rect r = { PW - b.y1, b.x0, b.y1 - b.y0, b.x1 - b.x0 };
+                for (int y = r.y; y < r.y + r.h; y++) memcpy(grey + (size_t)y * EPD_W + r.x, shadow + (size_t)y * PW + r.x, (size_t)r.w);
                 int mode = k % 4 == 3 ? EPD_GC16 : EPD_MODE_A2LEN(EPD_A2_OR_DU, 4);
-                epd_stream_submit(s, (epd_rect){ PW - b.y1, b.x0, b.y1 - b.y0, b.x1 - b.x0 }, mode, 0, shadow, PW);
+                epd_stream_submit(s, r, mode, 0);
             }
             double t3 = tsec();
             ms[v] += (t1 - t0 + t3 - t2) * 1e3;
@@ -310,7 +311,8 @@ static void update_suite(const char *wbf)
             epd_stream_wait_idle(s);
         }
         memset(shadow, 0xff, (size_t)PW * PH);
-        epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 0, shadow, PW);
+        memset(grey, 0xff, sizeof grey);
+        epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 0);
         epd_stream_wait_idle(s);
         nseq[v] = nhash < HMAX ? nhash : HMAX;
         memcpy(seq[v], hashes, (size_t)nseq[v] * sizeof hashes[0]);
@@ -327,7 +329,6 @@ static void update_suite(const char *wbf)
             CHECK(strstr(s4, " 0 jobs") == NULL && nw == 0, "update(workers + S4 jobs): %s, %ld pixels not white", s4, nw);
         }
         epd_stream_drive_overlap = ov0; epd_claim_bands = nb0;
-        epd_stream_set_upd_runner(s, NULL, NULL);
         unsigned long long j, w, c, sr;
         epd_stream_upd_stats(s, &j, &w, &c, &sr);
         epd_stream_close(s);
@@ -366,7 +367,7 @@ static int host_suite(const char *wbf)
     for (int i = 0; i < 200; i++) {
         sent[i] = (epd_rect){ (i % 40) * 40 + 8, (i / 40) * 40 + 8, 16, 16 };
         hfill(sent[i], 0);
-        got[i] = epd_stream_submit(s, sent[i], EPD_DU, 0, grey, EPD_W);
+        got[i] = epd_stream_submit(s, sent[i], EPD_DU, 0);
         CHECK(got[i] != 0, "order: submit %d refused", i);
     }
     epd_stream_wait_idle(s);
@@ -388,13 +389,13 @@ static int host_suite(const char *wbf)
         s = hopen(wbf, inbox);
         epd_stream_host_slow_sched_us = 20000;
         hfill((epd_rect){ 0, 0, EPD_W, 700 }, 0);
-        epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, 700 }, EPD_DU, 0, grey, EPD_W);
+        epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, 700 }, EPD_DU, 0);
         usleep(30000);                      /* the run is going: schedule + render every frame */
         for (int i = 0; i < 60; i++) {
             epd_rect r = { 20 + i * 30, 800, 24, 24 };
             hfill(r, 0);
             double t0 = hnow();
-            epd_stream_submit(s, r, EPD_DU, 0, grey, EPD_W);
+            epd_stream_submit(s, r, EPD_DU, 0);
             double w = (hnow() - t0) * 1e3;
             sumw[inbox] += w;
             if (w > maxw[inbox]) maxw[inbox] = w;
@@ -419,7 +420,7 @@ static int host_suite(const char *wbf)
         hfill(r, i & 1 ? 0xff : 0);
         int n0 = applied_n();
         double t0 = hnow();
-        epd_stream_submit(s, r, EPD_A2_OR_DU, 0, grey, EPD_W);
+        epd_stream_submit(s, r, EPD_A2_OR_DU, 0);
         for (int k = 0; applied_n() == n0 && k < 2000; k++) usleep(100);    /* (200 ms cap: a hang fails below) */
         double w = (t_applied - t0) * 1e3;
         CHECK(applied_n() > n0, "wake: round %d not applied within 200 ms", i);
@@ -434,7 +435,7 @@ static int host_suite(const char *wbf)
         hfill(r, i & 1 ? 0xff : 0);
         int n0 = applied_n();
         double t0 = hnow();
-        epd_stream_submit(s, r, EPD_A2_OR_DU, 0, grey, EPD_W);
+        epd_stream_submit(s, r, EPD_A2_OR_DU, 0);
         for (int k = 0; applied_n() == n0 && k < 2000; k++) usleep(100);
         double w = (t_applied - t0) * 1e3;
         CHECK(applied_n() > n0, "wake(down): round %d not applied within 200 ms", i);
@@ -468,10 +469,10 @@ static int host_suite(const char *wbf)
         s = hopen(wbf, inbox);
         epd_rect r = { 300, 300, 200, 200 };
         hfill(r, 0);
-        epd_stream_submit(s, r, EPD_DU, 0, grey, EPD_W);     /* (the first DU fills the engine's table) */
+        epd_stream_submit(s, r, EPD_DU, 0);     /* (the first DU fills the engine's table) */
         epd_stream_wait_idle(s);
         hfill(r, 0xff);
-        epd_stream_submit(s, r, EPD_DU, 0, grey, EPD_W);
+        epd_stream_submit(s, r, EPD_DU, 0);
         fm[inbox][0] = epd_stream_free_ms(s, r);
         usleep(120000);
         fm[inbox][1] = epd_stream_free_ms(s, r);
@@ -488,7 +489,7 @@ static int host_suite(const char *wbf)
     /* idle: wait_idle right after the submit */
     s = hopen(wbf, 1);
     hfill((epd_rect){ 500, 500, 100, 100 }, 0);
-    epd_stream_submit(s, (epd_rect){ 500, 500, 100, 100 }, EPD_DU, 0, grey, EPD_W);
+    epd_stream_submit(s, (epd_rect){ 500, 500, 100, 100 }, EPD_DU, 0);
     epd_stream_wait_idle(s);
     epd_stream_stats(s, &st);
     CHECK(applied_n() == 1 && st.frames >= 10, "idle: wait_idle returned with %d applied, %llu frames", applied_n(), (unsigned long long)st.frames);
@@ -498,20 +499,20 @@ static int host_suite(const char *wbf)
     uint64_t f0, f1;
     hfill((epd_rect){ 500, 500, 100, 100 }, 0xff);
     epd_stream_stats_reset(s);
-    epd_stream_submit(s, (epd_rect){ 500, 500, 100, 100 }, EPD_DU, 0, grey, EPD_W);
+    epd_stream_submit(s, (epd_rect){ 500, 500, 100, 100 }, EPD_DU, 0);
     epd_stream_wait_idle(s);
     epd_stream_stats(s, &st);
     f0 = st.frames;
     epd_stream_set_cut(s, 4);
     hfill((epd_rect){ 500, 500, 100, 100 }, 0);
     epd_stream_stats_reset(s);
-    epd_stream_submit(s, (epd_rect){ 500, 500, 100, 100 }, EPD_DU, 0, grey, EPD_W);
+    epd_stream_submit(s, (epd_rect){ 500, 500, 100, 100 }, EPD_DU, 0);
     epd_stream_wait_idle(s);
     epd_stream_stats(s, &st);
     f1 = st.frames;
     epd_stream_set_cut(s, 0);
     hfill((epd_rect){ 500, 500, 100, 100 }, 0xff);
-    epd_stream_submit(s, (epd_rect){ 500, 500, 100, 100 }, EPD_DU, 0, grey, EPD_W);
+    epd_stream_submit(s, (epd_rect){ 500, 500, 100, 100 }, EPD_DU, 0);
     epd_stream_wait_idle(s);
     fprintf(stderr, "epd-stream host: knobs: DU %llu frames, cut 4: %llu\n", (unsigned long long)f0, (unsigned long long)f1);
     CHECK(f1 + 4 == f0, "knobs: set_cut(4) through the inbox: %llu -> %llu frames", (unsigned long long)f0, (unsigned long long)f1);
@@ -554,11 +555,11 @@ static int host_suite(const char *wbf)
         for (int i = 0; i < 12; i++) {
             for (int y = 60; y < 1360; y++)
                 for (int x = 0; x < EPD_W; x++) grey[(size_t)y * EPD_W + x] = ((x / 9 + y / 13 + i * 3) % 5) ? 0xff : 0;
-            epd_stream_submit(s, (epd_rect){ 0, 60, EPD_W, 1300 }, EPD_MODE_A2LEN(EPD_A2_OR_DU, 6), 0, grey, EPD_W);
+            epd_stream_submit(s, (epd_rect){ 0, 60, EPD_W, 1300 }, EPD_MODE_A2LEN(EPD_A2_OR_DU, 6), 0);
             usleep(30000);
         }
         memset(grey, 0xff, sizeof grey);
-        epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 0, grey, EPD_W);
+        epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 0);
         double tw = hnow();
         epd_stream_wait_idle(s);
         char s4[256];
@@ -581,6 +582,93 @@ static int host_suite(const char *wbf)
         epd_claim_bands = nb0;
     }
 
+    /* content : the submitter writes the plane while the drive thread claims
+     * from it (4 bands on the workers, drive_overlap): rects of greys and of
+     * black/white, each written then submitted (DU, GC16, cut A2_OR_DU),
+     * some rewritten while their update waits; a claim may see a rect half
+     * written (torn), the submit after the write claims the rest. Drained:
+     * every pixel shows the plane's level */
+    {
+        int ov0 = epd_stream_drive_overlap, nb0 = epd_claim_bands;
+        epd_stream_drive_overlap = 1;
+        epd_claim_bands = 4;
+        s = hopen(wbf, 1);
+        epd_stream_set_nonblock(s, 2);
+        uint32_t rs = 99;
+        for (int i = 0; i < 300; i++) {
+            rs = rs * 1103515245u + 12345u;
+            int w = 32 + (int)(rs >> 8) % 900, h = 32 + (int)(rs >> 12) % 700;
+            epd_rect r = { (int)(rs >> 4) % (EPD_W - w), (int)(rs >> 16) % (EPD_H - h), w, h };
+            int kind = (rs >> 20) % 3, ph = (rs >> 24) & 7;
+            for (int y = r.y; y < r.y + r.h; y++)
+                for (int x = r.x; x < r.x + r.w; x++) {
+                    int k = (x / 7 + y / 5 + ph) & 3;
+                    grey[(size_t)y * EPD_W + x] = kind ? (k & 1 ? 0xff : 0) : (uint8_t)(k * 0x55);
+                }
+            int mode = kind == 0 ? EPD_GC16 : kind == 1 ? EPD_DU : EPD_MODE_A2LEN(EPD_A2_OR_DU, (int)(rs >> 9) % 5);
+            epd_stream_submit(s, r, mode, 0);
+            if (!(i % 7)) usleep(2000 + (int)(rs >> 10) % 8000);
+        }
+        epd_stream_wait_idle(s);
+        static int16_t dc[EPD_W * EPD_H];
+        static uint8_t lv[EPD_W * EPD_H];
+        int r;
+        epd_stream_dc_map(s, dc, lv, NULL, &r);
+        long nd = 0;
+        for (size_t i = 0; i < sizeof lv; i++) nd += lv[i] != (grey[i] & 0xF0) >> 3;
+        epd_stream_stats(s, &st);
+        fprintf(stderr, "epd-stream host: content: 300 writes + submits under drive_overlap, merged %llu superseded %llu; %ld pixels not the plane's\n",
+                (unsigned long long)st.merged, (unsigned long long)st.superseded, nd);
+        CHECK(nd == 0, "content: drained, %ld pixels not the plane's", nd);
+        memset(grey, 0xff, sizeof grey);
+        epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 0);
+        epd_stream_wait_idle(s);
+        epd_stream_close(s);
+        epd_stream_drive_overlap = ov0;
+        epd_claim_bands = nb0;
+    }
+
+    /* unclaimed (I10, glassine-epdd-desktop's grab waits on it): a DU behind a
+     * running GC16 is unclaimed over its rect (not beside it) until the
+     * GC16 ends and it claims; both paths. Then the popup pair the way the
+     * daemon does it: the dither, its DU, the wait, the greys, their GC16 */
+    for (int ib = 0; ib < 2; ib++) {
+        s = hopen(wbf, ib);
+        epd_rect card = { 400, 300, 600, 400 }, beside = { 1200, 300, 300, 300 };
+        blocker(s, card);
+        hfill(card, 0);
+        epd_stream_submit(s, card, EPD_DU, 0);
+        int u0 = epd_stream_unclaimed(s, card), ub = epd_stream_unclaimed(s, beside), ui = epd_stream_unclaimed(s, (epd_rect){ 500, 400, 10, 10 });
+        double t0 = hnow();
+        while (epd_stream_unclaimed(s, card) && hnow() - t0 < 5) usleep(500);
+        double tw = hnow() - t0;
+        CHECK(u0 && ui && !ub, "unclaimed(%s): over the DU %d, inside it %d, beside it %d (want 1 1 0)", ib ? "inbox" : "lock", u0, ui, ub);
+        CHECK(tw < 5, "unclaimed(%s): the DU never claimed", ib ? "inbox" : "lock");
+        epd_stream_wait_idle(s);
+        CHECK(!epd_stream_unclaimed(s, card), "unclaimed(%s): idle, still unclaimed", ib ? "inbox" : "lock");
+        for (int y = card.y; y < card.y + card.h; y++)
+            for (int x = card.x; x < card.x + card.w; x++) grey[(size_t)y * EPD_W + x] = (x ^ y) & 3 ? 0xff : 0;
+        epd_stream_submit(s, card, EPD_DU, 0);
+        t0 = hnow();
+        while (epd_stream_unclaimed(s, card) && hnow() - t0 < 5) usleep(500);
+        for (int y = card.y; y < card.y + card.h; y++)
+            for (int x = card.x; x < card.x + card.w; x++) grey[(size_t)y * EPD_W + x] = (uint8_t)((x - card.x) / 40 * 17);
+        epd_stream_submit(s, card, EPD_GC16, 0);
+        epd_stream_wait_idle(s);
+        static int16_t dc[EPD_W * EPD_H];
+        static uint8_t lv[EPD_W * EPD_H];
+        int r;
+        epd_stream_dc_map(s, dc, lv, NULL, &r);
+        long nd = 0;
+        for (size_t i = 0; i < sizeof lv; i++) nd += lv[i] != (grey[i] & 0xF0) >> 3;
+        CHECK(nd == 0, "unclaimed(%s): the popup pair drained, %ld pixels not the plane's", ib ? "inbox" : "lock", nd);
+        fprintf(stderr, "epd-stream host: unclaimed (%s): the DU behind a GC16 claimed after %.0f ms\n", ib ? "inbox" : "lock", tw * 1e3);
+        memset(grey, 0xff, sizeof grey);
+        epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 0);
+        epd_stream_wait_idle(s);
+        epd_stream_close(s);
+    }
+
 #ifdef LIVE
     update_suite(wbf);
 #endif
@@ -598,8 +686,12 @@ static void scroll(epd_stream *s, int n, int ph)
 {
     for (int i = 0; i < n; i++) {
         for (int y = 60; y < 1360; y++)
-            for (int x = 0; x < EPD_W; x++) grey[(size_t)y * EPD_W + x] = ((x / 11 + y / 17 + (i + ph) * 4) % 6) ? 0xff : 0;
-        epd_stream_submit(s, (epd_rect){ 0, 60, EPD_W, 1300 }, EPD_MODE_A2LEN(EPD_A2, 3), 0, grey, EPD_W);
+            for (int x = 0; x < EPD_W; x++) {
+                int k = (x / 11 + y / 17 + (i + ph) * 4) % 6;
+                /* (ph 7: grey cells too, which no lane may target: owed to a GC16) */
+                grey[(size_t)y * EPD_W + x] = ph == 7 && k == 3 && ((x / 11) & 7) == 0 ? 0x80 : k ? 0xff : 0;
+            }
+        epd_stream_submit(s, (epd_rect){ 0, 60, EPD_W, 1300 }, EPD_MODE_A2LEN(EPD_A2, 3), 0);
         usleep(30000);
     }
 }
@@ -620,17 +712,39 @@ static int stagger_suite(const char *wbf)
     epd_stream *s = hopen(wbf, 1);
     if (epd_stream_gpu_dead(s)) { fprintf(stderr, "epd-stream host: stagger: no GPU drive frames (skipped)\n"); epd_stream_close(s); return 0; }
     hfill((epd_rect){ 1800, 1380, 40, 20 }, 0);     /* (the link up first: before it the inbox's steps arrive at once) */
-    epd_stream_submit(s, (epd_rect){ 1800, 1380, 40, 20 }, EPD_DU, 0, grey, EPD_W);
+    epd_stream_submit(s, (epd_rect){ 1800, 1380, 40, 20 }, EPD_DU, 0);
     epd_stream_wait_idle(s);
     scroll(s, 20, 0);
     hfill((epd_rect){ 400, 400, 600, 400 }, 0x40);
-    epd_stream_submit(s, (epd_rect){ 400, 400, 600, 400 }, EPD_GC16, 0, grey, EPD_W);
+    epd_stream_submit(s, (epd_rect){ 400, 400, 600, 400 }, EPD_GC16, 0);
     usleep(200000);
     scroll(s, 20, 3);
     epd_stream_wait_idle(s);
     usleep(300000);                         /* (the quiet end of the last run) */
+    /* greys in the scrolled content (I9: lanes hold black/white only): the
+     * lanes leave them, owed boxes drive them by GC16; drained = the plane */
+    epd_stats so;
+    epd_stream_stats(s, &so);
+    scroll(s, 12, 7);
+    epd_stream_wait_idle(s);
+    usleep(300000);
+    epd_stream_wait_idle(s);
+    {
+        static int16_t dc0[EPD_W * EPD_H];
+        static uint8_t lv0[EPD_W * EPD_H];
+        int r0;
+        epd_stream_dc_map(s, dc0, lv0, NULL, &r0);
+        long ng = 0;
+        for (size_t i = 0; i < sizeof lv0; i++) ng += lv0[i] != (grey[i] & 0xF0) >> 3;
+        epd_stats sg;
+        epd_stream_stats(s, &sg);
+        fprintf(stderr, "epd-stream host: stagger (greys): %llu lane pixels owed to a GC16, %ld pixels not the plane's\n",
+                (unsigned long long)(sg.stag_lane_owed - so.stag_lane_owed), ng);
+        CHECK(sg.stag_lane_owed > so.stag_lane_owed, "stagger (greys): no lane pixel owed (the case not reached)");
+        CHECK(ng == 0, "stagger (greys): drained, %ld pixels not the plane's", ng);
+    }
     memset(grey, 0xff, sizeof grey);
-    epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 0, grey, EPD_W);
+    epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 0);
     epd_stream_wait_idle(s);
     epd_stats st;
     epd_stream_stats(s, &st);
@@ -702,6 +816,7 @@ int main(int argc, char **argv)
     int hold = argc > 5 ? atoi(argv[5]) : 2;
     epd_stream_verbose = 1;
     epd_stream *s = epd_stream_open(argv[1], c, hv);
+    if (s) epd_stream_set_content(s, grey, EPD_W);
     if (!s) return 1;
     memset(grey, 0xff, sizeof grey);
     double t0 = now();
@@ -710,24 +825,24 @@ int main(int argc, char **argv)
         epd_rect r = { 0, 0, 768, 478 };
         for (int i = 0; i < 16; i++) fill((epd_rect){ 16 + i * 46, 40, 46, 300 }, i * 17);
         fill((epd_rect){ 16, 380, 736, 60 }, 0);
-        epd_stream_submit(s, r, EPD_GC16, 0, grey, EPD_W);
+        epd_stream_submit(s, r, EPD_GC16, 0);
         epd_stream_wait_idle(s);
         fprintf(stderr, "card on after %.0f ms\n", (now() - t0) * 1e3);
         sleep(hold);
         fill(r, 0xff);
-        epd_stream_submit(s, r, EPD_GC16, 0, grey, EPD_W);
+        epd_stream_submit(s, r, EPD_GC16, 0);
     } else if (!strcmp(scene, "squares")) {
         epd_rect q[4] = { { 300, 300, 200, 200 }, { 700, 300, 200, 200 }, { 1100, 300, 200, 200 }, { 400, 400, 200, 200 } };
         for (int i = 0; i < 4; i++) {
             fill(q[i], 0);
-            epd_stream_submit(s, q[i], EPD_DU, 0, grey, EPD_W);
+            epd_stream_submit(s, q[i], EPD_DU, 0);
             usleep(60000);
         }
         epd_stream_wait_idle(s);
         fprintf(stderr, "squares on after %.0f ms\n", (now() - t0) * 1e3);
         sleep(hold);
         memset(grey, 0xff, sizeof grey);
-        epd_stream_submit(s, (epd_rect){ 300, 300, 1000, 300 }, EPD_DU, 0, grey, EPD_W);
+        epd_stream_submit(s, (epd_rect){ 300, 300, 1000, 300 }, EPD_DU, 0);
     } else if (!strcmp(scene, "a2")) {
         /* the WBF's A2 (10 frames) via A2_OR_DU: three black squares, one at
          * a time with the link kept warm (first frame without the wake-up),
@@ -738,7 +853,7 @@ int main(int argc, char **argv)
         for (int i = 0; i < 3; i++) {
             double t = now();
             fill(q[i], 0);
-            epd_stream_submit(s, q[i], EPD_A2_OR_DU, 0, grey, EPD_W);
+            epd_stream_submit(s, q[i], EPD_A2_OR_DU, 0);
             epd_stream_wait_idle(s);
             fprintf(stderr, "square %d: %.0f ms\n", i, (now() - t) * 1e3);
         }
@@ -747,18 +862,18 @@ int main(int argc, char **argv)
         usleep(150000);
         memset(grey, 0xff, sizeof grey);
         double t = now();
-        epd_stream_submit(s, (epd_rect){ 300, 900, 760, 160 }, EPD_A2_OR_DU, 0, grey, EPD_W);
+        epd_stream_submit(s, (epd_rect){ 300, 900, 760, 160 }, EPD_A2_OR_DU, 0);
         epd_stream_wait_idle(s);
         fprintf(stderr, "erase: %.0f ms\n", (now() - t) * 1e3);
     } else if (!strcmp(scene, "full")) {
         for (int y = 0; y < EPD_H; y++)
             for (int x = 0; x < EPD_W; x++) grey[(size_t)y * EPD_W + x] = (x * 16 / EPD_W) * 17;
-        epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 0, grey, EPD_W);
+        epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 0);
         epd_stream_wait_idle(s);
         fprintf(stderr, "ramp on after %.0f ms\n", (now() - t0) * 1e3);
         sleep(hold);
         memset(grey, 0xff, sizeof grey);
-        epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 0, grey, EPD_W);
+        epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 0);
     } else { fprintf(stderr, "unknown scene %s\n", scene); epd_stream_close(s); return 2; }
 
     epd_stream_wait_idle(s);

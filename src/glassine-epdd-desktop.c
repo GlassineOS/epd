@@ -356,9 +356,6 @@
  * stagger_idle=pixel|shared ctl 4: the idle per pixel as ctl 3's K (pixel,
  * default) or the shared word-diagonal mask (shared: cheaper
  * on the GPU, 32 px columns idle together). From the next run
- * target_pool=N the update targets' buffers of 128 KB and more kept for
- * reuse, 0..8 (0 = off: malloc/free each, as before);
- * default 4. The same output; "stats" prints the hits
  * stagger_a21=on|off ctl 3: A2/1 -- an A2/2 run's steps at G 1 (every pixel
  * decides on every panel frame, a pulse a frame, an idle
  * after K) instead of G 2. Default off, next run
@@ -657,8 +654,8 @@ static void main_sched_apply(void)
  * scan scan shift measure_shift (the motion estimate)
  * policy pol_step + the profile lookup + pol_burst dizzy dz_prep (dizzy's dots before the lock)
  * commit the commit loop (incl. dizzy's locked part)
- * send run_actions after the commit (the sends: target + hand-off)
- * target ... of which epd_target_make append ... the inbox append (or the stream lock)
+ * send run_actions after the commit (the sends: the hand-offs)
+ * append ... of which the inbox append (or the stream lock)
  * subs submits (count) total the burst, start to end
  * Summary every prof_every s on stderr ("epd-prof main ..."); main_prof_csv=PATH: one row per burst.
  * With drive_prof on the sends carry end-to-end stamps (epd_stream_set_origin): the burst's
@@ -667,9 +664,9 @@ static void main_sched_apply(void)
 enum { MT_RUN, MT_STILL, MT_N };
 static const char *const mt_name[MT_N] = { "burst-run", "burst-still" };
 enum { MF_SNAP, MF_ING_WAIT, MF_ING_READ, MF_ING_N, MF_CONV, MF_SCAN, MF_SHIFT, MF_POLICY, MF_DIZZY,
-       MF_COMMIT, MF_SEND, MF_TARGET, MF_APPEND, MF_SUBS, MF_TOTAL, MF_N };
+       MF_COMMIT, MF_SEND, MF_APPEND, MF_SUBS, MF_TOTAL, MF_N };
 static const char *const mf_name[MF_N] = { "snap", "ing_wait", "ing_read", "ing_n", "conv", "scan", "shift",
-                                           "policy", "dizzy", "commit", "send", "target", "append", "subs", "total" };
+                                           "policy", "dizzy", "commit", "send", "append", "subs", "total" };
 static int main_prof;                   /* main_prof=on|off */
 static epd_prof *mprof;                 /* (allocated at the first on) */
 static float mcur[MF_N];                /* the burst being recorded */
@@ -833,7 +830,7 @@ static void upd_parse(const char *cmd)
  * eink.conf "@" line, a control line) is ignored, with one log line each */
 static void removed_knobs(const char *cmd)
 {
-    static const char *const gone[] = { "gpe=", "gtarget=", "ingest=gpu", "ingest=check", "drive_state=tex", "stagger_state=" };
+    static const char *const gone[] = { "gpe=", "gtarget=", "ingest=gpu", "ingest=check", "drive_state=tex", "stagger_state=", "target_pool=" };
     for (size_t i = 0; i < sizeof gone / sizeof *gone; i++)
         for (const char *v = cmd; (v = strstr(v, gone[i])); v++)
             if (v == cmd || !(isalnum((unsigned char)v[-1]) || v[-1] == '_'))
@@ -1074,13 +1071,13 @@ static void eng_update(const struct onyx_epdc_update *u)
     /* update_mode 2 (engine only): a flash of just the pixels that need one (epd_submit full 2) */
     epd_rect r = { u->x, u->y, u->width, u->height };
     int full = u->update_mode == 2 ? 2 : u->update_mode == 1;
-    epd_stream_submit(eng, r, mode, full, shadow, PW);
+    epd_stream_submit(eng, r, mode, full);
     tm.submit += tsec() - t0;
     tm.sub++;
     if (MP_ON && pthread_equal(pthread_self(), main_thread)) {     /* (the pen thread's submits: not the burst's) */
-        double mk, lk, tg;
-        epd_stream_last_submit(eng, &mk, &lk, &tg);
-        mcur[MF_TARGET] += (float)mk; mcur[MF_APPEND] += (float)lk; mcur[MF_SUBS] += 1;
+        double lk, tg;
+        epd_stream_last_submit(eng, &lk, &tg);
+        mcur[MF_APPEND] += (float)lk; mcur[MF_SUBS] += 1;
     }
 }
 
@@ -1092,14 +1089,14 @@ static void ebc_update(const struct onyx_epdc_update *u0, const char *what)
         eng_update(&u);
         /* a2 = the cut (0: uncut); busy = how long the area is taken from now
          * on (the engine's epd_stream_free_ms, payback runs excluded) */
-        /* hand-off = copy (the target, outside the lock) + lock (the wait for
-         * the stream thread) + engine (epd_submit_target): */
+        /* hand-off = lock (the wait for the inbox or the stream thread) +
+         * engine (epd_submit, on the drive thread): */
         if (verbose) {
-            double mk, lk, tg;
-            epd_stream_last_submit(eng, &mk, &lk, &tg);
-            fprintf(stderr, "update %s %s panel x=%d y=%d w=%d h=%d t=%lld a2 %d busy %d ms, hand-off copy %.1f lock %.1f engine %.1f ms\n", u.waveform_mode == WF_DU ? "DU  " : "GC16",
+            double lk, tg;
+            epd_stream_last_submit(eng, &lk, &tg);
+            fprintf(stderr, "update %s %s panel x=%d y=%d w=%d h=%d t=%lld a2 %d busy %d ms, hand-off lock %.1f engine %.1f ms\n", u.waveform_mode == WF_DU ? "DU  " : "GC16",
                     what, u.x, u.y, u.width, u.height, (long long)(now_ms() % 1000000), send_a2len,
-                    epd_stream_free_ms(eng, (epd_rect){ u.x, u.y, u.width, u.height }), mk, lk, tg);
+                    epd_stream_free_ms(eng, (epd_rect){ u.x, u.y, u.width, u.height }), lk, tg);
         }
         return;
     }
@@ -2608,20 +2605,31 @@ static void upd_apply(void)
         where = k ? "its own helpers, pinned" : "its own helpers, unpinned";
     }
     __atomic_store_n(&epd_stream_upd_fifo, update_job && update_rt == 0, __ATOMIC_RELAXED);
-    if (eng) epd_stream_set_upd_runner(eng, upd_run, upd_ctx);
     fprintf(stderr, "glassine-epdd-desktop: update_job=%s update_cpus=%s%s update_rt=%s worker_rt=%s (%s)\n", update_job ? "pool" : "main",
             update_cpus == 0 ? "gold" : update_cpus == 1 ? "silver" : "", update_cpus == 2 ? update_list : "",
             update_rt ? "nice" : "fifo", __atomic_load_n(&epd_stream_worker_rt, __ATOMIC_RELAXED) ? "nice" : "fifo", where);
 }
 
 /* scan + commit everything (a GC16 of the result must follow) */
-static void grab(Display *dpy, Window root, box b, int all, boxlist *out)
+static void frame_keep(frame *f, unsigned after);
+static int frame_kept(const frame *f, unsigned after);
+/* keep: the pen's ink drawn after dfr id `keep` stays as shadow has it (0: none; see dfr) */
+static void grab_k(Display *dpy, Window root, box b, int all, boxlist *out, unsigned keep)
 {
     double t0 = tsec();
     frame f = snap(dpy, root, b, src_fb);       /* the slow part: unlocked */
     double t1 = tsec();
     if (!f.g) return;
     pthread_mutex_lock(&buf_mu);
+    if (keep && frame_kept(&f, keep)) {         /* (a copy of its own: snap may read in place, read-only) */
+        uint8_t *g = fbuf_get((size_t)f.w * f.h);
+        if (g) {
+            for (int r = 0; r < f.h; r++) memcpy(g + (size_t)r * f.w, f.g + (size_t)r * f.s, (size_t)f.w);
+            fbuf_put(f.g);
+            f.g = g; f.s = f.w;
+            frame_keep(&f, keep);
+        }
+    }
     if (out) scan(&f, all, out);
     commit(&f, all, C_ALL);
     pthread_mutex_unlock(&buf_mu);
@@ -2631,6 +2639,8 @@ static void grab(Display *dpy, Window root, box b, int all, boxlist *out)
     if (t1 - t0 > tm.snap_max) tm.snap_max = t1 - t0;
     tm.commit += tsec() - t1;
 }
+
+static void grab(Display *dpy, Window root, box b, int all, boxlist *out) { grab_k(dpy, root, b, all, out, 0); }
 
 /* "srccheck": the same rect from both sources; they must agree pixel by pixel */
 static void src_check(Display *dpy, Window root, int W, int H)
@@ -3882,6 +3892,21 @@ static volatile int pen_ok = 1;            /* main: the policy is awake */
 static volatile int pen_inking;            /* drawing, or the hover hold (INK_HOVER_MS) */
 static volatile int64_t pen_input_ms;      /* last pen activity (touch / hover) */
 static boxlist ink_new;                    /* inked since the main loop looked; buf_mu */
+/* inked while an action waits for a claim (see dfr): a waiting grab keeps
+ * the boxes inked after it was queued as the pen drew them (seq: when, in
+ * dfr's ids; a full list joins the last box); buf_mu */
+#define DFR_INK 32
+static struct { box b[DFR_INK]; unsigned seq[DFR_INK]; int n; } dfr_ink;
+static int dfr_live;                       /* (atomic) actions wait: the pen notes its boxes */
+static unsigned dfr_seq;                   /* (atomic) the last id queued */
+static void ink_note(box b)                /* (buf_mu held) */
+{
+    list_add(&ink_new, b);
+    if (!__atomic_load_n(&dfr_live, __ATOMIC_ACQUIRE)) return;
+    unsigned q = __atomic_load_n(&dfr_seq, __ATOMIC_ACQUIRE);
+    if (dfr_ink.n == DFR_INK) { dfr_ink.b[DFR_INK - 1] = box_union(dfr_ink.b[DFR_INK - 1], b); dfr_ink.seq[DFR_INK - 1] = q; return; }
+    dfr_ink.b[dfr_ink.n] = b; dfr_ink.seq[dfr_ink.n++] = q;
+}
 static int pen_pipe[2] = { -1, -1 };
 
 static void pen_notify(void)
@@ -3913,7 +3938,7 @@ static void *pen_bench(void *arg)
         pthread_mutex_lock(&buf_mu);
         box b = ink_seg(&disc, &st, &pt, 0);
         send(b, WF_DU, M_PART, 0);
-        list_add(&ink_new, b);
+        ink_note(b);
         pthread_mutex_unlock(&buf_mu);
         pen_notify();
         usleep(2800);
@@ -3956,8 +3981,8 @@ static void *pen_thread(void *arg)
             if (lost) break;
             if (!box_empty(b) && pen_ok) {
                 pthread_mutex_lock(&buf_mu);
+                ink_note(b);
                 send(b, WF_DU, M_PART, 0);
-                list_add(&ink_new, b);
                 pthread_mutex_unlock(&buf_mu);
                 inked = 1;
             }
@@ -3975,8 +4000,8 @@ static void *pen_thread(void *arg)
             box hb = halo_flush();
             if (!box_empty(hb) && pen_ok) {
                 pthread_mutex_lock(&buf_mu);
+                ink_note(hb);
                 send(hb, WF_DU, M_PART, 0);
-                list_add(&ink_new, hb);
                 pthread_mutex_unlock(&buf_mu);
                 inked = 1;
             }
@@ -4179,20 +4204,244 @@ static void vlog(const char *fmt, ...)
     va_end(ap);
 }
 
-/* carry out the policy's decisions, in order */
+/* one of the policy's decisions; fr: a grab's own frame (paint_frame's), else
+ * the grab reads the source */
+static void act_one(Display *dpy, Window root, const action *a, const frame *fr)
+{
+    switch (a->kind) {
+    case A_SEND:     pthread_mutex_lock(&buf_mu); send(a->b, a->wf, a->mode, a->n); pthread_mutex_unlock(&buf_mu); break;
+    case A_GRAB:
+    case A_GRAB_ALL:
+        if (fr) { pthread_mutex_lock(&buf_mu); commit(fr, a->kind == A_GRAB_ALL, C_ALL); pthread_mutex_unlock(&buf_mu); }
+        else if (a->kind == A_GRAB) grab(dpy, root, a->b, 0, NULL);
+        else { boxlist ignore = {0}; grab(dpy, root, a->b, 1, &ignore); }
+        break;
+    case A_CUT:      pthread_mutex_lock(&buf_mu); set_cut(a->n); pthread_mutex_unlock(&buf_mu); break;
+    case A_BANNER:   boost_set(0);           /* suspend follows: no clocks held up */
+                     pthread_mutex_lock(&buf_mu);
+                     if (pill_px) pill_draw(); else sleep_banner(pol.W, pol.H);
+                     pthread_mutex_unlock(&buf_mu); break;
+    }
+}
+
+/* ---- one content per area in flight (I10) -----------------------------------
+ * The engine reads the content (shadow, its content plane) when an update
+ * claims, not when it is sent. A grab commits a second content (the exact
+ * greys) over an area: the popup paint (a dithered DU, the grab, a GC16), the
+ * cleanups. Done while an update over that area has not claimed, that update
+ * would show the grab's content (the DU: the greys' black and white only, the
+ * card's fast first paint gone). So a grab over an area with an unclaimed
+ * update waits for the claim (epd_stream_unclaimed), with the rest of ITS
+ * action list. Everything else goes on: an action of a later list waits only
+ * if it overlaps a waiting one (the order of contents per area), and the
+ * main loop holds back only the damage over a waiting action's area (see
+ * dfr_split: only the part over it); bursts elsewhere start as usual. A
+ * full-panel send (M_SCREEN) and the banner count as over everything. Cuts
+ * (A_CUT) never wait: the engine reads the cut when an update claims (any
+ * DU then), not when it is submitted, so a waiting DU gets the cut in force
+ * at its claim, as any update that claims later. The pen thread's ink drawn
+ * after a grab was queued (dfr_ink) is kept by that grab: its commit leaves
+ * those boxes as the pen drew them (commit with C_ALL copies the values, so
+ * the kept pixels are the pen's), while a grab queued after the ink (the ink
+ * cleanup) replaces it as always. A grab from paint_frame keeps a copy of
+ * its frame. Costs no panel time: the GC16 behind the grab could not start
+ * before the update anyway. A paint_frame over a waiting action runs the
+ * waiting actions over its area (and what holds them up) at once; a full
+ * queue, sleep or DFR_MAX_MS of waiting run them all (as before). */
+#define DFR_MAX_MS 2000
+#define DFR_MAX 96
+struct dent {
+    action a;
+    frame fr;               /* (g: a grab's own frame, a copy; else NULL) */
+    const frame *ext;       /* (while queued from paint_frame: its frame, not yet copied) */
+    unsigned list, id;      /* the action list it came in; its own id */
+    int64_t t;              /* queued */
+};
+static struct {
+    int n;
+    struct dent e[DFR_MAX];
+    unsigned lists, ids;
+    unsigned long waits, forced, ms_sum, ms_max;    /* "stats" */
+} dfr;
+
+static int is_grab(const action *a) { return a->kind == A_GRAB || a->kind == A_GRAB_ALL; }
+static int grab_busy(box b)
+{
+    if (!eng || box_empty(b)) return 0;
+    epd_rect r = { PW - b.y1, b.x0, b.y1 - b.y0, b.x1 - b.x0 };      /* portrait -> panel, as send */
+    return epd_stream_unclaimed(eng, r);
+}
+/* the area an action touches: a full-panel send and the banner, everything */
+static box dfr_box(const action *a)
+{
+    if (a->kind == A_BANNER || (a->kind == A_SEND && a->mode == M_SCREEN)) return (box){ 0, 0, PH, PW };
+    return a->b;
+}
+static int dfr_meets(const struct dent *d, box b) { return !box_empty(box_clip(dfr_box(&d->a), b)); }
+/* entry j (earlier, waiting) holds up entry i? */
+static int dfr_conflict(const struct dent *j, const struct dent *i)
+{
+    return j->list == i->list || dfr_meets(j, dfr_box(&i->a));
+}
+/* does a waiting action cover (part of) b? */
+static int dfr_over(box b)
+{
+    for (int i = 0; i < dfr.n; i++) if (dfr_meets(&dfr.e[i], b)) return 1;
+    return 0;
+}
+static int frame_kept(const frame *f, unsigned after)    /* (any to keep in f?) */
+{
+    for (int q = 0; q < dfr_ink.n; q++) if (dfr_ink.seq[q] >= after && !box_empty(box_clip(dfr_ink.b[q], f->b))) return 1;
+    return 0;
+}
+/* the pen's ink inked after id `after` (dfr_ink): kept (f takes shadow's
+ * pixels there, so the commit leaves them); buf_mu held */
+static void frame_keep(frame *f, unsigned after)
+{
+    for (int q = 0; q < dfr_ink.n; q++) {
+        if (dfr_ink.seq[q] < after) continue;
+        box o = box_clip(dfr_ink.b[q], f->b);
+        for (int px = o.x0; !box_empty(o) && px < o.x1; px++) {
+            uint8_t *row = f->g + (size_t)(px - f->b.x0) * f->s;
+            for (int py = o.y0; py < o.y1; py++) row[f->b.y1 - 1 - py] = shadow[(size_t)px * PW + (PW - 1 - py)];
+        }
+    }
+}
+static void act_waited(Display *dpy, Window root, struct dent *d)
+{
+    const action *a = &d->a;
+    if (is_grab(a)) {
+        if (d->fr.g) {
+            pthread_mutex_lock(&buf_mu);
+            frame_keep(&d->fr, d->id);
+            commit(&d->fr, a->kind == A_GRAB_ALL, C_ALL);
+            pthread_mutex_unlock(&buf_mu);
+        } else {
+            boxlist ignore = {0};
+            grab_k(dpy, root, a->b, a->kind == A_GRAB_ALL, a->kind == A_GRAB_ALL ? &ignore : NULL, d->id);
+        }
+        return;
+    }
+    act_one(dpy, root, a, NULL);
+}
+
+/* run what may run now, in order. force: ignore the claims of all (1), or
+ * of those over fb and what holds them up (DFR_AT, fb), never the order.
+ * Returns ms until it wants to look again, -1 = nothing waits */
+#define DFR_AT 2
+static int dfr_step_at(Display *dpy, Window root, int force, box fb)
+{
+    int64_t now = now_ms();
+    for (int i = 0; i < dfr.n; i++) {
+        struct dent *d = &dfr.e[i];
+        int ok = 1;
+        for (int j = 0; j < i && ok; j++) ok = !dfr_conflict(&dfr.e[j], d);
+        if (!ok) continue;
+        int64_t w = now - d->t;
+        int fo = force == 1;
+        if (force == DFR_AT) {          /* over fb, or ahead of one that is (in a chain): needed */
+            static unsigned char need[DFR_MAX];
+            for (int k = dfr.n - 1; k >= i; k--) {
+                need[k] = dfr_meets(&dfr.e[k], fb);
+                for (int m = k + 1; m < dfr.n && !need[k]; m++) need[k] = need[m] && dfr_conflict(&dfr.e[k], &dfr.e[m]);
+            }
+            fo = need[i];
+        }
+        if (!fo && is_grab(&d->a) && grab_busy(d->a.b)) {
+            if (w < DFR_MAX_MS) continue;
+            dfr.forced++;
+            fprintf(stderr, "glassine-epdd-desktop: a grab waited %lld ms for the engine's claim: run now\n", (long long)w);
+        }
+        if (is_grab(&d->a) && (d->fr.g || !d->ext) && w > 0) {
+            dfr.ms_sum += (unsigned long)w;
+            if ((unsigned long)w > dfr.ms_max) dfr.ms_max = (unsigned long)w;
+            vlog("grab %d,%d-%d,%d after the claim: %lld ms\n", d->a.b.x0, d->a.b.y0, d->a.b.x1, d->a.b.y1, (long long)w);
+        }
+        struct dent c = *d;
+        memmove(d, d + 1, (size_t)(dfr.n - i - 1) * sizeof *d);
+        dfr.n--;
+        i = -1;                 /* (from the start: what it held up may run now) */
+        if (c.ext && !c.fr.g) act_one(dpy, root, &c.a, c.ext);      /* (ran in its own call: no copy) */
+        else act_waited(dpy, root, &c);
+        free(c.fr.g);
+    }
+    if (!dfr.n) {
+        pthread_mutex_lock(&buf_mu);
+        __atomic_store_n(&dfr_live, 0, __ATOMIC_RELEASE);
+        dfr_ink.n = 0;
+        pthread_mutex_unlock(&buf_mu);
+        return -1;
+    }
+    return 2;
+}
+static int dfr_step(Display *dpy, Window root, int force) { return dfr_step_at(dpy, root, force, (box){ 0, 0, 0, 0 }); }
+
+/* one action of list L: a cut at once; anything else queued, then run if
+ * nothing holds it up (the usual case: at once). fr: paint_frame's frame for
+ * a grab, copied only if it has to wait */
+static void dfr_do(Display *dpy, Window root, const action *a, const frame *fr, unsigned L)
+{
+    if (a->kind == A_CUT) { act_one(dpy, root, a, NULL); return; }
+    if (!dfr.n && !(is_grab(a) && grab_busy(a->b))) { act_one(dpy, root, a, is_grab(a) ? fr : NULL); return; }   /* (nothing waits) */
+    if (dfr.n == DFR_MAX) { dfr.forced++; dfr_step(dpy, root, 1); }
+    if (!dfr.n) {
+        dfr.waits++;
+        pthread_mutex_lock(&buf_mu);
+        dfr_ink.n = 0;
+        __atomic_store_n(&dfr_live, 1, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&buf_mu);
+    }
+    unsigned id = ++dfr.ids;
+    __atomic_store_n(&dfr_seq, id, __ATOMIC_RELEASE);
+    dfr.e[dfr.n++] = (struct dent){ .a = *a, .ext = is_grab(a) ? fr : NULL, .list = L, .id = id, .t = now_ms() };
+    dfr_step(dpy, root, 0);
+    for (int i = 0; i < dfr.n; i++)             /* still waiting: its frame copied now */
+        if (dfr.e[i].id == id && dfr.e[i].ext) {
+            const frame *f = dfr.e[i].ext;
+            frame c = *f;
+            if (!(c.g = malloc((size_t)f->w * f->h))) { dfr.forced++; dfr_step(dpy, root, 1); return; }
+            for (int r = 0; r < f->h; r++) memcpy(c.g + (size_t)r * f->w, f->g + (size_t)r * f->s, (size_t)f->w);
+            c.s = f->w;
+            dfr.e[i].fr = c;
+            dfr.e[i].ext = NULL;
+        }
+}
+
+/* carry out the policy's decisions, in order (a grab over an unclaimed update: see dfr) */
 static void run_actions(Display *dpy, Window root, const actions *o)
 {
-    for (int i = 0; i < o->n; i++) {
-        const action *a = &o->a[i];
-        switch (a->kind) {
-        case A_SEND:     pthread_mutex_lock(&buf_mu); send(a->b, a->wf, a->mode, a->n); pthread_mutex_unlock(&buf_mu); break;
-        case A_GRAB:     grab(dpy, root, a->b, 0, NULL); break;
-        case A_GRAB_ALL: { boxlist ignore = {0}; grab(dpy, root, a->b, 1, &ignore); break; }
-        case A_CUT:      pthread_mutex_lock(&buf_mu); set_cut(a->n); pthread_mutex_unlock(&buf_mu); break;
-        case A_BANNER:   boost_set(0);           /* suspend follows: no clocks held up */
-                         pthread_mutex_lock(&buf_mu);
-                         if (pill_px) pill_draw(); else sleep_banner(pol.W, pol.H);
-                         pthread_mutex_unlock(&buf_mu); break;
+    unsigned L = ++dfr.lists;
+    for (int i = 0; i < o->n; i++) dfr_do(dpy, root, &o->a[i], NULL, L);
+}
+
+/* the main loop's damage: the part over a waiting action's area is held
+ * back (into hold), the rest goes on (a box cut around it, up to four
+ * pieces each; not merged again here, which would cover the area again;
+ * more pieces than a list holds: the rest held whole) */
+static void dfr_split(boxlist *pend, boxlist *hold)
+{
+    if (!dfr.n || !pend->n) return;
+    box w[64];
+    int nw = 0;
+    for (int i = 0; i < pend->n; i++) w[nw++] = pend->b[i];
+    pend->n = 0;
+    while (nw) {
+        box b = w[--nw];
+        int hit = -1;
+        for (int i = 0; i < dfr.n && hit < 0; i++) if (dfr_meets(&dfr.e[i], b)) hit = i;
+        if (hit < 0) {
+            if (pend->n < MAXBOX) pend->b[pend->n++] = b;
+            else list_add(hold, b);
+            continue;
+        }
+        box o = box_clip(dfr_box(&dfr.e[hit].a), b);
+        list_add(hold, o);
+        box pc[4] = { { b.x0, b.y0, b.x1, o.y0 }, { b.x0, o.y1, b.x1, b.y1 },       /* above, below (full width) */
+                      { b.x0, o.y0, o.x0, o.y1 }, { o.x1, o.y0, b.x1, o.y1 } };     /* left, right */
+        for (int k = 0; k < 4; k++) {
+            if (box_empty(pc[k])) continue;
+            if (nw < 64) w[nw++] = pc[k];
+            else list_add(hold, pc[k]);
         }
     }
 }
@@ -4306,6 +4555,7 @@ static void true_frames(Display *dpy, Window root, boxlist *pend, int64_t *first
  * confirms). Returns when the commit was done (timing). */
 static int64_t paint_frame(Display *dpy, Window root, const frame *fr, int popup, actions *out)
 {
+    if (dfr_over(fr->b)) { dfr.forced++; dfr_step_at(dpy, root, DFR_AT, fr->b); }     /* a newer content over a waiting action: that first */
     burst_in in = { .now = now_ms(), .pwin = fr->b, .pm = PM_AUTO };
     if (popup) {
         list_add(&in.ch, fr->b);
@@ -4323,18 +4573,8 @@ static int64_t paint_frame(Display *dpy, Window root, const frame *fr, int popup
     pthread_mutex_unlock(&buf_mu);
     dz_prep_drop();
     int64_t t_commit = now_ms();
-    for (int i = 0; i < out->n; i++) {
-        const action *a = &out->a[i];
-        if (a->kind == A_GRAB || a->kind == A_GRAB_ALL) {     /* the real greys: ours */
-            pthread_mutex_lock(&buf_mu);
-            commit(fr, a->kind == A_GRAB_ALL, C_ALL);
-            pthread_mutex_unlock(&buf_mu);
-        } else {
-            actions one = { .n = 1 };
-            one.a[0] = *a;
-            run_actions(dpy, root, &one);
-        }
-    }
+    unsigned L = ++dfr.lists;
+    for (int i = 0; i < out->n; i++) dfr_do(dpy, root, &out->a[i], fr, L);     /* (a grab: the real greys, ours, after the claim) */
     out->n = 0;
     if (!imp_check.n) imp_check_at = now_ms() + IMP_CHECK_MS;
     list_add(&imp_check, fr->b);
@@ -4362,6 +4602,7 @@ static int ptr_step(int64_t now)
     for (int i = 0; i < u.n; i++) {
         int w = eng_wait_box(u.b[i]);
         if (w > 0) return w;                        /* the engine is still on it: later, at the newest place */
+        if (dfr_over(u.b[i])) return 2;             /* (an action waits there for a claim: after it) */
     }
     frame fr[2];
     boxlist ch = {0};
@@ -4853,6 +5094,7 @@ int main(int argc, char **argv)
         claim_state_conf();             /* (eink.conf's @claim_state=: before the engine opens) */
         eng = epd_stream_open(wbf, epd_adapter_celsius(&adapter, NULL), hv ? atoi(hv) : 1);
         if (!eng) { fprintf(stderr, "glassine-epdd-desktop: no /dev/ebc and no engine\n"); return 1; }
+        epd_stream_set_content(eng, shadow, PW);   /* (every update's content: the committed grey) */
         pol.has_engine = 1;             /* motion=adaptive: WF_DU4, A2 cuts */
         /* the engine knobs set before it existed (GLASSINE_EPDD) */
         epd_stream_set_matched(eng, eng_matched);
@@ -5179,6 +5421,11 @@ int main(int argc, char **argv)
                 memset(pol.lvl_n, 0, sizeof pol.lvl_n);
                 memset(&tm, 0, sizeof tm);
             }
+            if (strstr(cmd, "stats") && dfr.waits) {
+                fprintf(stderr, "glassine-epdd-desktop: grabs after the claim (I10): %lu waits, %lu ms total, max %lu, %lu run early\n",
+                        dfr.waits, dfr.ms_sum, dfr.ms_max, dfr.forced);
+                dfr.waits = dfr.ms_sum = dfr.ms_max = dfr.forced = 0;
+            }
             if (strstr(cmd, "stats") && eng) {  /* since the last "stats"; then reset */
                 if (drive_prof == 1) epd_stream_prof_dump(eng, NULL);     /* (the summary + the frames ring as CSV) */
                 if (MP_ON) main_prof_print();
@@ -5290,18 +5537,11 @@ int main(int argc, char **argv)
                 }
 #endif
                 epd_dmabuf_sync_sites(stderr);
-                fprintf(stderr, "glassine-epdd-desktop: step timeline: %llu hand-offs: copy avg %.2f max %.2f, lock wait avg %.2f max %.2f, "
+                fprintf(stderr, "glassine-epdd-desktop: step timeline: %llu hand-offs: lock wait avg %.2f max %.2f, "
                         "engine avg %.2f max %.2f ms; %llu frames: schedule avg %.2f max %.2f, advance avg %.2f max %.2f ms (under the lock)\n",
-                        (unsigned long long)es.sub_n, AVG(sub_make, sub_n), AVG(sub_lock, sub_n), AVG(sub_tgt, sub_n),
+                        (unsigned long long)es.sub_n, AVG(sub_lock, sub_n), AVG(sub_tgt, sub_n),
                         (unsigned long long)es.sched_n, AVG(sched, sched_n), AVG(adv, sched_n));
 #undef AVG
-                {
-                    unsigned long th, tmiss;
-                    int tk;
-                    epd_target_pool_stats(&th, &tmiss, &tk);
-                    fprintf(stderr, "glassine-epdd-desktop: target pool (target_pool=%d): %lu reused, %lu fresh blocks >= 128 KB, %d kept\n",
-                            epd_target_pool, th, tmiss, tk);
-                }
                 epd_stream_stats_reset(eng);
                 int dcm; long dco;
                 epd_stream_dc(eng, DC_WARN, &dcm, &dco);
@@ -5478,6 +5718,9 @@ int main(int argc, char **argv)
                 pol_wake(&pol, chg, now_ms(), &out);
             }
             run_actions(dpy, root, &out);
+            /* (asleep / paused: a tail waiting for a claim runs now, the banner
+             * and its GC16 in it; suspend does not wait for the engine's claim) */
+            if (dfr.n && (pol.state == S_ASLEEP || pol.state == S_PAUSED)) { dfr.forced++; dfr_step(dpy, root, 1); }
             /* asleep / paused: the link fully down once the banner is out, no warm
              * idle (a suspend or another panel owner follows) */
             if (eng) epd_stream_park(eng, pol.state == S_ASLEEP || pol.state == S_PAUSED);
@@ -5545,6 +5788,12 @@ int main(int argc, char **argv)
         int64_t t = now_ms();
         /* after a workspace snapshot: damage collects, no read yet */
         int held = settle_hold(t);
+        /* actions waiting for a claim (dfr): what may run now; the damage over
+         * their areas waits with them, the rest is read as usual */
+        dfr_step(dpy, root, 0);
+        boxlist dfr_hold = {0}, dfr_holdt = {0};
+        dfr_split(&pend, &dfr_hold);
+        dfr_split(&tapd, &dfr_holdt);
         /* a debounce hold: only the damage near the tap is read now; pend comes back after */
         boxlist db_rest;
         int db_swap = 0;
@@ -5687,6 +5936,8 @@ int main(int argc, char **argv)
             if (st != STEP_NONE) tapd.n = 0; else tapd = pend;
             pend = db_rest;
         } else if (st != STEP_NONE && !held) pend.n = 0;   /* held: the damage waits for the settled read */
+        for (int i = 0; i < dfr_hold.n; i++) list_add(&pend, dfr_hold.b[i]);   /* (the damage held for dfr: read once its area is free) */
+        for (int i = 0; i < dfr_holdt.n; i++) list_add(&tapd, dfr_holdt.b[i]);
         if (st != STEP_NONE && !held) said.kind = 0;        /* (painted, or void: the next frames say for themselves) */
         /* the pointer where it is now (after the burst: its reads had the stamp) */
         int ptr_t = wl ? ptr_step(now_ms()) : -1;
@@ -5735,6 +5986,7 @@ int main(int argc, char **argv)
         int stt = settle_timeout(now_ms());
         if (stt >= 0 && stt < timeout) timeout = stt;
         if (ptr_t >= 0 && ptr_t < timeout) timeout = ptr_t;
+        if (dfr.n && timeout > 2) timeout = 2;
         if (wl && wl_ahead && pol.state == S_RUN && epd_wl_pending(wl)) {
             int64_t dt = wl_done_at + wl_ahead_ms - now_ms(), due = ahead_due(&pend);
             if (due > dt) dt = due;

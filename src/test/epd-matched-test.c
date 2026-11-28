@@ -111,6 +111,7 @@ int main(int argc, char **argv)
     scr = malloc((size_t)EPD_W * EPD_H);
     for (int k = 0; k < NE; k++) {
         if (epd_init(&E[k], w, n, 24)) { fprintf(stderr, "wbf\n"); return 2; }
+        epd_set_content(&E[k], scr, EPD_W);
         epd_set_matched(&E[k], k > 0);
         epd_set_model(&E[k], k >= 8 ? 2 : k >= 5, 1);
     }
@@ -128,7 +129,7 @@ int main(int argc, char **argv)
         for (int k = 0; k < 2; k++) memcpy(wd[k], E[k].tpl, sizeof wd[k]);
         memcpy(scr, page, (size_t)EPD_W * EPD_H);
         int same = 1;
-        for (int k = 0; k < 2; k++) epd_submit(&E[k], all, EPD_MODE_A2LEN(EPD_A2_OR_DU, 4), 0, scr, EPD_W);
+        for (int k = 0; k < 2; k++) epd_submit(&E[k], all, EPD_MODE_A2LEN(EPD_A2_OR_DU, 4), 0);
         for (;;) {
             int a = epd_schedule(&E[0]), b = epd_schedule(&E[1]);
             if (a != b) { same = 0; break; }
@@ -140,7 +141,7 @@ int main(int argc, char **argv)
         bad += !same;
         for (int k = 0; k < NE; k++) {              /* back to a clean white page */
             memset(scr, 255, (size_t)EPD_W * EPD_H);
-            epd_submit(&E[k], all, EPD_GC16, 1, scr, EPD_W);
+            epd_submit(&E[k], all, EPD_GC16, 1);
             drain(&E[k]);
             memset(E[k].dc, 0, sizeof E[k].dc);
         }
@@ -168,7 +169,7 @@ int main(int argc, char **argv)
             for (int k = 0; k < NE; k++) {
                 for (int b = 0; b < nb; b++) {
                     epd_rect band = { 0, cut[b], EPD_W, cut[b + 1] - cut[b] };
-                    epd_submit(&E[k], band, EPD_MODE_A2LEN(EPD_A2_OR_DU, len), 0, scr, EPD_W);
+                    epd_submit(&E[k], band, EPD_MODE_A2LEN(EPD_A2_OR_DU, len), 0);
                 }
                 int nf = step_paced(&E[k], &lag[k]);
                 frames[k] += nf;
@@ -182,7 +183,7 @@ int main(int argc, char **argv)
         for (int k = 0; k < NE; k++) {
             frames[k] += drain(&E[k]);              /* the fling's last step (and payback) to its end */
             { double m; long o; epd_op_stats(&E[k], 3, &m, &o); end_sf[k] += m; end_over[k] += o; }
-            epd_submit(&E[k], all, EPD_GC16, 1, scr, EPD_W); flash[k] += drain(&E[k]);
+            epd_submit(&E[k], all, EPD_GC16, 1); flash[k] += drain(&E[k]);
         }
         for (int k = 1; k < NE; k++) if (memcmp(E[0].level, E[k].level, sizeof E[0].level)) lev_same = 0;
         if (rand() % 3 == 0) dir = -dir;
@@ -232,10 +233,11 @@ int main(int argc, char **argv)
         static epd_engine P[2];
         for (int k = 0; k < 2; k++) {
             epd_init(&P[k], w, n, 24);
+            epd_set_content(&P[k], scr, EPD_W);
             epd_set_matched(&P[k], 1); epd_set_model(&P[k], 2, 1); epd_set_matched_rule(&P[k], 2, 3);
             epd_set_nonblock(&P[k], 2); epd_set_heal(&P[k], 2, 2);
             memset(scr, 255, (size_t)EPD_W * EPD_H);
-            epd_submit(&P[k], all, EPD_GC16, 1, scr, EPD_W);
+            epd_submit(&P[k], all, EPD_GC16, 1);
             drain(&P[k]);
             memset(P[k].dc, 0, sizeof P[k].dc);
         }
@@ -252,14 +254,14 @@ int main(int argc, char **argv)
                 if (pos2 > PAGE_H - EPD_H) { pos2 = PAGE_H - EPD_H; dir2 = -1; }
                 memcpy(scr, page + (size_t)pos2 * EPD_W, (size_t)EPD_W * EPD_H);
                 for (int k = 0; k < 2; k++) {
-                    epd_submit(&P[k], all, EPD_MODE_A2LEN(EPD_A2_OR_DU, 2), 0, scr, EPD_W);
+                    epd_submit(&P[k], all, EPD_MODE_A2LEN(EPD_A2_OR_DU, 2), 0);
                     step_paced(&P[k], NULL);
                 }
                 v *= 0.85;
             }
             for (int k = 0; k < 2; k++) {
                 drain(&P[k]);
-                epd_submit(&P[k], all, EPD_GC16, fl & 1, scr, EPD_W);    /* partial / flash in turn */
+                epd_submit(&P[k], all, EPD_GC16, fl & 1);    /* partial / flash in turn */
                 drain(&P[k]);
                 double m; long o;
                 epd_op_stats(&P[k], 1, &m, &o);
@@ -283,18 +285,19 @@ int main(int argc, char **argv)
         epd_rect px = { 100, 100, 8, 8 };
         for (int k = 0; k < 2; k++) {
             epd_init(&Q[k], w, n, 24);
+            epd_set_content(&Q[k], scr, EPD_W);
             epd_set_matched(&Q[k], 1); epd_set_model(&Q[k], 2, 1); epd_set_matched_rule(&Q[k], 2, 3);
             epd_set_nonblock(&Q[k], 2); epd_set_heal(&Q[k], 2, 2); epd_set_snap(&Q[k], k);
             memset(scr, 255, (size_t)EPD_W * EPD_H);
-            epd_submit(&Q[k], all, EPD_GC16, 1, scr, EPD_W);
+            epd_submit(&Q[k], all, EPD_GC16, 1);
             drain(&Q[k]);
             memset(Q[k].dc, 0, sizeof Q[k].dc);
             epd_set_matched(&Q[k], 0);      /* (an A2/2 that nothing lengthens: as a fast fling's) */
             memset(scr, 0, (size_t)EPD_W * EPD_H);
-            epd_submit(&Q[k], px, EPD_MODE_A2LEN(EPD_A2, 2), 0, scr, EPD_W);
+            epd_submit(&Q[k], px, EPD_MODE_A2LEN(EPD_A2, 2), 0);
             drain(&Q[k]);
             memset(scr, 255, (size_t)EPD_W * EPD_H);
-            epd_submit(&Q[k], px, EPD_GC16, 0, scr, EPD_W);
+            epd_submit(&Q[k], px, EPD_GC16, 0);
             drain(&Q[k]);
             d[k] = Q[k].dc[(size_t)103 * EPD_W + 103];
         }

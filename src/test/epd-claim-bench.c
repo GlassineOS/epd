@@ -52,6 +52,9 @@ typedef struct {
     int mb1[EPD_LUT_CUTS], mb3[EPD_LUT_CUTS];
     int y0[3], y1[3];
     uint64_t preempted, snapped, matched, flash_skipped;
+    uint8_t nf[EPD_W], fmr[EPD_W], hrow[EPD_W];     /* (fit: unfit pixels, the full mask and the heal's row without them) */
+    int ob[4];                                      /* (fit: the band's owed box) */
+    uint64_t owed_px;
 } band_t;
 static band_t bands[16];
 
@@ -79,10 +82,12 @@ static void band_rows(band_t *B, int ya, int yb)
     for (int c = 0; c < EPD_LUT_CUTS; c++) { B->mb1[c] = INT32_MAX; B->mb3[c] = -1; }
     for (int k = 0; k < 3; k++) B->y0[k] = B->y1[k] = -1;
     B->preempted = B->snapped = B->matched = B->flash_skipped = 0;
+    B->owed_px = 0;
+    uint8_t tgr[EPD_W];
     for (int y = ya; y < yb; y++) {
         size_t o = (size_t)(pl->r.y + y) * EPD_W + pl->r.x;
         uint8_t *b = e->busy + o;
-        const uint8_t *tg = pl->tg + (size_t)y * W, *lv = e->level + o;
+        const uint8_t *tg = epd_claim_tgf(pl, y, tgr, b, e->level + o, e->target + o, B->ob, &B->owed_px, B->nf), *lv = e->level + o;
         if (J.npo) {
             if (preempt_any(b, e->target + o, tg, W, J.pob))
                 B->preempted += (uint64_t)preempt_owners_row(b, e->target + o, tg, e->level + o, e->op + o, e->dc + o, W,
@@ -92,9 +97,18 @@ static void band_rows(band_t *B, int ya, int yb)
                                                                   pl->pre, (int8_t (*)[4])pl->rn, opm, R);
         if (pl->snp) B->snapped += (uint64_t)snap_row(b, e->level + o, tg, e->op + o, W, R);
         const uint8_t *fm = pl->fm == 2 ? e->stale + o : pl->fm ? ones_b : zeros_b;
+        if (pl->fm && pl->fit) {                /* (fit: an unfit pixel is not driven, full or not) */
+            for (int x = 0; x < W; x++) B->fmr[x] = fm[x] && !B->nf[x];
+            fm = B->fmr;
+        }
+        const uint8_t *htg = tg;                /* (fit: the heal leaves unfit pixels to their GC16) */
+        if (hown && pl->fit && memchr(B->nf, 1, (size_t)W)) {
+            for (int x = 0; x < W; x++) B->hrow[x] = B->nf[x] ? 0xFF : tg[x];
+            htg = B->hrow;
+        }
         int any = pl->hact ? claim_row_heal(b, e->target + o, tg, e->level + o, e->op + o, e->dc + o, B->ca, B->cd, W, fm, split, oa, od, pl->hf0, pl->hf1)
                            : claim_row(b, e->target + o, tg, lv, B->ca, B->cd, W, fm, split, oa, od);
-        int healed = hown && heal_row(b, e->target + o, e->level + o, e->op + o, e->dc + o, tg, B->ch, W, hown, R, pl->hmin, pl->hmax);
+        int healed = hown && heal_row(b, e->target + o, e->level + o, e->op + o, e->dc + o, htg, B->ch, W, hown, R, pl->hmin, pl->hmax);
         if (healed) {
             if (B->y0[EPD_CL_H] < 0) B->y0[EPD_CL_H] = y;
             B->y1[EPD_CL_H] = y;
@@ -274,6 +288,12 @@ static void claim_banded(epd_engine *e, epd_claim_plan *pl, epd_claim_out *out)
         }
         M->preempted += B->preempted; M->snapped += B->snapped; M->matched += B->matched; M->flash_skipped += B->flash_skipped;
     }
+    for (int i = 0; i < n && out->nowed < EPD_OWED_MAX; i++)    /* (fit: each band's owed box, as epd_claim_merge) */
+        if (bands[i].owed_px) {
+            const int *q = bands[i].ob;
+            out->owed[out->nowed++] = (epd_rect){ q[0], q[1], q[2] - q[0] + 1, q[3] - q[1] + 1 };
+            out->owed_px += bands[i].owed_px;
+        }
     out->preempted = M->preempted; out->snapped = M->snapped; out->matched = M->matched; out->flash_skipped = M->flash_skipped;
     for (int k = 0; k < 3; k++) { out->y0[k] = M->y0[k]; out->y1[k] = M->y1[k]; }
     ext_cols(out, EPD_CL_A, M->ca, W);
@@ -377,12 +397,14 @@ static void band_rows_prof(band_t *B, int ya, int yb)
     for (int c = 0; c < EPD_LUT_CUTS; c++) { B->mb1[c] = INT32_MAX; B->mb3[c] = -1; }
     for (int k = 0; k < 3; k++) B->y0[k] = B->y1[k] = -1;
     B->preempted = B->snapped = B->matched = B->flash_skipped = 0;
+    B->owed_px = 0;
+    uint8_t tgr[EPD_W];
     double t = tnow(), u;
 #define LAP(k) do { u = tnow(); rh_s[k] += u - t; t = u; } while (0)
     for (int y = ya; y < yb; y++) {
         size_t o = (size_t)(pl->r.y + y) * EPD_W + pl->r.x;
         uint8_t *b = e->busy + o;
-        const uint8_t *tg = pl->tg + (size_t)y * W, *lv = e->level + o;
+        const uint8_t *tg = epd_claim_tgf(pl, y, tgr, b, e->level + o, e->target + o, B->ob, &B->owed_px, B->nf), *lv = e->level + o;
         t = tnow();
         if (J.npo) {
             if (preempt_any(b, e->target + o, tg, W, J.pob))
@@ -395,10 +417,19 @@ static void band_rows_prof(band_t *B, int ya, int yb)
         if (pl->snp) B->snapped += (uint64_t)snap_row(b, e->level + o, tg, e->op + o, W, R);
         LAP(RH_SNAP);
         const uint8_t *fm = pl->fm == 2 ? e->stale + o : pl->fm ? ones_b : zeros_b;
+        if (pl->fm && pl->fit) {                /* (fit: an unfit pixel is not driven, full or not) */
+            for (int x = 0; x < W; x++) B->fmr[x] = fm[x] && !B->nf[x];
+            fm = B->fmr;
+        }
+        const uint8_t *htg = tg;                /* (fit: the heal leaves unfit pixels to their GC16) */
+        if (hown && pl->fit && memchr(B->nf, 1, (size_t)W)) {
+            for (int x = 0; x < W; x++) B->hrow[x] = B->nf[x] ? 0xFF : tg[x];
+            htg = B->hrow;
+        }
         int any = pl->hact ? claim_row_heal(b, e->target + o, tg, e->level + o, e->op + o, e->dc + o, B->ca, B->cd, W, fm, split, oa, od, pl->hf0, pl->hf1)
                            : claim_row(b, e->target + o, tg, lv, B->ca, B->cd, W, fm, split, oa, od);
         LAP(RH_CLAIM);
-        int healed = hown && heal_row(b, e->target + o, e->level + o, e->op + o, e->dc + o, tg, B->ch, W, hown, R, pl->hmin, pl->hmax);
+        int healed = hown && heal_row(b, e->target + o, e->level + o, e->op + o, e->dc + o, htg, B->ch, W, hown, R, pl->hmin, pl->hmax);
         if (healed) {
             if (B->y0[EPD_CL_H] < 0) B->y0[EPD_CL_H] = y;
             B->y1[EPD_CL_H] = y;
@@ -498,6 +529,29 @@ static void rect_copy(epd_engine *e, epd_rect r, uint8_t **to, int save)
     }
 }
 
+/* two claims' outs differ? The owed boxes are per band (a serial claim has
+ * one, a banded one one per band that owes): the same pixels owed, with the
+ * same bounding box, is the same */
+static int out_differ(const epd_claim_out *a, const epd_claim_out *b)
+{
+    epd_claim_out x = *a, y = *b;
+    int bb[2][4];
+    const epd_claim_out *ab[2] = { a, b };
+    for (int k = 0; k < 2; k++) {
+        bb[k][0] = bb[k][1] = INT32_MAX; bb[k][2] = bb[k][3] = -1;
+        for (int i = 0; i < ab[k]->nowed; i++) {
+            epd_rect r = ab[k]->owed[i];
+            if (r.x < bb[k][0]) bb[k][0] = r.x;
+            if (r.y < bb[k][1]) bb[k][1] = r.y;
+            if (r.x + r.w > bb[k][2]) bb[k][2] = r.x + r.w;
+            if (r.y + r.h > bb[k][3]) bb[k][3] = r.y + r.h;
+        }
+    }
+    memset(x.owed, 0, sizeof x.owed); memset(y.owed, 0, sizeof y.owed);
+    x.nowed = y.nowed = 0;
+    return memcmp(&x, &y, sizeof x) != 0 || memcmp(bb[0], bb[1], sizeof bb[0]) != 0;
+}
+
 static int hook_pixels(void *ctx, epd_engine *e, epd_claim_plan *pl, epd_claim_out *out)
 {
     (void)ctx;
@@ -528,13 +582,13 @@ static int hook_pixels(void *ctx, epd_engine *e, epd_claim_plan *pl, epd_claim_o
     int bad = 0;
     for (int k = 0; k < 5; k++) bad |= memcmp(snap_b[k], res_b[k], n) != 0;
     bad |= memcmp(snap_b[5], res_b[5], 2 * n) != 0;
-    bad |= memcmp(out, &o2, sizeof o2) != 0;
+    bad |= out_differ(out, &o2);
     if (bad) {
         if (C[cur_sc].bad++ < 3) {
             fprintf(stderr, "claim %lu differs (rect %d,%d %dx%d mt %d split %d hown %d npre %d fm %d):", C[cur_sc].claims, r.x, r.y, r.w, r.h,
                     pl->mt, pl->split, pl->hown, pl->npre, pl->fm);
             for (int k = 0; k < 6; k++) fprintf(stderr, " %d", k < 5 ? memcmp(snap_b[k], res_b[k], n) != 0 : memcmp(snap_b[5], res_b[5], 2 * n) != 0);
-            fprintf(stderr, " out %d\n", memcmp(out, &o2, sizeof o2) != 0);
+            fprintf(stderr, " out %d\n", out_differ(out, &o2));
         }
         /* keep the production result */
         if (!band_first) { rect_copy(e, r, res_b, 0); }
@@ -624,7 +678,7 @@ static int hook_s8(void *ctx, epd_engine *e, epd_claim_plan *pl, epd_claim_out *
     }
     const char *what = "report";
     long i = pk_rect_diff(e, r, &what);
-    if (i >= 0 || memcmp(out, &o2, sizeof o2)) {
+    if (i >= 0 || out_differ(out, &o2)) {
         if (C[cur_sc].bad++ < 3)
             fprintf(stderr, "claim %lu differs (%s at %ld,%ld; rect %d,%d %dx%d mt %d split %d hown %d npre %d fm %d)\n", C[cur_sc].claims,
                     what, i < 0 ? -1 : i % EPD_W, i < 0 ? -1 : i / EPD_W, r.x, r.y, r.w, r.h, pl->mt, pl->split, pl->hown, pl->npre, pl->fm);
@@ -751,6 +805,7 @@ static void payback(void)
     epd_set_snap(&E, 1);
 }
 
+static uint8_t canvas[EPD_W * EPD_H];      /* the content plane (epd_set_content) */
 static void run(const char *sc, int frames)
 {
     static const int cuts[] = { 8, 6, 4, 2 };
@@ -761,25 +816,22 @@ static void run(const char *sc, int frames)
     int off = 0, nsub = 0;
     double ts = 0;
     unsigned long nf = 0;
-    static uint8_t canvas[EPD_W * EPD_H];
     memset(canvas, 255, sizeof canvas);
     for (int f = 0; f < frames; f++) {
         if (scroll || window) {
             if (epd_frames_until_free(&E, win) <= 1 && E.npend == 0) {
                 off = (off + 36) % (PAGE_H - win.h);
                 const uint8_t *g = pg + (size_t)off * EPD_W - (size_t)win.y * EPD_W;
-                epd_rect r = win;
-                uint8_t *t = epd_target_make(&r, g, EPD_W);
-                if (t) epd_submit_target(&E, r, EPD_MODE_A2LEN(EPD_A2_OR_DU, cuts[nsub % 4]), 0, t, g, EPD_W);
+                for (int y = win.y; y < win.y + win.h; y++)     /* (the page's window into the content plane) */
+                    memcpy(canvas + (size_t)y * EPD_W + win.x, g + (size_t)y * EPD_W + win.x, (size_t)win.w);
+                epd_submit(&E, win, EPD_MODE_A2LEN(EPD_A2_OR_DU, cuts[nsub % 4]), 0);
                 nsub++;
             }
         } else if (pagec) {
             if (!E.nrun && !E.npend) {                  /* a page turn: the next page, the whole panel */
                 off = (off + 1404) % (PAGE_H - EPD_H);
-                const uint8_t *g = page + (size_t)off * EPD_W;
-                epd_rect r = { 0, 0, EPD_W, EPD_H };
-                uint8_t *t = epd_target_make(&r, g, EPD_W);
-                if (t) epd_submit_target(&E, r, EPD_GC16, nsub % 4 == 3 ? 1 : 0, t, g, EPD_W);
+                memcpy(canvas, page + (size_t)off * EPD_W, sizeof canvas);
+                epd_submit(&E, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, nsub % 4 == 3 ? 1 : 0);
                 nsub++;
             }
         } else if (pen && f % 3 == 0) {                 /* 4 touching pieces along strokes */
@@ -789,10 +841,7 @@ static void run(const char *sc, int frames)
                 if (x + 64 > EPD_W) x = EPD_W - 64;
                 if (y + 64 > EPD_H) y = EPD_H - 64;
                 for (int yy = y + 28; yy < y + 36; yy++) for (int xx = x; xx < x + 64; xx++) canvas[(size_t)yy * EPD_W + xx] = (stroke & 1) ? 0 : 128;
-                epd_rect r = { x, y, 64, 64 };
-                const uint8_t *g = canvas;
-                uint8_t *t = epd_target_make(&r, g, EPD_W);
-                if (t) epd_submit_target(&E, r, EPD_MODE_A2LEN(EPD_A2_OR_DU, 0), 0, t, g, EPD_W);
+                epd_submit(&E, (epd_rect){ x, y, 64, 64 }, EPD_MODE_A2LEN(EPD_A2_OR_DU, 0), 0);
             }
         }
         double t0 = tnow();
@@ -873,6 +922,7 @@ int main(int argc, char **argv)
         cur_sc = k;
         memset(&E, 0, sizeof E);
         if (epd_init(&E, wbf, wn, 24)) { fprintf(stderr, "wbf\n"); return 1; }
+        epd_set_content(&E, canvas, EPD_W);
         epd_assume(&E, 30);
         payback();
         static epd_pixel_ops ops;

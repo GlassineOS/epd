@@ -157,6 +157,7 @@ int main(int argc, char **argv)
     size_t n = fread(wbf, 1, sizeof wbf, f);
     fclose(f);
     if (epd_init(&E, wbf, n, 24)) { fprintf(stderr, "bad waveform file\n"); return 2; }
+    epd_set_content(&E, grey, EPD_W);
     if (!(G = epd_gpu_open(&E))) return 1;
     printf("drive_state %s, claim_state %s\n", epd_gpu_drive_state_of(G), epd_claim_state_name(&E));     /* (packed imports the engine's W) */
     printf("renderer: %s\n", epd_gpu_renderer(G));
@@ -164,7 +165,7 @@ int main(int argc, char **argv)
 
     /* 1. the heaviest frame: a full-screen GC16 flash, every pixel driven */
     paint((epd_rect){ 0, 0, EPD_W, EPD_H });
-    epd_submit(&E, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 1, grey, EPD_W);
+    epd_submit(&E, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 1);
     long f0 = frames; t_render = t_render_max = 0;
     drain("full GC16");
     printf("full-screen GC16: %ld frames, GPU %.2f ms/frame (max %.2f)\n",
@@ -177,7 +178,7 @@ int main(int argc, char **argv)
         for (int i = 0; i < k; i++) {
             epd_rect r = { rr(-50, EPD_W - 20), rr(-50, EPD_H - 20), rr(8, 700), rr(8, 700) };
             paint(r);
-            epd_submit(&E, r, modes[rr(0, 4)], rr(0, 3) == 0, grey, EPD_W);
+            epd_submit(&E, r, modes[rr(0, 4)], rr(0, 3) == 0);
         }
         for (int i = rr(0, 25); i > 0 && step("random"); i--) ;
     }
@@ -190,14 +191,14 @@ int main(int argc, char **argv)
     for (int round = 0; round < 6; round++) {
         epd_rect a = { 0, 0, 600, 600 };
         paint(a);
-        epd_submit(&E, a, round & 1 ? EPD_DU : EPD_A2_OR_DU, 0, grey, EPD_W);
+        epd_submit(&E, a, round & 1 ? EPD_DU : EPD_A2_OR_DU, 0);
         drain("stale: big");
         epd_rect b = { 8, 8, 48, 48 }, c = { 1000, 900, 48, 48 };
         paint(b); paint(c);
         /* the big one's pixels again "in flight" in its old transition: give
          * them changed content so their stale index is a real transition */
-        epd_submit(&E, b, EPD_DU, 0, grey, EPD_W);
-        epd_submit(&E, c, EPD_DU, 0, grey, EPD_W);
+        epd_submit(&E, b, EPD_DU, 0);
+        epd_submit(&E, c, EPD_DU, 0);
         drain("stale: reuse");
     }
 
@@ -214,7 +215,7 @@ int main(int argc, char **argv)
             for (int x = 0; x < EPD_W; x++)
                 grey[(size_t)y * EPD_W + x] = (((y + st * 37) / 6) % 7 == 0 && ((x / 5 + (y + st * 37) / 40) % 3)) ? 0 : 255;
         static const int lens[] = { 2, 2, 4, 6, 8, 2, 4 };
-        epd_submit(&E, a, EPD_MODE_A2LEN(EPD_A2_OR_DU, lens[st % 7]), 0, grey, EPD_W);
+        epd_submit(&E, a, EPD_MODE_A2LEN(EPD_A2_OR_DU, lens[st % 7]), 0);
         for (int i = 0; i < 400 && (epd_frames_until_free(&E, a) || E.npend); i++) {
             if (!step("matched scroll") && !E.npend) break;
             if (!epd_frames_until_free(&E, a)) break;
@@ -233,7 +234,7 @@ int main(int argc, char **argv)
             for (int x = 0; x < EPD_W; x++)
                 grey[(size_t)y * EPD_W + x] = (((y + st * 29) / 6) % 7 == 0 && ((x / 5 + (y + st * 29) / 40) % 3)) ? 0 : 255;
         static const int lens[] = { 2, 4, 6, 8, 0, 2, 0 };
-        epd_submit(&E, a, EPD_MODE_A2LEN(EPD_A2_OR_DU, lens[st % 7]), 0, grey, EPD_W);
+        epd_submit(&E, a, EPD_MODE_A2LEN(EPD_A2_OR_DU, lens[st % 7]), 0);
         for (int i = 0; i < 400 && (epd_frames_until_free(&E, a) || E.npend); i++) {
             if (!step("heal scroll") && !E.npend) break;
             if (!epd_frames_until_free(&E, a)) break;
@@ -255,7 +256,7 @@ int main(int argc, char **argv)
             for (int x = 0; x < EPD_W; x++)
                 grey[(size_t)y * EPD_W + x] = (((y + st * 41) / 6) % 7 == 0 && ((x / 5 + (y + st * 41) / 40) % 3)) ? 0 : 255;
         static const int lens[] = { 2, 2, 2, 4, 2, 6, 0 };
-        epd_submit(&E, a, EPD_MODE_A2LEN(EPD_A2_OR_DU, lens[st % 7]), 0, grey, EPD_W);
+        epd_submit(&E, a, EPD_MODE_A2LEN(EPD_A2_OR_DU, lens[st % 7]), 0);
         for (int i = 0; i < 400 && (epd_frames_until_free(&E, a) || E.npend); i++) {
             if (!step("preempt scroll") && !E.npend) break;
             if (!epd_frames_until_free(&E, a)) break;
@@ -281,7 +282,7 @@ int main(int argc, char **argv)
             for (int yy = 0; yy < 16; yy++)
                 for (int xx = 0; xx < 16; xx++)
                     grey[(size_t)(y + yy) * EPD_W + x + xx] = (xx - 8) * (xx - 8) + (yy - 8) * (yy - 8) < 20 ? 0 : grey[(size_t)(y + yy) * EPD_W + x + xx];
-            epd_submit(&E, r, EPD_A2_OR_DU, 0, grey, EPD_W);
+            epd_submit(&E, r, EPD_A2_OR_DU, 0);
         }
         step("pen");
     }
