@@ -1749,11 +1749,13 @@ static void link_down(epd_stream *s)
  * last use) into scanout buffer b */
 static void *worker(void *arg);
 
-/* run job on jn parts (part 0 on the calling thread) and wait */
-static void pool_run(epd_stream *s, void (*job)(epd_stream *, int))
+/* run job on n parts (part 0 on the calling thread; at most the pool's
+ * size) and wait */
+static void pool_run_n(epd_stream *s, void (*job)(epd_stream *, int), int n)
 {
     pthread_mutex_lock(&s->wmu);
-    int n = epd_stream_nwork < 1 ? 1 : epd_stream_nwork > NREND ? NREND : epd_stream_nwork;
+    int nw = epd_stream_nwork < 1 ? 1 : epd_stream_nwork > NREND ? NREND : epd_stream_nwork;
+    if (n < 1 || n > nw) n = nw;
     s->jn = n;
     if (s->bleft) {             /* (a claim job has the workers: every part here, no wait for it) */
         pthread_mutex_unlock(&s->wmu);
@@ -1770,6 +1772,8 @@ static void pool_run(epd_stream *s, void (*job)(epd_stream *, int))
     while (s->wleft) pthread_cond_wait(&s->wdone, &s->wmu);
     pthread_mutex_unlock(&s->wmu);
 }
+/* run job on the whole pool (epd_stream_nwork parts) and wait */
+static void pool_run(epd_stream *s, void (*job)(epd_stream *, int)) { pool_run_n(s, job, 0); }
 
 /* worker_rt (epd-drm.h): FIFO 50 + rt_umin, or SCHED_OTHER at
  * EPD_WORKER_NICE with the CFS default clamp; the affinity (pin_fast_cpus,
@@ -2365,22 +2369,27 @@ static void stag_hold_flush(epd_stream *s)
 }
 
 /* ---- the lanes ---- */
-static int dclean_all = -1;     /* (GLASSINE_DCLEAN_ALL=1: lane_take cleans the whole box, the old way) */
 static __thread int on_drive;   /* (the drive thread: pool_run is its own; a direct-path submitter never runs it) */
 static void ln_sync(int fd, unsigned fl, epd_rect r, size_t row)
 {
     if (r.h > 0) epd_dmabuf_sync(fd, fl, (size_t)r.y * row, (size_t)r.h * row);
 }
 
-/* under the lock, on the drive thread between two frames (the window: no
- * frame in flight, so T is written in place): the lines of pr placed from the
- * content plane (epd_line_place: ARMED ones take their new black/white
- * targets, PARKED ones are armed, the rest keep WANT). mark: every line of
- * pr (a cut step's), else only those with WANT (the direct path's marks).
- * The engine's finished words resolved first and D's rows cleaned before the
- * frame can see an arm; T's written rows cleaned and noted for the GPU */
+/* the target phase (design 2.3 phase 4): under the lock, on the drive thread
+ * between two frames (the window, I8: no frame in flight, so T is written in
+ * place), the lines of pr placed from the content plane (epd_line_place:
+ * ARMED ones take their new black/white targets, PARKED ones are armed, the
+ * rest keep WANT). mark: every line of pr, else only those with WANT (the
+ * phase's form: lane_take marks, lane_phase places). One job body for the
+ * arms and the target changes: rows split in parts, each part's rows of T
+ * (and D, for its fresh arms) cleaned by the part itself before the frame can
+ * see them (I4); the counters, the owed boxes and the rect noted for the GPU
+ * merged here. The parts: one, unless the box is tall and holds PARKED lines
+ * to arm (the resolve and the D clean, ~4 ms on one CPU over a window: the
+ * pool's). Writing T alone is memory-bound: on one thread it costs what a
+ * copy costs, and more threads make it slower (the device, 2026-11-28) */
 #define LANE_PAR_ROWS 256       /* (an arm this tall or taller: on the render pool) */
-static struct { epd_rect pr; int mark, wopen, all; epd_ln_part p[NREND]; } lane_pj;
+static struct { epd_rect pr; int mark, wopen, all, n; epd_ln_part p[NREND]; } lane_pj;
 static void lane_part_sync(epd_stream *s, const epd_ln_part *o, epd_rect pr)
 {
     epd_pk *k = s->e.pk;
@@ -2389,45 +2398,42 @@ static void lane_part_sync(epd_stream *s, const epd_ln_part *o, epd_rect pr)
 }
 static void lane_job(epd_stream *s, int i)
 {
-    int n = s->jn, h = lane_pj.pr.h, y0 = lane_pj.pr.y + h * i / n, y1 = lane_pj.pr.y + h * (i + 1) / n;
+    int y0, y1;
+    epd_line_part_rows(lane_pj.pr, i, lane_pj.n, &y0, &y1);
     epd_ln_part *q = &lane_pj.p[i];
     if (y1 > y0) ln_sync(s->e.pk->tfd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE, ((epd_rect){ 0, y0, EPD_W, y1 - y0 }), EPD_PK_S);
     epd_line_place(&s->e, &s->stg.L, s->g, s->gs, lane_pj.pr, y0, y1, lane_pj.mark, lane_pj.wopen, lane_pj.all, s->stg.cok, q);
     lane_part_sync(s, q, lane_pj.pr);   /* (the part's own rows: D's clean ~4 ms on one CPU over a window) */
 }
-static void lane_place(epd_stream *s, epd_rect pr, int mark, int par)
+static void lane_place(epd_stream *s, epd_rect pr, int mark)
 {
     if (pr.w <= 0 || pr.h <= 0) return;
     epd_engine *e = &s->e;
     epd_pk *k = e->pk;
-    if (dclean_all < 0) { const char *v = getenv("GLASSINE_DCLEAN_ALL"); dclean_all = v && atoi(v) == 1; }
     pk_quiet(s);
     /* D's rows cleaned only where the CPU may have written them since their
      * last clean: rows with a line armed now (an armed line's D is the
      * GPU's; the CPU never writes it until the takeover; a resolve writes D
      * on lines it arms only), all of pr while an evict is out (the whole-box
      * clean was 3.07 ms a frame in a scroll) */
-    int all = s->stg.evd || dclean_all, nj = 1;
-    epd_ln_part o, *parts = &o;
-    if (par && pr.h >= LANE_PAR_ROWS && epd_stream_nwork > 1) {
-        /* (W's rows opened here, once, if a line may be armed: a part's
-         * resolve then only writes W, and the END below pairs this START) */
-        int fr = epd_line_any(&s->stg.L, pr, EPD_LN_PARKED, !mark);
-        if (fr) epd_pk_w_rows(e, pr.y, pr.y + pr.h);
-        lane_pj.pr = pr; lane_pj.mark = mark; lane_pj.wopen = fr; lane_pj.all = all;
-        pool_run(s, lane_job);
-        parts = lane_pj.p;
-        nj = s->jn;
+    int fr = epd_line_any(&s->stg.L, pr, EPD_LN_PARKED, !mark);
+    int nj = fr && pr.h >= LANE_PAR_ROWS && epd_stream_nwork > 1 ? epd_stream_nwork : 1;
+    if (nj > NREND) nj = NREND;
+    /* (W's rows opened here, once, if a line may be armed and the parts run
+     * side by side: a part's resolve then only writes W, and the END below
+     * pairs this START; one part opens them itself, row by row) */
+    if (fr && nj > 1) epd_pk_w_rows(e, pr.y, pr.y + pr.h);
+    lane_pj.pr = pr; lane_pj.mark = mark; lane_pj.wopen = fr && nj > 1; lane_pj.all = s->stg.evd; lane_pj.n = nj;
+    if (nj > 1) {
+        pool_run_n(s, lane_job, nj);
+        nj = lane_pj.n = s->jn;         /* (fewer when the pool is smaller: every row is still in a part) */
         s->st.stag_lane_par++;
-    } else {
-        ln_sync(k->tfd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE, pr, EPD_PK_S);
-        epd_line_place(e, &s->stg.L, s->g, s->gs, pr, pr.y, pr.y + pr.h, mark, 0, all, s->stg.cok, &o);
-        lane_part_sync(s, &o, pr);
-    }
+    } else
+        lane_job(s, 0);
     int dn = 0, wr = 0, ty0 = EPD_H, ty1 = 0;
     long armed = 0;
     for (int i = 0; i < nj; i++) {
-        const epd_ln_part *q = &parts[i];
+        const epd_ln_part *q = &lane_pj.p[i];
         epd_ln_count_add(&s->stg.L.c, &q->d);
         dn += q->dy1 > q->dy0;
         wr |= q->wrote_w;
@@ -2453,19 +2459,25 @@ static void lane_place(epd_stream *s, epd_rect pr, int mark, int par)
 }
 
 /* under the lock: a cut step over r into the lanes: its lines (r padded to
- * 16 px) placed now on the drive thread (the inbox path: between two
- * frames); a submitter's (the direct path, handoff=lock: a frame may be in
- * flight) only marked WANT, placed at the next upload */
-static void lane_take(epd_stream *s, epd_rect r, int par)
+ * 16 px) marked WANT, the box noted; the target phase (lane_phase) places
+ * them in the drive thread's window: after the inbox's drain (the inbox
+ * path), at the next upload (a submitter's on the direct path, handoff=lock:
+ * a frame may be in flight then) */
+static void lane_take(epd_stream *s, epd_rect r)
 {
-    epd_rect pr = epd_stag_lane_pad(r);
-    if (pr.w <= 0 || pr.h <= 0) return;
-    if (!on_drive) {
-        epd_line_mark(&s->stg.L, pr);
-        rect_union(&s->stg.wbox, pr);
-        return;
-    }
-    lane_place(s, pr, 1, par);
+    epd_rect pr = epd_line_mark(&s->stg.L, r);
+    if (pr.w > 0 && pr.h > 0) rect_union(&s->stg.wbox, pr);
+}
+
+/* the drive thread, in the window: the target phase over the box of the
+ * lines marked since the last one (every update's targets in one pass, each
+ * read from the plane once, newest content) */
+static void lane_phase(epd_stream *s)
+{
+    if (!on_drive || s->stg.wbox.w <= 0) return;
+    epd_rect b = s->stg.wbox;
+    s->stg.wbox = (epd_rect){ 0, 0, 0, 0 };
+    lane_place(s, b, 0);
 }
 
 /* the run's end: the lines still wanting (a target not reached at the
@@ -2489,7 +2501,7 @@ static void lane_want_flush(epd_stream *s)
  * takeover over a full window); the parts own their rows (T, L) and
  * sync their own ranges */
 static struct { epd_rect b; int take; epd_ln_count d[NREND]; long nw[NREND]; } lane_xj;
-static int lane_xpar = -1;      /* (GLASSINE_LANE_XPAR=0: the run end on one CPU, the old way; mid-run arms too) */
+static int lane_xpar = -1;      /* (GLASSINE_LANE_XPAR=0: the run end on one CPU, the old way) */
 static int lane_xpar_on(void)
 {
     if (lane_xpar < 0) { const char *v = getenv("GLASSINE_LANE_XPAR"); lane_xpar = !v || atoi(v) != 0; }
@@ -2656,7 +2668,7 @@ static uint32_t stag_take(epd_stream *s, epd_rect r, int mode, int full)
     int cut = epd_stream_stagger && stag_cut(mode, full);
     if (!cut && s->stg.state == STG_ON && stag_on_run(s, r)) {
         if (stag_bw_partial(mode, full)) {      /* (the run's own n and mode stay: its next cut sets them) */
-            lane_take(s, r, lane_xpar_on());
+            lane_take(s, r);
             s->stg.quiet = 0;
             s->st.stag_joined++;
             return stag_id(s);
@@ -2708,9 +2720,8 @@ static uint32_t stag_take(epd_stream *s, epd_rect r, int mode, int full)
         return stag_id(s);
     }
     if (s->stg.state != STG_ON) return 0;   /* (draining: the engine queues it, then goes on) */
-    /* armed, T at the next upload; a tall one on the pool from the drive
-     * thread's inbox, ~3.9 ms on one CPU */
-    lane_take(s, r, lane_xpar_on());
+    /* marked; armed in the window's target phase (lane_phase) */
+    lane_take(s, r);
     s->stg.n = (mode >> 8) - 1;
     s->stg.lmode = mode;
     s->stg.quiet = 0;
@@ -3057,10 +3068,10 @@ static void stag_enter(epd_stream *s)
     s->stg.sync0 = epd_dmabuf_sync_s;
     s->stg.cok = 0;                 /* (the arms below: C takes T and D at the check's entry) */
     for (int k = 0; k < s->stg.nhr; k++) {
-        epd_rect h = s->stg.hr[k];
-        lane_take(s, h, 1);
+        lane_take(s, s->stg.hr[k]);
         s->stg.n = s->stg.hn;
     }
+    lane_phase(s);                  /* (the held steps armed now: the check's entry below takes T and D) */
     s->st.stag_enter_cpu_ms_sum += (now() - t0) * 1e3;
     s->stg.nhr = 0;
     s->stg.arm = 0;
@@ -3133,10 +3144,7 @@ static void stag_lost(epd_stream *s)
 /* under the lock, before a stagger frame: the changed targets up */
 static void stag_upload(epd_stream *s)
 {
-    if (s->stg.wbox.w > 0) {            /* the direct path's takes into T; the run's end: its evict */
-        lane_place(s, s->stg.wbox, 0, 1);
-        s->stg.wbox = (epd_rect){ 0, 0, 0, 0 };
-    }
+    lane_phase(s);                      /* the direct path's takes into T; the run's end: its evict */
     if (s->stg.state == STG_DRAIN && !s->stg.evd) lane_evict(s);
     s->stg.fp = stag_par_now(s);        /* (stag_frame runs unlocked: a submit meanwhile waits for the next frame) */
     stag_check_render(s);
@@ -3524,6 +3532,9 @@ static void inbox_drain_(epd_stream *s)
     for (int i = 0; i < n; i++) m[i] = s->in[(s->ihead + i) % INBOX_N];
     pthread_mutex_unlock(&s->imu);
     for (int i = 0; i < n; i++) apply_msg(s, &m[i]);
+#ifdef EPD_GPU
+    lane_phase(s);      /* (the lane-class updates' targets: one phase, in the window, before the view says they are through) */
+#endif
     view_publish(s);
     if (!n) return;
     pthread_mutex_lock(&s->imu);
