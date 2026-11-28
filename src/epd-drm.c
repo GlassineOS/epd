@@ -3712,6 +3712,7 @@ static void *thread(void *arg)
                 PADD(s, DF_UPLOAD, (now() - tu) * 1e3);
             }
 #endif
+            if (s->e.pk) __atomic_store_n(&s->e.pk->flight, 1, __ATOMIC_RELEASE);    /* (I8: the frame in flight, nothing writes D, W, T) */
             pthread_mutex_unlock(&s->mu);
             double t0 = now(), t1;
             struct scan *b = &s->buf[nb];
@@ -3738,6 +3739,7 @@ static void *thread(void *arg)
             double rt = (now() - t0) * 1e3, ct = (now() - t1) * 1e3;
             epd_jit_add(&jit, jc, rt / 1e3);
             pthread_mutex_lock(&s->mu);
+            if (s->e.pk) __atomic_store_n(&s->e.pk->flight, 0, __ATOMIC_RELEASE);    /* (its fence passed: the window) */
             s->st.render_ms_sum += rt;
             if (rt > s->st.render_ms_max) s->st.render_ms_max = rt;
             s->st.copy_ms_sum += ct;

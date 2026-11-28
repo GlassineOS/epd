@@ -340,6 +340,7 @@ static long resolve_line(uint32_t *restrict d, uint16_t *restrict w, const uint8
 
 long epd_stag_lane_resolve(epd_engine *e, epd_rect r)
 {
+    EPD_WIN(e->pk);     /* (T, D: in the window only, I8) */
     epd_pk *k = e->pk;
     long n = 0;
     int wm = 0;
@@ -368,6 +369,7 @@ long epd_stag_lane_resolve(epd_engine *e, epd_rect r)
 
 epd_rect epd_stag_lane_arm(epd_engine *e, epd_rect r, const uint8_t *tgt, const uint8_t *mask)
 {
+    EPD_WIN(e->pk);     /* (T, D: in the window only, I8) */
     epd_pk *k = e->pk;
     epd_rect c = clip(r);
     r = epd_stag_lane_pad(r);
@@ -384,6 +386,7 @@ epd_rect epd_stag_lane_arm(epd_engine *e, epd_rect r, const uint8_t *tgt, const 
 
 epd_rect epd_stag_lane_evict(epd_engine *e, epd_rect r, const uint8_t *ack)
 {
+    EPD_WIN(e->pk);     /* (T, D: in the window only, I8) */
     epd_pk *k = e->pk;
     r = epd_stag_lane_pad(r);
     /* (a word's 8 bytes at once: the pad keeps whole words; the
@@ -417,6 +420,7 @@ long epd_stag_lane_unacked(const epd_engine *e, const uint8_t *ack, epd_rect r)
 
 void epd_stag_lane_takeover(epd_engine *e, epd_rect r, uint8_t *ld)
 {
+    EPD_WIN(e->pk);     /* (T, D: in the window only, I8) */
     epd_pk *k = e->pk;
     r = clip(r);
     for (int y = r.y; y < r.y + r.h; y++) {
@@ -503,6 +507,7 @@ static inline unsigned ln_lev(uint8_t g) { return (unsigned)(g & 0xF0) >> 3; }
 void epd_line_place(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_rect pr, int y0, int y1, int mark, int wopen, int dall, int chk,
                     epd_ln_part *o)
 {
+    EPD_WIN(e->pk);     /* (T, D: in the window only, I8) */
     epd_pk *k = e->pk;
     memset(o, 0, sizeof *o);
     o->dy0 = o->ty0 = EPD_H;
@@ -606,6 +611,7 @@ epd_rect epd_line_mark(epd_lines *L, epd_rect r)
 
 epd_rect epd_line_evict(epd_engine *e, epd_lines *L, epd_rect r, const uint8_t *ack, epd_ln_count *c)
 {
+    EPD_WIN(e->pk);     /* (T, D: in the window only, I8) */
     r = epd_stag_lane_evict(e, r, ack);
     int l0, l1;
     if (!ln_cols(r, &l0, &l1)) return r;
@@ -619,6 +625,7 @@ epd_rect epd_line_evict(epd_engine *e, epd_lines *L, epd_rect r, const uint8_t *
 
 long epd_line_takeover(epd_engine *e, epd_lines *L, epd_rect r, epd_ln_count *c)
 {
+    EPD_WIN(e->pk);     /* (T, D: in the window only, I8) */
     epd_pk *k = e->pk;
     long nw = 0;
     r = epd_stag_lane_pad(r);
@@ -662,6 +669,7 @@ void epd_line_touch(epd_lines *L, epd_rect r)
 
 long epd_line_lost(epd_engine *e, epd_lines *L)
 {
+    EPD_WIN(e->pk);     /* (T, D: in the window only, I8) */
     epd_pk *k = e->pk;
     long n = 0;
     for (int bd = 0; bd < EPD_LN_NB; bd++) {

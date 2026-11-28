@@ -393,7 +393,19 @@ typedef struct epd_pk {
      * when epd_advance finishes run s; a set bit for a row without one is only
      * a wasted scan). The finish reads only those rows (finish_mask) */
     uint64_t rows[EPD_MAX_UPD][(EPD_H + 63) / 64];
+    /* the window (I8): 1 while a frame is in flight (epd-drm.c's drive loop,
+     * its unlocked frame section: the upload, the submit and the fence, or the
+     * CPU render). Nothing writes D, W or T then; EPD_WIN checks it at the
+     * write sites in host builds (EPD_HOST), a no-op elsewhere */
+    int flight;
 } epd_pk;
+#ifdef EPD_HOST
+void epd_win_fail(const char *file, int line);      /* (aborts) */
+#define EPD_WIN(pk) do { const epd_pk *wk_ = (pk); \
+        if (wk_ && __atomic_load_n(&wk_->flight, __ATOMIC_ACQUIRE)) epd_win_fail(__FILE__, __LINE__); } while (0)
+#else
+#define EPD_WIN(pk) ((void)0)
+#endif
 /* claim_prefetch (; epd_claim_prefetch, -1 = GLASSINE_CLAIM_PREFETCH=1
  * at epd_init, default off): the in-place claim prefetches row y + 1's
  * lines of D, W, T and the target before row y (a device A/B: rows are 7.5 KB

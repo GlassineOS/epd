@@ -382,6 +382,15 @@ static void state_free(epd_engine *e)
     e->pk = NULL;
 }
 
+#ifdef EPD_HOST
+/* I8 broken: a CPU write to D, W or T while a frame is in flight (EPD_WIN) */
+void epd_win_fail(const char *file, int line)
+{
+    fprintf(stderr, "epd: I8: a write to D, W or T while a frame is in flight (%s:%d)\n", file, line);
+    abort();
+}
+#endif
+
 /* W's rows [y0, y1) about to be written by the CPU: START|WRITE over them
  * if none is open (the formal start: a no-op class on the system heap),
  * else the open range grown. Only those rows get the END at epd_pk_w_sync
@@ -389,6 +398,7 @@ static void state_free(epd_engine *e)
  * ranged with DMA_BUF_IOCTL_SYNC_PARTIAL, the whole buffer without it) */
 void epd_pk_w_rows(const epd_engine *e, int y0, int y1)
 {
+    EPD_WIN(e->pk);
     epd_pk *k = e->pk;
     if (!k) return;
     if (y0 < 0) y0 = 0;
@@ -448,6 +458,7 @@ static void pk_put(epd_pk *k, size_t i, unsigned what, int level, int target, in
 
 void epd_px_put(epd_engine *e, size_t i, unsigned what, int level, int target, int busy, int op, int dc, int stale)
 {
+    EPD_WIN(e->pk);
     if (e->level) {
         if (what & EPD_F_LEVEL) e->level[i] = (uint8_t)level;
         if (what & EPD_F_TARGET) e->target[i] = (uint8_t)target;
@@ -494,6 +505,7 @@ void epd_state_get(const epd_engine *e, uint8_t *level, uint8_t *target, uint8_t
 void epd_state_set(epd_engine *e, const uint8_t *level, const uint8_t *target, const uint8_t *busy, const uint8_t *op,
                    const int16_t *dc, const uint8_t *stale)
 {
+    EPD_WIN(e->pk);
     if (e->level) {
         if (level) memcpy(e->level, level, EPD_NPX);
         if (target) memcpy(e->target, target, EPD_NPX);
@@ -513,6 +525,7 @@ void epd_state_set(epd_engine *e, const uint8_t *level, const uint8_t *target, c
 
 void epd_state_fill(epd_engine *e, unsigned what, int v)
 {
+    EPD_WIN(e->pk);
     if (e->level) {
         if (what & EPD_F_LEVEL) memset(e->level, v, EPD_NPX);
         if (what & EPD_F_TARGET) memset(e->target, v, EPD_NPX);
@@ -621,6 +634,7 @@ void epd_set_snap(epd_engine *e, int on)
 
 void epd_assume(epd_engine *e, int level5)
 {
+    EPD_WIN(e->pk);
     if (e->level) memset(e->level, level5 & 31, EPD_NPX);
     if (e->pk) {                                /* (D's level; W's too where in flight: what the drive reads) */
         epd_pk *k = e->pk;
@@ -3922,6 +3936,7 @@ static int splittable(const epd_engine *e, const epd_pend *p)
 
 int epd_schedule(epd_engine *e)
 {
+    EPD_WIN(e->pk);     /* (phase 3, the claims: in the window only, I8) */
     if (epd_job_out(e) && !job_due(e)) return e->nrun;  /* (nothing starts while a job is out) */
     int no = 0;                                 /* fit: the owed boxes, oldest first, as partial GC16 (the queue full: they wait) */
     while (no < e->nowed && e->npend < EPD_MAX_PENDING) submit(e, e->owed[no++], EPD_GC16, 0);
@@ -4131,6 +4146,7 @@ void epd_set_pixel_ops(epd_engine *e, const epd_pixel_ops *ops) { e->px = ops; }
 
 void epd_advance(epd_engine *e, void (*done)(uint32_t id, void *arg), void *arg)
 {
+    EPD_WIN(e->pk);     /* (phase 7, W: in the window only, I8) */
     e->fcount++;
     uint64_t fin = 0;
     for (int s = 0; s < EPD_MAX_UPD; s++) {
