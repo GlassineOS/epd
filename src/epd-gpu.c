@@ -121,19 +121,18 @@ struct epd_gpu {
     PFNGLEGLIMAGETARGETTEXTURE2DOESPROC glEGLImageTargetTexture2DOES;
     PFNEGLCREATEIMAGEKHRPROC eglCreateImageKHR;
     PFNEGLDESTROYIMAGEKHRPROC eglDestroyImageKHR;
-    GLuint prog, tpl, st, lut, vao;
+    GLuint prog, tpl, lut, vao;
     GLint u_pw, u_box;
     uint8_t lutrows[EPD_MAX_UPD * 1024];
     int rows_hi;                        /* LUT rows uploaded so far (idle ones zero) */
     /* per slot: where a finished run left stale codes (slot, old level) that
      * no pack has replaced since (w = 0: none), see epd_gpu_finishing */
     epd_rect stale[EPD_MAX_UPD];
-    uint16_t *stage;                    /* state rect, one code per pixel (see fs) */
-    /* drive_state=heap : the codes in shared memory W, one
-     * uint16 per pixel, rows hstride codes apart, sampled by the fs (HEAPW:
-     * hfmt 16 = ABGR16161616 EPD_W/4 x EPD_H, 8 = ABGR8888 EPD_W/2) through
-     * Wt; hdirty: written since its last clean (one END|WRITE per frame, in
-     * epd_gpu_render). hmap NULL: st */
+    /* the drive shader's per-pixel codes in shared memory W, one uint16
+     * per pixel, rows hstride codes apart, sampled by the fs (HEAPW: hfmt 16
+     * = ABGR16161616 EPD_W/4 x EPD_H, 8 = ABGR8888 EPD_W/2) through Wt;
+     * hdirty: written since its last clean (one END|WRITE per frame, in
+     * epd_gpu_render) */
     uint16_t *hmap;
     int hfd, hstride, hfmt, hdirty, hfin;    /* (hfin: GLASSINE_DRIVE_STATE_FIN=idle, epd_gpu_finishing) */
     /* (claim_state packed): hmap is the engine's W
@@ -290,10 +289,8 @@ static const char *fs =
     "#version 300 es\n"
     "precision highp float; precision highp int; precision highp usampler2D;\n"
     "uniform usampler2D tpl;   /* R32UI EPD_LINE x EPD_LINES: control template */\n"
-    "#ifndef HEAPW\n"
-    "uniform usampler2D st;    /* RGBA32UI EPD_W/8 x EPD_H: pixel codes */\n"
-    "#else\n"
-    "uniform highp sampler2D W; /* drive_state=heap: the codes in shared memory, unorm (HEAPW 16:\n"
+    "#ifndef STAG\n"            /* (the stagger's template pass reads WD alone) */
+    "uniform highp sampler2D W; /* the codes in shared memory, unorm (HEAPW 16:\n"
     "                              ABGR16161616 EPD_W/4 x EPD_H, 4 px a texel; 8: ABGR8888 EPD_W/2, 2) */\n"
     "#if HEAPW == 16\n"
     "uvec4 cd(int t, int y) { return uvec4(texelFetch(W, ivec2(t, y), 0) * 65535.0 + 0.5); }\n"
@@ -322,14 +319,10 @@ static const char *fs =
     "  if (y >= 0 && y < " STR(EPD_H) " && gx >= 0 && gx < " STR(EPD_W) " / 8) {\n"
     "#if defined(STAG)\n"
     "    w |= texelFetch(WD, ivec2(gx, y), 0).r;\n"
-    "#elif defined(HEAPW)\n"
+    "#else\n"
     "    uvec4 a = cd(gx * 2, y), b = cd(gx * 2 + 1, y);\n"
     "    w |= ph(a.x) << 14 | ph(a.y) << 12 | ph(a.z) << 10 | ph(a.w) << 8 |\n"
     "         ph(b.x) << 6 | ph(b.y) << 4 | ph(b.z) << 2 | ph(b.w);\n"
-    "#else\n"
-    "    uvec4 s = texelFetch(st, ivec2(gx, y), 0);\n"
-    "    w |= ph(s.x & 65535u) << 14 | ph(s.x >> 16) << 12 | ph(s.y & 65535u) << 10 | ph(s.y >> 16) << 8 |\n"
-    "         ph(s.z & 65535u) << 6 | ph(s.z >> 16) << 4 | ph(s.w & 65535u) << 2 | ph(s.w >> 16);\n"
     "#endif\n"
     "  }\n"
     "  o = vec4(uvec4(w, w >> 8, w >> 16, w >> 24) & 255u) / 255.0;\n"
@@ -423,7 +416,7 @@ int epd_gpu_target_dmabuf(epd_gpu *g, int fd, int pitch, size_t size)
     return i;
 }
 
-/* drive_state=heap: a dma-buf of n bytes, the system dma-heap's (cached pages:
+/* W: a dma-buf of n bytes, the system dma-heap's (cached pages:
  * the device, root), else a udmabuf over a memfd (the host's stand-in: the
  * same import, mmap and sync ioctls, no root); -1 neither */
 int close(int fd);                      /* (not unistd.h: its link is taken here) */
@@ -464,7 +457,9 @@ static void heap_sync(epd_gpu *g, unsigned flags)
  * image store: CPU-written, GPU-read only, so the A509's upload-after-store
  * loss cannot meet it); ABGR16161616 first, ABGR8888 if that does not import
  * (or GLASSINE_DRIVE_STATE_FMT=8888); the row pitch 64- then 256-byte aligned
- * (radeonsi takes only 256). 0 = done; -1: st */
+ * (radeonsi takes only 256). claim_state packed with its W in a dma-buf:
+ * that one, the engine writes it; else W of our own, packed by epd_gpu_state
+ * (from the arrays, or the packed engine's malloc'ed W). 0 = done; -1: none */
 int dup(int fd);
 static int heap_open(epd_gpu *g, const epd_engine *e)
 {
@@ -474,7 +469,6 @@ static int heap_open(epd_gpu *g, const epd_engine *e)
     /* (packed: the engine's W, its pitch EPD_PK_S codes) */
     const int ext = e->cst == 1 && e->pk && e->pk->wfd >= 0;
     if (!g->glEGLImageTargetTexture2DOES || !g->eglCreateImageKHR) return -1;
-    if (e->cst == 1 && !ext) return -1;        /* (W malloc'ed: tex, st packed from W) */
     for (int f = fv && atoi(fv) == 8888 ? 8 : 16; f >= 8; f -= 8)
         for (unsigned a = 0; a < (ext ? 1 : sizeof aligns / sizeof *aligns); a++) {
             int pitch = ext ? EPD_PK_S * 2 : (EPD_W * 2 + aligns[a] - 1) / aligns[a] * aligns[a];
@@ -504,7 +498,7 @@ static int heap_open(epd_gpu *g, const epd_engine *e)
                 g->glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, img);
                 if (g->glGetError() == GL_NO_ERROR) {
                     g->hmap = m; g->hfd = fd; g->hsize = n; g->hstride = pitch / 2; g->hfmt = f;
-                    g->himg = img; g->Wt = t; g->hfin = !ext && fi && !strcmp(fi, "idle"); g->hext = ext;
+                    g->himg = img; g->Wt = t; g->hfin = !ext && e->busy && fi && !strcmp(fi, "idle"); g->hext = ext;
                     snprintf(g->hwhat, sizeof g->hwhat, "heap (%s, %s%s, pitch %d)", f == 16 ? "ABGR16161616" : "ABGR8888",
                              ext ? "the engine's W, " : "", src, pitch);
                     return 0;
@@ -519,13 +513,13 @@ static int heap_open(epd_gpu *g, const epd_engine *e)
     return -1;
 }
 
-const char *epd_gpu_drive_state_of(const epd_gpu *g) { return g->hmap ? g->hwhat : "tex"; }
+const char *epd_gpu_drive_state_of(const epd_gpu *g) { return g->hwhat; }
 
 epd_gpu *epd_gpu_open(const epd_engine *e)
 {
     epd_gpu *g = calloc(1, sizeof *g);
     if (g) { g->hfd = -1; g->eng = e; g->sg.ldfd = g->sg.ltfd = g->sg.afd = -1; }
-    if (!g || !(g->stage = malloc((size_t)EPD_W * EPD_H * 2))) goto fail;
+    if (!g) goto fail;
     PFNEGLGETPLATFORMDISPLAYEXTPROC gpd = (void *)eglGetProcAddress("eglGetPlatformDisplayEXT");
     g->dpy = gpd ? gpd(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL) : EGL_NO_DISPLAY;
     if (g->dpy == EGL_NO_DISPLAY || !eglInitialize(g->dpy, NULL, NULL)) { fprintf(stderr, "epd-gpu: no surfaceless EGL\n"); goto fail; }
@@ -559,22 +553,18 @@ epd_gpu *epd_gpu_open(const epd_engine *e)
     g->glEGLImageTargetTexture2DOES = (void *)eglGetProcAddress("glEGLImageTargetTexture2DOES");
     g->eglCreateImageKHR = (void *)eglGetProcAddress("eglCreateImageKHR");
     g->eglDestroyImageKHR = (void *)eglGetProcAddress("eglDestroyImageKHR");
-    if (epd_gpu_drive_state < 0) {
-        const char *ds = getenv("GLASSINE_DRIVE_STATE");
-        epd_gpu_drive_state = ds && !strcmp(ds, "heap");
+    if (heap_open(g, e)) {
+        fprintf(stderr, "epd-gpu: no dma-buf W for the drive state (import or allocation failed)\n");
+        goto fail;
     }
-    /* (claim_state packed forces heap: the engine's W imported; without
-     * a dma-buf of it, tex: st packed from W) */
-    if ((epd_gpu_drive_state > 0 || e->cst == 1) && heap_open(g, e))
-        fprintf(stderr, "epd-gpu: drive_state=heap: no dma-buf W (import or allocation failed): the st texture\n");
-    char *hsrc = NULL;
-    if (g->hmap) {                              /* the fs with HEAPW defined (else fs as it is) */
+    char *hsrc;                                 /* the fs with HEAPW defined */
+    {
         static const char ver3[] = "#version 300 es\n";
         size_t n = strlen(fs) + 32;
         if (!(hsrc = malloc(n))) goto fail;
         snprintf(hsrc, n, "%s#define HEAPW %d\n%s", ver3, g->hfmt, fs + strlen(ver3));
     }
-    GLuint v = shader(g, GL_VERTEX_SHADER, vs), f = shader(g, GL_FRAGMENT_SHADER, hsrc ? hsrc : fs);
+    GLuint v = shader(g, GL_VERTEX_SHADER, vs), f = shader(g, GL_FRAGMENT_SHADER, hsrc);
     free(hsrc);
     if (!v || !f) goto fail;
     g->prog = g->glCreateProgram();
@@ -594,15 +584,13 @@ epd_gpu *epd_gpu_open(const epd_engine *e)
     g->glActiveTexture(GL_TEXTURE0);
     g->tpl = tex(g, GL_R32UI, EPD_LINE, EPD_LINES);
     g->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, EPD_LINE, EPD_LINES, GL_RED_INTEGER, GL_UNSIGNED_INT, e->tpl);
-    g->glActiveTexture(GL_TEXTURE1);
-    if (!g->hmap) g->st = tex(g, GL_RGBA32UI, GW, EPD_H);
     g->glActiveTexture(GL_TEXTURE2);
     g->lut = tex(g, GL_R8UI, 1024, EPD_MAX_UPD);
     g->glActiveTexture(GL_TEXTURE3);            /* targets: not on 0-2 (tex binds) */
     if (add_target(g, tex(g, GL_RGBA8, EPD_LINE, EPD_LINES), NULL, 0, EPD_LINE, EPD_LINES) != 0) goto fail;
     g->glUseProgram(g->prog);
     g->glUniform1i(g->glGetUniformLocation(g->prog, "tpl"), 0);
-    g->glUniform1i(g->glGetUniformLocation(g->prog, g->hmap ? "W" : "st"), 1);
+    g->glUniform1i(g->glGetUniformLocation(g->prog, "W"), 1);
     g->glUniform1i(g->glGetUniformLocation(g->prog, "lut"), 2);
     g->u_pw = g->glGetUniformLocation(g->prog, "pw");
     g->u_box = g->glGetUniformLocation(g->prog, "box");
@@ -635,7 +623,6 @@ void epd_gpu_close(epd_gpu *g)
     if (g->sg.afd >= 0) close(g->sg.afd);
     if (g->sg.ldfd >= 0) close(g->sg.ldfd);
     if (g->sg.ltfd >= 0) close(g->sg.ltfd);
-    free(g->stage);
     free(g->flat);
     free(g);
 }
@@ -670,17 +657,14 @@ static int clip_words(epd_rect *r)
     return 1;
 }
 
-int epd_gpu_pack_state(uint16_t *s, const epd_engine *e, epd_rect *r)
+int epd_gpu_pack_state(uint16_t *s, int stride, const epd_engine *e, epd_rect *r)
 {
     if (!clip_words(r)) return 0;
-    if (!e->busy) {                     /* (packed: W holds the codes) */
-        for (int y = r->y; y < r->y + r->h; y++, s += r->w)
-            memcpy(s, e->pk->W + (size_t)y * EPD_PK_S + r->x, (size_t)r->w * 2);
-        return 1;
-    }
-    for (int y = r->y; y < r->y + r->h; y++, s += r->w) {
+    for (int y = r->y; y < r->y + r->h; y++) {
+        uint16_t *d = s + (size_t)y * stride + r->x;
         size_t o = (size_t)y * EPD_W + r->x;
-        state_row(s, e->busy + o, e->target + o, e->level + o, r->w);
+        if (!e->busy) memcpy(d, e->pk->W + (size_t)y * EPD_PK_S + r->x, (size_t)r->w * 2);  /* (packed: W holds the codes) */
+        else state_row(d, e->busy + o, e->target + o, e->level + o, r->w);
     }
     return 1;
 }
@@ -702,34 +686,21 @@ void epd_gpu_state(epd_gpu *g, const epd_engine *e, epd_rect r)
     struct timespec p0, p1;
     if (g->hext) return;                /* (W is the engine's, written there) */
     if (epd_sched_prof) clock_gettime(CLOCK_MONOTONIC, &p0);
-    if (g->hmap) {                      /* drive_state=heap: packed in place, nothing uploaded */
-        if (!clip_words(&r)) return;
-        /* (START|WRITE: the formal start of a CPU write, a no-op class on the system heap;
-         * the caller's last frame is fenced, so no pass of ours reads W now) */
-        if (!g->hdirty) { heap_sync(g, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE); g->hdirty = 1; }
-        for (int y = r.y; y < r.y + r.h; y++) {
-            size_t o = (size_t)y * EPD_W + r.x;
-            state_row(g->hmap + (size_t)y * g->hstride + r.x, e->busy + o, e->target + o, e->level + o, r.w);
-        }
-        if (epd_sched_prof) {
-            clock_gettime(CLOCK_MONOTONIC, &p1);
-            epd_gpu_prof_pack += (p1.tv_sec - p0.tv_sec) + (p1.tv_nsec - p0.tv_nsec) / 1e9;
-        }
-    } else {
-        if (!epd_gpu_pack_state(g->stage, e, &r)) return;
-        if (epd_sched_prof) {
-            clock_gettime(CLOCK_MONOTONIC, &p1);
-            epd_gpu_prof_pack += (p1.tv_sec - p0.tv_sec) + (p1.tv_nsec - p0.tv_nsec) / 1e9;
-        }
-        int x0 = r.x, x1 = r.x + r.w;
-        bind(g, 1, g->st);
-        g->glTexSubImage2D(GL_TEXTURE_2D, 0, x0 / 8, r.y, (x1 - x0) / 8, r.h, GL_RGBA_INTEGER, GL_UNSIGNED_INT, g->stage);
+    /* (START|WRITE: the formal start of a CPU write, a no-op class on the system heap;
+     * the caller's last frame is fenced, so no pass of ours reads W now) */
+    epd_rect c = r;
+    if (!clip_words(&c)) return;
+    if (!g->hdirty) { heap_sync(g, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE); g->hdirty = 1; }
+    epd_gpu_pack_state(g->hmap, g->hstride, e, &r);
+    if (epd_sched_prof) {
+        clock_gettime(CLOCK_MONOTONIC, &p1);
+        epd_gpu_prof_pack += (p1.tv_sec - p0.tv_sec) + (p1.tv_nsec - p0.tv_nsec) / 1e9;
     }
     for (int s = 0; s < EPD_MAX_UPD; s++)       /* replaced there: no longer stale */
         if (g->stale[s].w && inside(g->stale[s], r)) g->stale[s].w = 0;
 }
 
-/* drive_state=heap: IDLE where busy == k (a compare the compiler vectorizes) */
+/* IDLE where busy == k (a compare the compiler vectorizes) */
 __attribute__((optimize("O3")))
 static void idle_row(uint16_t *restrict s, const uint8_t *restrict b, uint8_t k, int n)
 {
@@ -747,13 +718,13 @@ void epd_gpu_finishing(epd_gpu *g, const epd_engine *e)
 {
     if (g->hext) return;                /* (the engine's finish writes W's idle codes) */
     if (g->hfin) {
-        /* GLASSINE_DRIVE_STATE_FIN=idle (heap only, a measurement for):
+        /* GLASSINE_DRIVE_STATE_FIN=idle (a measurement):
          * 's "LUT finish" writes W's idle code where the run's pixels are
          * (busy still theirs: before epd_advance), no stale rects. As a pass of
          * its own it scans every ending run's rect: 1.76 Mpx a frame on
          * epd-gpu-test's scene, the cost the stale codes avoid; fused
-         * into 's finish_row it is free. Default: stale codes, as tex (their
-         * repack at a slot's restart is then an in-place write, no upload) */
+         * into 's finish_row it is free. Default: stale codes (their
+         * repack at a slot's restart is an in-place write, no upload) */
         for (int s = 0; s < EPD_MAX_UPD; s++) {     /* (each over its own rect: vectorized passes beat one table pass over the union) */
             const epd_run *u = &e->run[s];
             if (!u->nframes || u->frame + 1 < u->nframes) continue;
@@ -851,12 +822,9 @@ void epd_gpu_render(epd_gpu *g, const epd_engine *e, int target)
      * read them (the LUT upload hit AT, GL_INVALID_OPERATION,
      * the GPU dropped after every tile-skip run) */
     bind(g, 0, g->tpl);
-    if (g->hmap) {                  /* drive_state=heap: W cleaned to memory, then sampled */
-        if (g->hext) epd_pk_w_sync(e);      /* (the engine's W) */
-        else if (g->hdirty) { heap_sync(g, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE); g->hdirty = 0; }
-        bind(g, 1, g->Wt);
-    } else
-        bind(g, 1, g->st);
+    if (g->hext) epd_pk_w_sync(e);      /* W cleaned to memory, then sampled (the engine's W: its clean) */
+    else if (g->hdirty) { heap_sync(g, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE); g->hdirty = 0; }
+    bind(g, 1, g->Wt);
     bind(g, 2, g->lut);
     g->glUseProgram(g->prog);
     g->glUniform1i(g->u_pw, tg->pw);

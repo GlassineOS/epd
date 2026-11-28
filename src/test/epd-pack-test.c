@@ -52,8 +52,15 @@ int main(void)
         epd_rect r = rs[k];
         memset(got, 0xAA, sizeof got); memset(want, 0x55, sizeof want);
         int n = ref_pack(want, r);
-        int ok = epd_gpu_pack_state(got, &E, &r);
-        if (!n != !ok || (n && (r.w * r.h != n || memcmp(got, want, (size_t)n * 2)))) {
+        int ok = epd_gpu_pack_state(got, EPD_W, &E, &r), bad = 0, out = 0;
+        for (int y = 0; ok && y < EPD_H; y++)        /* the rect's rows = want's; nothing else written */
+            for (int x = 0; x < EPD_W; x++) {
+                int in = y >= r.y && y < r.y + r.h && x >= r.x && x < r.x + r.w;
+                uint16_t v = got[(size_t)y * EPD_W + x];
+                if (in) bad += v != want[(size_t)(y - r.y) * r.w + (x - r.x)];
+                else out += v != 0xAAAA;
+            }
+        if (!n != !ok || (n && (r.w * r.h != n || bad || out))) {
             printf("FAIL pack rect %u (%d,%d %dx%d)\n", k, rs[k].x, rs[k].y, rs[k].w, rs[k].h); fails++;
         }
         /* the hand-off copy: (g >> 4) * 2 */
@@ -73,7 +80,7 @@ int main(void)
     double t0 = now();
     for (int i = 0; i < 20; i++) ref_pack(want, all);
     double t1 = now();
-    for (int i = 0; i < 20; i++) { epd_rect r = all; epd_gpu_pack_state(got, &E, &r); }
+    for (int i = 0; i < 20; i++) { epd_rect r = all; epd_gpu_pack_state(got, EPD_W, &E, &r); }
     double t2 = now();
     for (int i = 0; i < 20; i++) { epd_rect r = all; free(epd_target_make(&r, grey, EPD_W)); }
     double t3 = now();

@@ -81,8 +81,6 @@ static void ref_apply(const char *cmd, epd_stream *eng)
     if (strstr(cmd, "stagger_tskip=off")) epd_gpu_stag_tskip = 0;
     if (strstr(cmd, "stagger_lead=on")) epd_gpu_stag_lead = 1;
     if (strstr(cmd, "stagger_lead=off")) epd_gpu_stag_lead = 0;
-    if (strstr(cmd, "drive_state=heap")) epd_gpu_drive_state = 1;
-    if (strstr(cmd, "drive_state=tex")) epd_gpu_drive_state = 0;
 #endif
     if ((v = strstr(cmd, "stagger_ctl="))) epd_stream_stag_ctl = atoi(v + 12) < 0 ? 0 : atoi(v + 12) > 4 ? 4 : atoi(v + 12);
     if (strstr(cmd, "stagger_a21=on")) epd_stream_stag_a21 = 1;

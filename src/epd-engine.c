@@ -304,7 +304,7 @@ static int pk_dmabuf(size_t n, const char **src)
 static int pk_wfd(size_t n, const char **src)
 {
 #ifdef __linux__
-    if (pk_w_malloc) return -1;                 /* (GLASSINE_CLAIM_STATE_W=malloc: no dma-buf, epd-gpu packs st from W: the tex fallback, a test) */
+    if (pk_w_malloc) return -1;                 /* (GLASSINE_CLAIM_STATE_W=malloc: no dma-buf, epd-gpu packs a W of its own from it: a test) */
     return pk_dmabuf(n, src);
 #else
     (void)n; (void)src;

@@ -104,7 +104,6 @@ enum { EPD_KN_LIVE, EPD_KN_OPEN };
 
 /* epd-gpu.c (-DEPD_GPU builds) */
 #define EPD_KNOBS_GPU(X) \
-    X(epd_gpu_drive_state, -1, 0, "drive_state", EPD_KN_WORD, EPD_KN_KEEP, 0, "tex|heap", "GLASSINE_DRIVE_STATE", EPD_KN_OPEN) /* (env: epd-gpu.c at open) */ \
     X(epd_gpu_stag_tskip,  -1, 1, "stagger_tskip", EPD_KN_WORD, EPD_KN_KEEP, 0, "off|on", "GLASSINE_STAG_TSKIP", EPD_KN_LIVE) /* (env: epd-gpu.c) */ \
     X(epd_gpu_stag_lead,   -1, 0, "stagger_lead", EPD_KN_WORD, EPD_KN_KEEP, 0, "off|on", "GLASSINE_STAG_LEAD", EPD_KN_OPEN) /* (env: epd-gpu.c at the stagger's open) */ \
     X(epd_gpu_stag_cremap, -1, 1, "", EPD_KN_INT, 0, 1, "", "GLASSINE_STAG_CREMAP", EPD_KN_OPEN) /* (env: epd-gpu.c) */ \
