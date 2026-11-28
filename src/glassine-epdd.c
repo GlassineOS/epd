@@ -26,6 +26,7 @@
  * saying how to wake up, turns the light off and parks the panel link; WAKE
  * undoes that, and the client's next frame paints over the bar.
  * Static, no X/Wayland/GPU: built like glassine-epd-show. */
+#define _GNU_SOURCE             /* accept4 (glibc declares it only so) */
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
