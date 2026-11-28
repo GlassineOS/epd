@@ -5554,6 +5554,9 @@ int main(int argc, char **argv)
                 pol_wake(&pol, chg, now_ms(), &out);
             }
             run_actions(dpy, root, &out);
+            /* (asleep / paused: a tail waiting for a claim runs now, the banner
+             * and its GC16 in it; suspend does not wait for the engine's claim) */
+            if (dfr.on && (pol.state == S_ASLEEP || pol.state == S_PAUSED)) { dfr.forced++; dfr_step(dpy, root, 1); }
             /* asleep / paused: the link fully down once the banner is out, no warm
              * idle (a suspend or another panel owner follows) */
             if (eng) epd_stream_park(eng, pol.state == S_ASLEEP || pol.state == S_PAUSED);
