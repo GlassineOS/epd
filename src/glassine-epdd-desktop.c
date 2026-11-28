@@ -5520,9 +5520,9 @@ int main(int argc, char **argv)
                             (unsigned long long)es.stag_first, epd_stream_stag_entry ? "first" : "engine");
                 if (es.stag_lane_arms)
                     fprintf(stderr, "glassine-epdd-desktop: stagger lanes: %llu arms (%llu without a D clean, %llu FIN words on armed rows, %llu on the pool), "
-                            "lines: %llu left wanting at a place, %llu took WANT at a takeover, %llu WANT boxes to the engine; acks %.1f frames after an evict on avg, %llu waited out; syncs %.3f ms a frame (%s)\n",
+                            "lines: %llu left wanting at a place, %llu took WANT at a takeover, %llu WANT boxes to the engine (%llu refused: the queue full); acks %.1f frames after an evict on avg, %llu waited out; syncs %.3f ms a frame (%s)\n",
                             (unsigned long long)es.stag_lane_arms, (unsigned long long)es.stag_lane_dskip, (unsigned long long)es.stag_lane_finarmed, (unsigned long long)es.stag_lane_par,
-                            (unsigned long long)es.stag_lane_wait, (unsigned long long)es.stag_take_want, (unsigned long long)es.stag_want_boxes,
+                            (unsigned long long)es.stag_lane_wait, (unsigned long long)es.stag_take_want, (unsigned long long)es.stag_want_boxes, (unsigned long long)es.stag_want_full,
                             es.stag_exits ? (double)es.stag_lane_ack_frames / es.stag_exits : 0,
                             (unsigned long long)es.stag_lane_ack_late, es.stag_frames ? es.stag_lane_sync_ms_sum / es.stag_frames : 0,
                             epd_dmabuf_partial == 1 ? "range" : "whole buffer");

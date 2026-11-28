@@ -327,20 +327,23 @@ void epd_stag_lane_mirror(epd_stag *s, const epd_engine *e, epd_rect r);
  * - a line with a busy W pixel (a LUT update running there) is never armed
  *   (I5), nor one inside an evict's box whose words have not acked (an arm
  *   would clear the word's request: it would never ack);
- * - T on an ARMED line holds only black or white targets (I9): a grey of the
- *   plane is never a lane target. Where such a grey differs from the level it
- *   is owed (the part's owed box: a partial GC16 drives it, epd_owe); a
- *   PARKED line holding an owed grey is not armed and keeps WANT, as is one
- *   holding a standing grey (the plane's grey = the level: no lane may hold
- *   it, and arming would drive it to a rail); an ARMED line keeps the pixel's
- *   old target.
+ * - a grey of the plane is never a lane target (I9): on an ARMED line each
+ *   pixel's T target is black or white (from the plane), or the pixel's own
+ *   level at its arm where the plane holds a grey. A grey never keeps a line
+ *   from arming: the lane takes that pixel to its own level's rail, the
+ *   takeover finds the target unreached (WANT) and the run's end gives the
+ *   grey back. Where the plane's grey differs from the level it is owed (the
+ *   part's owed box: a partial GC16 drives it, epd_owe), whether the line arms
+ *   or not; an ARMED line keeps the pixel's old target.
  *
  * epd_line_place: rows [y0, y1) of pr (16-px aligned) placed from the plane g
  * (gs apart): every line of pr with WANT (mark: every line of pr, as if
  * marked) -- ARMED: T := the plane's level | ARM where it is black or white and
- * differs (age 0 then), greys owed; PARKED: armed if it may be (above; T :=
- * the plane's level | ARM for its 16 pixels, FIN resolved first) or left with
- * WANT; EVICTING: WANT kept. wopen: the caller opened W's rows for the
+ * differs (age 0 then), greys owed; PARKED: armed if a black/white pixel
+ * differs and it may be (above; T := the plane's black/white level, or the
+ * pixel's own level where the plane is grey, | ARM for its 16 pixels, FIN
+ * resolved first), left with WANT if it may not, else WANT cleared (its
+ * differing greys owed); EVICTING: WANT kept. wopen: the caller opened W's rows for the
  * resolves (pool parts; else the first resolve does, epd_pk_w_rows). dall:
  * every row of the part's D noted for the clean (GLASSINE_DCLEAN_ALL), else
  * only rows with a fresh arm. chk: count FIN words on ARMED lines (stays 0).
@@ -356,9 +359,12 @@ void epd_stag_lane_mirror(epd_stag *s, const epd_engine *e, epd_rect r);
  * epd_line_touch: age 0 on the lines of lane_pad(r) (an ink claim)
  * epd_line_lost: the GPU went: every ARMED or EVICTING line's targets taken as
  * reached (level := T's target, stale), T's request bits cleared everywhere,
- * every line PARKED without WANT. The lines lost
- * epd_line_want_take: per band the box of its WANT lines (out[EPD_LN_NB]; the
- * number of boxes), WANT cleared: the lines handed to someone else
+ * every line PARKED, WANT and the age kept (the caller hands the WANT lines
+ * on). The lines lost
+ * epd_line_want_boxes: per band the box of its WANT lines (out[EPD_LN_NB]; the
+ * number of boxes); WANT stays
+ * epd_line_want_clear: WANT cleared on the lines of r (a box handed to
+ * someone else, once it took it)
  * epd_lines_tick: age + 1 on every line (every 4 frames; saturating) */
 #define EPD_LN_PX 16
 #define EPD_LN_W (EPD_W / EPD_LN_PX)
@@ -396,7 +402,7 @@ typedef struct {
     int wrote_w;                /* a FIN word resolved (W written: epd_pk_w_sync) */
     int ob[4];                  /* the owed box x0, y0, x1, y1 (owed > 0) */
     uint64_t owed;              /* pixels owed */
-    long armed, targeted, waiting, busy;    /* lines: armed now, targets written, left with WANT (owed or grey), busy in W */
+    long armed, targeted, waiting, busy;    /* lines: armed now, targets written, left with WANT (an evict not acked, EVICTING), busy in W */
     uint64_t finarmed;          /* (chk) FIN words on ARMED lines */
     epd_ln_count d;             /* the counters' changes (the caller merges them) */
 } epd_ln_part;
@@ -407,7 +413,8 @@ epd_rect epd_line_evict(epd_engine *e, epd_lines *L, epd_rect r, const uint8_t *
 long epd_line_takeover(epd_engine *e, epd_lines *L, epd_rect r, epd_ln_count *c);
 void epd_line_touch(epd_lines *L, epd_rect r);
 long epd_line_lost(epd_engine *e, epd_lines *L);
-int epd_line_want_take(epd_lines *L, epd_rect *out);
+int epd_line_want_boxes(const epd_lines *L, epd_rect *out);
+void epd_line_want_clear(epd_lines *L, epd_rect r);
 void epd_lines_tick(epd_lines *L);
 /* any line of pr in state st (want: with WANT only) */
 int epd_line_any(const epd_lines *L, epd_rect pr, unsigned st, int want);

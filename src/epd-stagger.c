@@ -545,7 +545,8 @@ void epd_line_place(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_r
             /* PARKED: place */
             uint16_t *w = k->W + q + x0;
             uint32_t *d = k->D + q + x0;
-            int busy = 0, fin = 0, fit = 0, owe = 0, grey = 0, ev = 0;
+            int busy = 0, fin = 0, fit = 0, ev = 0;
+            uint8_t lvs[EPD_LN_PX];
             for (int i = 0; i < EPD_LN_PX; i++) {
                 busy |= w[i] != EPD_PK_IDLE && w[i] != EPD_PK_FIN;
                 fin |= w[i] == EPD_PK_FIN;
@@ -564,17 +565,12 @@ void epd_line_place(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_r
             for (int i = 0; i < EPD_LN_PX; i++) {
                 unsigned gl = ln_lev(gp[i]), lv = (unsigned)epd_pk_lev(d[i], w[i], t[i]);
                 int bw = gl == 0 || gl == 30;
+                lvs[i] = (uint8_t)lv;
                 fit |= bw && gl != lv;
-                if (!bw && gl != lv) { ln_owe(o, x0 + i, y); owe = 1; }
-                grey |= !bw && gl == lv;
+                if (!bw && gl != lv) ln_owe(o, x0 + i, y);     /* (a grey that differs: owed, whether the line arms or not) */
             }
-            if (!fit && !owe) {                 /* (nothing differs: done) */
+            if (!fit) {                         /* (no black/white pixel differs: not armed, done; its greys owed) */
                 if (b & EPD_LN_WANT) epd_ln_put(&o->d, y, lr + lx, b & ~EPD_LN_WANT);
-                continue;
-            }
-            if (owe || grey) {                  /* (I9: no lane may hold a grey; owed ones go to the GC16, the line waits) */
-                epd_ln_put(&o->d, y, lr + lx, b | EPD_LN_WANT);
-                o->waiting++;
                 continue;
             }
             if (fin) {
@@ -583,7 +579,10 @@ void epd_line_place(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_r
                 resolve_line(d, w, t);
                 o->wrote_w = 1;
             }
-            for (int i = 0; i < EPD_LN_PX; i++) t[i] = (uint8_t)(ln_lev(gp[i]) | EPD_PK_ARM);
+            for (int i = 0; i < EPD_LN_PX; i++) {      /* (I9: a grey of the plane never a target; the pixel's own level, its rail on the lane, the takeover's WANT gives the grey back) */
+                unsigned gl = ln_lev(gp[i]);
+                t[i] = (uint8_t)((gl == 0 || gl == 30 ? gl : lvs[i]) | EPD_PK_ARM);
+            }
             epd_ln_put(&o->d, y, lr + lx, EPD_LN_ARMED);           /* (WANT cleared, age 0) */
             ln_rows(&o->dy0, &o->dy1, y);
             ln_rows(&o->ty0, &o->ty1, y);
@@ -669,7 +668,7 @@ long epd_line_lost(epd_engine *e, epd_lines *L)
         if (!L->c.armed[bd] && !L->c.evicting[bd]) continue;
         int ye = (bd + 1) * EPD_LN_BAND < EPD_H ? (bd + 1) * EPD_LN_BAND : EPD_H;
         for (int y = bd * EPD_LN_BAND; y < ye; y++) {
-            const uint8_t *lr = L->l + (size_t)y * EPD_LN_W;
+            uint8_t *lr = L->l + (size_t)y * EPD_LN_W;
             for (int lx = 0; lx < EPD_LN_W; lx++) {
                 unsigned st = lr[lx] & EPD_LN_STATE;
                 if (st != EPD_LN_ARMED && st != EPD_LN_EVICTING) continue;
@@ -679,33 +678,44 @@ long epd_line_lost(epd_engine *e, epd_lines *L)
                     int tg = k->T[epd_pk_at(px)] & 31;
                     epd_px_put(e, px, EPD_F_LEVEL | EPD_F_TARGET | EPD_F_STALE, tg, tg, 0, 0, 0, 1);
                 }
+                epd_ln_put(&L->c, y, lr + lx, (uint8_t)((lr[lx] & ~EPD_LN_STATE) | EPD_LN_PARKED));  /* (WANT and the age kept) */
             }
         }
     }
     for (size_t q = 0; q < (size_t)EPD_PK_S * EPD_H; q++) k->T[q] &= 31;
-    epd_lines_reset(L);
     return n;
 }
 
-int epd_line_want_take(epd_lines *L, epd_rect *out)
+int epd_line_want_boxes(const epd_lines *L, epd_rect *out)
 {
     int n = 0;
     for (int bd = 0; bd < EPD_LN_NB; bd++) {
         if (!L->c.want[bd]) continue;
         int ye = (bd + 1) * EPD_LN_BAND < EPD_H ? (bd + 1) * EPD_LN_BAND : EPD_H, x0 = EPD_LN_W, x1 = 0, ya = EPD_H, yb = 0;
         for (int y = bd * EPD_LN_BAND; y < ye; y++) {
-            uint8_t *lr = L->l + (size_t)y * EPD_LN_W;
+            const uint8_t *lr = L->l + (size_t)y * EPD_LN_W;
             for (int lx = 0; lx < EPD_LN_W; lx++) {
                 if (!(lr[lx] & EPD_LN_WANT)) continue;
                 if (lx < x0) x0 = lx;
                 if (lx + 1 > x1) x1 = lx + 1;
                 ln_rows(&ya, &yb, y);
-                epd_ln_put(&L->c, y, lr + lx, lr[lx] & ~EPD_LN_WANT);
             }
         }
         if (x1 > x0) out[n++] = (epd_rect){ x0 * EPD_LN_PX, ya, (x1 - x0) * EPD_LN_PX, yb - ya };
     }
     return n;
+}
+
+void epd_line_want_clear(epd_lines *L, epd_rect r)
+{
+    int l0 = r.x / EPD_LN_PX, l1 = (r.x + r.w + EPD_LN_PX - 1) / EPD_LN_PX;
+    if (l0 < 0) l0 = 0;
+    if (l1 > EPD_LN_W) l1 = EPD_LN_W;
+    for (int y = r.y < 0 ? 0 : r.y; y < r.y + r.h && y < EPD_H; y++) {
+        uint8_t *lr = L->l + (size_t)y * EPD_LN_W;
+        for (int lx = l0; lx < l1; lx++)
+            if (lr[lx] & EPD_LN_WANT) epd_ln_put(&L->c, y, lr + lx, lr[lx] & ~EPD_LN_WANT);
+    }
 }
 
 void epd_lines_tick(epd_lines *L)

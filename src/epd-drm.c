@@ -349,6 +349,7 @@ struct epd_stream {
          * WANT marks only) */
         epd_lines L;
         epd_rect wbox;          /* the direct path's takes: lines marked, placed at the next upload (the window) */
+        int wfull;              /* a WANT box the full queue refused: handed on again while no run is on */
         int lmode;              /* the run's last cut step (the WANT lines' mode at the run's end) */
         epd_stag_par p;         /* ctl, pay, R (n and G: per frame from n) */
         int n;                  /* the latest step's drive frames (len - 1) */
@@ -2468,15 +2469,19 @@ static void lane_take(epd_stream *s, epd_rect r, int par)
 }
 
 /* the run's end: the lines still wanting (a target not reached at the
- * takeover; a line that could not be armed: an owed grey, a standing grey)
+ * takeover; a grey an armed line took to a rail; a line that could not be armed: an evict not acked)
  * handed to the engine, a box per band in the run's last cut mode (its fit
  * leaves the greys to their owed GC16s) */
 static void lane_want_flush(epd_stream *s)
 {
     epd_rect b[EPD_LN_NB];
-    int n = epd_line_want_take(&s->stg.L, b);
-    for (int i = 0; i < n; i++) epd_submit(&s->e, b[i], s->stg.lmode, 0);
-    s->st.stag_want_boxes += (uint64_t)n;
+    int n = epd_line_want_boxes(&s->stg.L, b), full = 0;
+    for (int i = 0; i < n; i++) {
+        if (!epd_submit(&s->e, b[i], s->stg.lmode, 0)) { s->st.stag_want_full++; full = 1; continue; }    /* (the queue full: WANT stays, the next flush takes it, I1) */
+        epd_line_want_clear(&s->stg.L, b[i]);
+        s->st.stag_want_boxes++;
+    }
+    s->stg.wfull = full;
 }
 
 /* the run end's row work (evict, takeover) on the render pool, a box this
@@ -3118,6 +3123,7 @@ static void stag_lost(epd_stream *s)
     }
     epd_state_fill(e, EPD_F_BUSY, 0);
     e->op_ready = 0;
+    lane_want_flush(s);                 /* (the lines left wanting, as at a run's end) */
     s->stg.state = STG_OFF;
     s->stg.gl = -1;
     s->stg.cok = 0;
@@ -3739,6 +3745,7 @@ static void *thread(void *arg)
             double ta0 = now();
 #ifdef EPD_GPU
             if (gpu_done && s->gpu && gpu_reset_seen(s)) { gpu_reset(s); stg = 0; }
+            if (s->stg.wfull && s->stg.state == STG_OFF) lane_want_flush(s);     /* (a WANT box the queue refused: again) */
             if (stg && gpu_done) stag_advance(s);
             else if (stg) stag_lost(s);         /* (the CPU rendered the engine's idle frame) */
             else
