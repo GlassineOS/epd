@@ -146,7 +146,7 @@ GLASSINE_UPD_STEPS=12 $B/epd-stream-test-scan "$WBF" 1 host > "$V/stream-scan.lo
 # the blue noise, pay=panel; later changes that delete code paths these tests compare against
 # must still produce the same values. Always on the synthetic waveform (also with WBF=FILE).
 # The runs in parallel (deterministic: no timing in them), then compared line by line; the
-# ctl 4 lines need a GPU (no GPU: those skipped). UNIFIED_REF_WRITE=1 run.sh: writes the file.
+# ctl 4 lines need the device configuration on a GPU (dma-buf D/T/W, lanes, ctl 4; else skipped, with why). UNIFIED_REF_WRITE=1 run.sh: writes the file.
 RW=$B/ref.wbf; ${PYTHON:-python3} gen-test-wbf.py "$RW"
 RF=ref/unified-ref.txt; RD=$V/ref; mkdir -p "$RD"; rt0=$(date +%s)
 echo "ref wbf/cksum $(cksum < "$RW" | tr ' ' '-')" > "$RD/00-wbf"
@@ -167,13 +167,17 @@ if [ $have_gl = 1 ]; then
         $B/epd-stagger-gpu "$RW" 120 > "$RD/15-stag" 2>&1 &
     rp="$rp $!:15-stag"
 fi
-rbad=0; rgpu=0
+rbad=0; rgpu=0; rwhy="no EGL/gbm"
 for j in $rp; do
     if wait "${j%%:*}"; then continue; else r=$?; fi
-    if [ "${j#*:}" = 15-stag ] && [ $r = 77 ]; then rm -f "$RD/15-stag"; continue; fi
+    if [ "${j#*:}" = 15-stag ] && [ $r = 77 ]; then   # (the device configuration not available here: the test says why)
+        rwhy=$(sed -n -e 's/^skip: //p' -e 's/^\(no GPU\): part 2 skipped$/\1/p' -e 's/^\(no GLES 3.1\): part 2 skipped$/\1/p' "$RD/15-stag" | head -1)
+        rm -f "$RD/15-stag"; continue
+    fi
     echo "unified-ref: FAIL: ${j#*:} exited $r"; tail -20 "$RD/${j#*:}"*; rbad=1
 done
 [ -f "$RD/15-stag" ] && rgpu=1
+[ $rgpu = 1 ] || echo "unified-ref: stag lines skipped (${rwhy:-the test exited 77 without a reason})"
 [ $rbad = 0 ] || false
 cat "$RD"/[0-9][0-9]-* | grep '^ref ' > "$V/ref-now"
 if [ -n "${UNIFIED_REF_WRITE:-}" ]; then
@@ -190,7 +194,7 @@ awk -v gpu=$rgpu '
             if (!(k in got)) { if (!gpu && k ~ /^stag\//) { skip++; continue }
                                printf "unified-ref: DIFFERS: %s: recorded %s, not computed\n", k, want[k]; bad++; continue }
             if (got[k] != want[k]) { printf "unified-ref: DIFFERS: %s: recorded %s, now %s\n", k, want[k], got[k]; bad++ } else ok++ }
-        printf "unified-ref: %s (%d equal, %d differ%s)\n", bad ? "FAIL" : "ok", ok, bad, skip ? ", " skip " skipped: no GPU" : ""
+        printf "unified-ref: %s (%d equal, %d differ%s)\n", bad ? "FAIL" : "ok", ok, bad, skip ? ", " skip " skipped: no device configuration" : ""
         exit bad != 0 }' "$RF" "$V/ref-now"
 echo "unified-ref: $(( $(date +%s) - rt0 )) s"
 
@@ -209,10 +213,13 @@ $B/epd-stagger-gpu "$WBF" 120 > "$V/stagger.log" && tail -2 "$V/stagger.log" || 
 # behaviour check, not a reference value
 c -DEPD_HOST -DEPD_GPU -I/usr/include/libdrm -o $B/epd-stream-stagger ../epd-drm.c ../epd-engine.c ../epd-gpu.c ../epd-stagger.c epd-stream-test.c -lEGL -lpthread
 r=0; GLASSINE_CLAIM_STATE=packed GLASSINE_STAGGER_STATE=lanes STAG_CTL4=1 STAG_STRIPE=0 $B/epd-stream-stagger "$WBF" 1 stagger > "$V/stream-stagger.log" 2>&1 || r=$?
-if [ $r = 77 ] || grep -q 'stagger: no GPU drive frames (skipped)' "$V/stream-stagger.log"; then echo "epd-stream stagger: skipped (no GPU drive frames)"
-elif [ $r = 0 ] && grep -q 'stagger_ctl 4: bit planes' "$V/stream-stagger.log" && grep -q 'epd-stream host: stagger (lanes): ' "$V/stream-stagger.log" &&
-    grep -q 'epd-stream host: ok' "$V/stream-stagger.log"; then grep 'epd-stream host: stagger (lanes)' "$V/stream-stagger.log"
-else tail -30 "$V/stream-stagger.log"; echo "epd-stream stagger: FAIL"; false; fi
+sl=$V/stream-stagger.log
+if [ $r = 77 ] || grep -q 'stagger: no GPU drive frames (skipped)' "$sl"; then echo "epd-stream stagger: skipped (no GPU drive frames)"
+elif [ $r = 0 ] && ! grep -q 'stagger_ctl 4: bit planes' "$sl" && grep -q -e 'stagger_state=lanes needs' -e 'no dma-buf for D/T' "$sl"; then
+    echo "epd-stream stagger: skipped (no device configuration: $(grep -m1 -e 'stagger_state=lanes needs' -e 'no dma-buf for D/T' "$sl"))"
+elif [ $r = 0 ] && grep -q 'stagger_ctl 4: bit planes' "$sl" && grep -q 'epd-stream host: stagger (lanes): ' "$sl" &&
+    grep -q 'epd-stream host: ok' "$sl"; then grep 'epd-stream host: stagger (lanes)' "$sl"
+else tail -30 "$sl"; echo "epd-stream stagger: FAIL"; false; fi
 c -DEPD_GPU -I/usr/include/libdrm -DLIVE='"'"$V/scan-commit.inc"'"' -o $B/epd-gtarget-test epd-gtarget-test.c ../epd-ingest.c ../epd-gpu.c ../epd-engine.c ../epd-stagger.c ../epd-policy.c -lEGL -lgbm -lm -lpthread
 $B/epd-gtarget-test "$WBF" 60 > "$V/gtarget.log" && tail -2 "$V/gtarget.log" || skip77 "$V/gtarget.log"
 c -o $B/epd-ingest-test ../epd-ingest.c epd-ingest-test.c -lEGL -lgbm -lm

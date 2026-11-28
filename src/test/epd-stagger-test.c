@@ -1449,8 +1449,13 @@ static void gpu_part(int frames)
     LN = epd_gpu_stag_lanes(g);
     B4 = getenv("STAG_CTL4") && atoi(getenv("STAG_CTL4")) > 0;
     if (B4) {
+        /* (STAG_HASH: the device configuration can't be set up here: a skip, 77, with its reason) */
+        if (!LN && HSH) { printf("skip: no lanes (no dma-buf D/T import or no compute path)\n"); exit(bad ? 1 : 77); }
         if (!LN) { printf("STAG_CTL4: lanes only (GLASSINE_STAGGER_STATE=lanes GLASSINE_CLAIM_STATE=packed)\n"); exit(2); }
-        if (epd_gpu_bp4_open(g)) { printf("FAIL: stagger_ctl 4: the GPU's programs (above)\n"); exit(1); }
+        if (epd_gpu_bp4_open(g)) {
+            if (HSH) { printf("skip: no stagger_ctl 4 (the GPU's bit-plane programs, above)\n"); exit(bad ? 1 : 77); }
+            printf("FAIL: stagger_ctl 4: the GPU's programs (above)\n"); exit(1);
+        }
         epd_gpu_stag_timer = !getenv("STAG_NOTIMER");   /* (the passes' GPU timers per scenario) */
         if (bp4_alloc(&T4) || !(DSH = calloc((size_t)EPD_PK_S * (EPD_H + EPD_PK_DPAD), 4))) exit(2);
         T4.kidle = 1;                           /* (ctl 4's idle: ctl 3's per-pixel K) */
