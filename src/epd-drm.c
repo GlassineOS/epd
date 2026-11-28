@@ -2384,11 +2384,13 @@ static void ln_sync(int fd, unsigned fl, epd_rect r, size_t row)
  * arms and the target changes: rows split in parts, each part's rows of T
  * (and D, for its fresh arms) cleaned by the part itself before the frame can
  * see them (I4); the counters, the owed boxes and the rect noted for the GPU
- * merged here. The parts: one, unless the box is tall and holds PARKED lines
- * to arm (the resolve and the D clean, ~4 ms on one CPU over a window: the
- * pool's). Writing T alone is memory-bound: on one thread it costs what a
+ * merged here. The parts: one, unless the box holds many PARKED lines to
+ * place (the resolve and the D clean, ~4 ms on one CPU over a window: the
+ * pool's). Counted, not the box's height: the box is a union, two small
+ * updates far apart or a tall narrow one span it with little to arm. Writing T alone is memory-bound: on one thread it costs what a
  * copy costs, and more threads make it slower (the device, 2026-11-28) */
-#define LANE_PAR_ROWS 256       /* (an arm this tall or taller: on the render pool) */
+#define LANE_PAR_ROWS 256       /* (a run end's evict or takeover this tall or taller: on the render pool) */
+#define LANE_PAR_LINES 8192     /* (this many PARKED lines to place or more: the arms on the render pool; ~131 kpx, an estimate) */
 static struct { epd_rect pr; int mark, wopen, all, n; epd_ln_part p[NREND]; } lane_pj;
 static void lane_part_sync(epd_stream *s, const epd_ln_part *o, epd_rect pr)
 {
@@ -2416,8 +2418,9 @@ static void lane_place(epd_stream *s, epd_rect pr, int mark)
      * GPU's; the CPU never writes it until the takeover; a resolve writes D
      * on lines it arms only), all of pr while an evict is out (the whole-box
      * clean was 3.07 ms a frame in a scroll) */
-    int fr = epd_line_any(&s->stg.L, pr, EPD_LN_PARKED, !mark);
-    int nj = fr && pr.h >= LANE_PAR_ROWS && epd_stream_nwork > 1 ? epd_stream_nwork : 1;
+    long npk = epd_line_count(&s->stg.L, pr, EPD_LN_PARKED, !mark);
+    int fr = npk > 0;
+    int nj = npk >= LANE_PAR_LINES && epd_stream_nwork > 1 ? epd_stream_nwork : 1;
     if (nj > NREND) nj = NREND;
     /* (W's rows opened here, once, if a line may be armed and the parts run
      * side by side: a part's resolve then only writes W, and the END below

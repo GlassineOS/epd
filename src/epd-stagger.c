@@ -745,6 +745,20 @@ int epd_line_any(const epd_lines *L, epd_rect pr, unsigned st, int want)
     return 0;
 }
 
+long epd_line_count(const epd_lines *L, epd_rect pr, unsigned st, int want)
+{
+    int l0, l1;
+    long n = 0;
+    pr = clip(pr);
+    if (!ln_cols(pr, &l0, &l1)) return 0;
+    for (int y = pr.y; y < pr.y + pr.h; y++) {
+        const uint8_t *lr = L->l + (size_t)y * EPD_LN_W;
+        for (int lx = l0; lx < l1; lx++)
+            n += (lr[lx] & EPD_LN_STATE) == st && (!want || (lr[lx] & EPD_LN_WANT));
+    }
+    return n;
+}
+
 long epd_stag_active(const epd_stag *s)
 {
     long n = 0;
