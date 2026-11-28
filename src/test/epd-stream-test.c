@@ -645,7 +645,11 @@ static void scroll(epd_stream *s, int n, int ph)
 {
     for (int i = 0; i < n; i++) {
         for (int y = 60; y < 1360; y++)
-            for (int x = 0; x < EPD_W; x++) grey[(size_t)y * EPD_W + x] = ((x / 11 + y / 17 + (i + ph) * 4) % 6) ? 0xff : 0;
+            for (int x = 0; x < EPD_W; x++) {
+                int k = (x / 11 + y / 17 + (i + ph) * 4) % 6;
+                /* (ph 7: grey cells too, which no lane may target: owed to a GC16) */
+                grey[(size_t)y * EPD_W + x] = ph == 7 && k == 3 && ((x / 11) & 7) == 0 ? 0x80 : k ? 0xff : 0;
+            }
         epd_stream_submit(s, (epd_rect){ 0, 60, EPD_W, 1300 }, EPD_MODE_A2LEN(EPD_A2, 3), 0);
         usleep(30000);
     }
@@ -676,6 +680,28 @@ static int stagger_suite(const char *wbf)
     scroll(s, 20, 3);
     epd_stream_wait_idle(s);
     usleep(300000);                         /* (the quiet end of the last run) */
+    /* greys in the scrolled content (I9: lanes hold black/white only): the
+     * lanes leave them, owed boxes drive them by GC16; drained = the plane */
+    epd_stats so;
+    epd_stream_stats(s, &so);
+    scroll(s, 12, 7);
+    epd_stream_wait_idle(s);
+    usleep(300000);
+    epd_stream_wait_idle(s);
+    {
+        static int16_t dc0[EPD_W * EPD_H];
+        static uint8_t lv0[EPD_W * EPD_H];
+        int r0;
+        epd_stream_dc_map(s, dc0, lv0, NULL, &r0);
+        long ng = 0;
+        for (size_t i = 0; i < sizeof lv0; i++) ng += lv0[i] != (grey[i] & 0xF0) >> 3;
+        epd_stats sg;
+        epd_stream_stats(s, &sg);
+        fprintf(stderr, "epd-stream host: stagger (greys): %llu lane pixels owed to a GC16, %ld pixels not the plane's\n",
+                (unsigned long long)(sg.stag_lane_owed - so.stag_lane_owed), ng);
+        CHECK(sg.stag_lane_owed > so.stag_lane_owed, "stagger (greys): no lane pixel owed (the case not reached)");
+        CHECK(ng == 0, "stagger (greys): drained, %ld pixels not the plane's", ng);
+    }
     memset(grey, 0xff, sizeof grey);
     epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 0);
     epd_stream_wait_idle(s);

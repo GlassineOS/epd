@@ -1,0 +1,5 @@
+# epd-content-test tear: the content plane is read without a lock by design (I1, I2:
+# a torn row is claimed again by the submit that follows the write). Only the
+# plane's reads and the test's writer are listed.
+race:levels_of
+race:tear_writer

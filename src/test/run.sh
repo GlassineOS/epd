@@ -90,6 +90,15 @@ c -o $B/epd-content-test ../epd-engine.c epd-content-test.c -lpthread
 for st in packed arrays; do
     GLASSINE_CLAIM_STATE=$st $B/epd-content-test "$WBF" > "$V/content.log" && tail -1 "$V/content.log" || { grep FAIL "$V/content.log"; false; }
 done
+# (the same under ThreadSanitizer with a writer thread tearing the plane during banded claims; skipped without tsan)
+if ${CC:-cc} -O1 -g -fsanitize=thread -o $B/epd-content-tsan ../epd-engine.c epd-content-test.c -lpthread 2>/dev/null; then
+    for st in packed arrays; do
+        GLASSINE_CLAIM_STATE=$st TSAN_OPTIONS="suppressions=$PWD/tsan-suppressions.txt halt_on_error=1" \
+            $B/epd-content-tsan "$WBF" 150 tear > "$V/content-tsan.log" 2>&1 && tail -1 "$V/content-tsan.log" || { tail -30 "$V/content-tsan.log"; false; }
+    done
+else
+    echo "epd-content tear: skipped (no -fsanitize=thread)"
+fi
 c -o $B/epd-stagger-test ../epd-engine.c ../epd-stagger.c epd-stagger-test.c -lpthread
 $B/epd-stagger-test "$WBF" > "$V/stagger-cpu.log" && tail -1 "$V/stagger-cpu.log" || { tail -20 "$V/stagger-cpu.log"; false; }
 c -o $B/epd-handover-test ../epd-engine.c ../epd-stagger.c epd-handover-test.c
@@ -219,7 +228,7 @@ if [ $r = 77 ] || grep -q 'stagger: no GPU drive frames (skipped)' "$sl"; then e
 elif ! grep -q 'stagger_ctl 4: bit planes' "$sl" && grep -q -e 'staggered steps not available (no lanes' -e 'no dma-buf for D/T' "$sl"; then
     echo "epd-stream stagger: skipped (no device configuration: $(grep -m1 -e 'staggered steps not available (no lanes' -e 'no dma-buf for D/T' "$sl"))"
 elif [ $r = 0 ] && grep -q 'stagger_ctl 4: bit planes' "$sl" && grep -q 'epd-stream host: stagger (lanes): ' "$sl" &&
-    grep -q 'epd-stream host: ok' "$sl"; then grep 'epd-stream host: stagger (lanes)' "$sl"
+    grep -q 'epd-stream host: ok' "$sl"; then grep 'epd-stream host: stagger (' "$sl"
 else tail -30 "$sl"; echo "epd-stream stagger: FAIL"; false; fi
 c -o $B/epd-ingest-test ../epd-ingest.c epd-ingest-test.c -lEGL -lgbm -lm
 $B/epd-ingest-test || [ $? = 77 ]

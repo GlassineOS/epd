@@ -40,6 +40,7 @@
 #define EPD_DATA0 1469          /* word of panel col 0 on the wire line of panel row EPD_H - 1 (line 5, word 44) */
 #define EPD_MAX_UPD 64          /* concurrently running updates (a thick fast pen stroke peaked at 29; busy[] holds slot + 1 <= 255) */
 #define EPD_MAX_PENDING 256
+#define EPD_OWED_Q 64           /* owed boxes waiting (epd_owe; full: the newest joins the last) */
 #define EPD_MERGE_GAP 8                     /* px: pieces this close count as touching */
 #define EPD_MERGE_MAX (512 * 512)           /* px: never grow a merged update beyond */
 #define EPD_MAX_CUT 5           /* the cut's range (DU, epd_set_cut) */
@@ -112,12 +113,19 @@ typedef struct {
 /* the owners a pass reports extents for: the step's run (A2, or all), its DU
  * part (A2_OR_DU split), the heal run, the matched lengths (cut c) */
 enum { EPD_CL_A, EPD_CL_D, EPD_CL_H, EPD_CL_M0, EPD_CL_OWNERS = EPD_CL_M0 + EPD_LUT_CUTS };
+#define EPD_OWED_MAX 4                      /* owed boxes of one claim: one per claim band (EPD_CLAIM_BANDS_MAX) */
 typedef struct {
     /* per owner: the rect columns [x0, x1] and rows [y0, y1] where it took
      * pixels (x1 < 0: none) */
     int x0[EPD_CL_OWNERS], x1[EPD_CL_OWNERS], y0[EPD_CL_OWNERS], y1[EPD_CL_OWNERS];
     int mslot[EPD_LUT_CUTS];                /* the matched cuts' run slots (-1: none) */
     uint64_t preempted, snapped, matched, healed, flash_skipped;
+    /* fit: per claim band the tight box (rect coordinates) of the pixels its
+     * mode cannot show whose level differs from the plane's: not claimed,
+     * owed (epd_owe at the claim's start) */
+    epd_rect owed[EPD_OWED_MAX];
+    int nowed;
+    uint64_t owed_px;
 } epd_claim_out;
 
 typedef struct {
@@ -177,6 +185,13 @@ typedef struct {
      * engine decides. NULL: nothing can be submitted */
     const uint8_t *g;
     int gs;
+    /* owed boxes (fit, epd_owe): rects of pixels a claim could not drive to
+     * the plane's level (their mode cannot show it), submitted as partial
+     * GC16 at the next schedule that has room; the engine is not idle while
+     * one waits */
+    epd_rect owed[EPD_OWED_Q];
+    int nowed;
+    uint64_t owed_boxes, owed_px;           /* (stats: boxes queued, pixels in them found unfit and owed) */
     /* banded claims and the job (epd_set_band_ops, epd_set_overlap) */
     const struct epd_band_ops *bops;
     int overlap;
@@ -230,6 +245,12 @@ typedef struct {
     uint8_t pre[256];
     int8_t rn[EPD_RUN_SLOTS + 1][4];        /* their net drive still to come per (to, from) black/white */
     int snp;                                /* snap (epd_set_snap) before the claim */
+    /* the fit set of the runs' modes (I6): 0 every level (GC16, GL16, INIT),
+     * 1 black / white (DU, A2, both halves of A2_OR_DU), 2 DU4's four levels
+     * (0, 10, 20, 30). A pixel whose plane level is not in it is not claimed
+     * (epd_claim_tgf): its row target becomes where it is or heads, and if it
+     * is idle with another level it is owed */
+    int fit;
 } epd_claim_plan;
 /* the pixel pass of a claim: busy, target, level, model, DC record and stale
  * over pl->r as the plan says; the extents and counters into out */
@@ -437,7 +458,10 @@ typedef struct {
     uint8_t ca[EPD_W], cd[EPD_W], ch[EPD_W], fl[EPD_W], cq[EPD_W];
     int8_t nrow[EPD_W];
     uint16_t mcol[EPD_W], xl[EPD_W + 1];
-    uint8_t tg[EPD_W];                      /* the row's target levels (epd_claim_tg) */
+    uint8_t tg[EPD_W];                      /* the row's target levels (epd_claim_tgf) */
+    uint8_t nf[EPD_W];                      /* (the row's unfit pixels: 1) */
+    int ob[4];                              /* the band's owed box x0 y0 x1 y1 (rect coordinates; x1 < 0: none) */
+    uint64_t owed_px;
     int mb1[EPD_LUT_CUTS], mb3[EPD_LUT_CUTS];
     int y0[3], y1[3];                       /* EPD_CL_A, _D, _H */
     uint64_t preempted, snapped, matched, healed, flash_skipped;
@@ -446,6 +470,7 @@ typedef struct {
         uint16_t w[16];
         uint8_t t[16], tg[16], ca[16], cd[16], ch[16], fl[16], cq[16];
         int8_t nrow[16];
+        uint8_t hrow[EPD_W];                /* (the arrays' heal row with fit) */
     } tl;
 } epd_claim_band;
 int epd_claim_bandable(const epd_claim_plan *pl);
@@ -602,6 +627,15 @@ void epd_set_content(epd_engine *e, const uint8_t *grey, int stride);
  * row converted into buf (pl->r.w bytes); the one read of those pixels the
  * row's passes all use */
 const uint8_t *epd_claim_tg(const epd_claim_plan *pl, int y, uint8_t *buf);
+/* the same with fit (I6, epd_claim_plan.fit): an unfit pixel's target is its
+ * level (idle, b 0) or where it heads (et); idle with another level it is
+ * owed: into box ob (x0 y0 x1 y1, rect coordinates; x1 < 0 none) and *nowed.
+ * nf (or NULL): 1 per unfit pixel. b, lv, et: the row at the rect's origin */
+const uint8_t *epd_claim_tgf(const epd_claim_plan *pl, int y, uint8_t *buf, const uint8_t *b, const uint8_t *lv, const uint8_t *et,
+                             int *ob, uint64_t *nowed, uint8_t *nf);
+/* owed: r (panel coordinates) gets a partial GC16 at the next schedule with room */
+void epd_owe(epd_engine *e, epd_rect r);
+static inline int epd_fit(int fit, uint8_t t) { return !fit || t == 0 || t == 30 || (fit == 2 && (t == 10 || t == 20)); }
 /* grey -> 5-bit level ((g >> 4) * 2), n pixels */
 void epd_levels(uint8_t *d, const uint8_t *s, int n);
 /* Queue an update of rect r. An earlier update still pending (not started)

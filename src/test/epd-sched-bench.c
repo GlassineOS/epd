@@ -351,6 +351,7 @@ int main(int argc, char **argv)
     if (E.cst)
         printf("claim_state %s: %lu claims on the arrays' pass (lazy / npre > 4), %lu checked, %lu differ\n",
                epd_claim_state_name(&E), epd_claim_kernel_soa, epd_claim_state_checked, epd_claim_state_diffs);
+    printf("owed at claims (fit, I6): %llu boxes, %llu px (to GC16 updates)\n", (unsigned long long)E.owed_boxes, (unsigned long long)E.owed_px);
     if (dohash) { hash_state(); printf("hash %016llx\n", (unsigned long long)H); }
     if (tbits) {
         long nb = 0;

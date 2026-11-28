@@ -2385,12 +2385,24 @@ static void lane_pq_merge(epd_stream *s)
  * CPU's until the GPU takes a lane) */
 /* rows [y0, y1) of an arm (lane_take): resolve, stage, mark; what the rows
  * need of D's clean into o (the rows are a part's own: no shared write) */
-struct lane_part { int dy0, dy1, resolved; uint64_t finarmed; };
+struct lane_part { int dy0, dy1, resolved; uint64_t finarmed; int ob[4]; uint64_t owed; };
+static void lane_owe(struct lane_part *o, int x0, int x1, int y)    /* (fit: [x0, x1) of row y into the part's owed box) */
+{
+    if (x1 <= x0) return;
+    if (!o->owed) { o->ob[0] = x0; o->ob[2] = x1; o->ob[1] = y; o->ob[3] = y + 1; }
+    else {
+        if (x0 < o->ob[0]) o->ob[0] = x0;
+        if (x1 > o->ob[2]) o->ob[2] = x1;
+        if (y < o->ob[1]) o->ob[1] = y;
+        if (y + 1 > o->ob[3]) o->ob[3] = y + 1;
+    }
+    o->owed += (uint64_t)(x1 - x0);
+}
 static void lane_rows(epd_stream *s, epd_rect pr, epd_rect r, int all, int y0, int y1, struct lane_part *o)
 {
     epd_engine *e = &s->e;
     epd_pk *k = e->pk;
-    *o = (struct lane_part){ EPD_H, 0, 0, 0 };
+    *o = (struct lane_part){ EPD_H, 0, 0, 0, { 0 }, 0 };
     /* (row by row: the pad keeps its own target, r takes the content
      * plane's levels, each grey read once; the per-pixel form cost ~25 ms
      * an arm over a full window) */
@@ -2408,11 +2420,35 @@ static void lane_rows(epd_stream *s, epd_rect pr, epd_rect r, int all, int y0, i
             const uint16_t *w = k->W + (size_t)y * EPD_PK_S;
             for (int x = pr.x; x < pr.x + pr.w; x++) o->finarmed += w[x] == EPD_PK_FIN;
         }
-        for (int x = pr.x; x < mx0; x++) tg[x] = (uint8_t)(((ld[x] ? tg[x] : Tr[x]) & 31) | EPD_PK_ARM);
-        for (int x = mx0; x < mx1; x++) tg[x] = (uint8_t)(((gr[x] & 0xF0) >> 3) | EPD_PK_ARM);
-        for (int x = mx1; x < pr.x + pr.w; x++) tg[x] = (uint8_t)(((ld[x] ? tg[x] : Tr[x]) & 31) | EPD_PK_ARM);
-        memset(ld + pr.x, 1, (size_t)pr.w);
-        if (s->stg.cok) memset(s->stg.C.ld + (size_t)y * EPD_W + pr.x, 1, (size_t)pr.w);
+        /* per 16-px line (I6, I9): lanes show black and white only. A grey
+         * of the plane is never a lane target: the pixel keeps its old one, and
+         * if that is not the grey it is owed (a partial GC16, epd_owe). A
+         * parked line with an owed pixel is not armed at all: its pixels in r
+         * go to the owed box, the GC16 drives them */
+        for (int l0 = pr.x; l0 < pr.x + pr.w; l0 += 16) {
+            int l1 = l0 + 16 < pr.x + pr.w ? l0 + 16 : pr.x + pr.w;
+            int a0 = l0 > mx0 ? l0 : mx0, a1 = l1 < mx1 ? l1 : mx1, parked = !ld[l0], owe = 0;
+            for (int x = a0; x < a1 && !owe; x++) {
+                uint8_t gl = (uint8_t)((gr[x] & 0xF0) >> 3);
+                owe = gl != 0 && gl != 30 && ((ld[x] ? tg[x] : Tr[x]) & 31) != gl;
+            }
+            if (parked && owe) {                /* (not armed: T stays as it is) */
+                for (int x = l0; x < l1; x++) tg[x] = Tr[x];
+                lane_owe(o, a0, a1, y);
+                continue;
+            }
+            for (int x = l0; x < l1; x++) {
+                uint8_t old = (uint8_t)((ld[x] ? tg[x] : Tr[x]) & 31), v = old;
+                if (x >= a0 && x < a1) {
+                    uint8_t gl = (uint8_t)((gr[x] & 0xF0) >> 3);
+                    if (gl == 0 || gl == 30) v = gl;
+                    else if (old != gl) lane_owe(o, x, x + 1, y);
+                }
+                tg[x] = (uint8_t)(v | EPD_PK_ARM);
+            }
+            memset(ld + l0, 1, (size_t)(l1 - l0));
+            if (s->stg.cok) memset(s->stg.C.ld + (size_t)y * EPD_W + l0, 1, (size_t)(l1 - l0));
+        }
         if (fresh || all) { if (y < o->dy0) o->dy0 = y; o->dy1 = y + 1; }
     }
 }
@@ -2460,16 +2496,19 @@ static void lane_take(epd_stream *s, epd_rect r, int par)
         if (fr) epd_pk_w_rows(e, pr.y, pr.y + pr.h);
         lane_pj.pr = pr; lane_pj.r = r; lane_pj.all = all;
         pool_run(s, lane_job);
-        o = (struct lane_part){ EPD_H, 0, fr, 0 };
+        o = (struct lane_part){ EPD_H, 0, fr, 0, { 0 }, 0 };
         int dn = 0;
         for (int i = 0; i < s->jn; i++) {
             dn += lane_pj.p[i].dy1 > lane_pj.p[i].dy0;
             o.finarmed += lane_pj.p[i].finarmed;
+            const struct lane_part *q = &lane_pj.p[i];      /* (fit: each part's owed box) */
+            if (q->owed) { epd_owe(e, (epd_rect){ q->ob[0], q->ob[1], q->ob[2] - q->ob[0], q->ob[3] - q->ob[1] }); s->st.stag_lane_owed += q->owed; }
         }
         if (!dn) s->st.stag_lane_dskip++;       /* (D cleaned by the parts: o.dy stays empty) */
         s->st.stag_lane_par++;
     } else {
         lane_rows(s, pr, r, all, pr.y, pr.y + pr.h, &o);
+        if (o.owed) { epd_owe(e, (epd_rect){ o.ob[0], o.ob[1], o.ob[2] - o.ob[0], o.ob[3] - o.ob[1] }); s->st.stag_lane_owed += o.owed; }
         if (o.dy1 > o.dy0) ln_sync(k->dfd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE, ((epd_rect){ pr.x, o.dy0, pr.w, o.dy1 - o.dy0 }), EPD_PK_S * 4);
         else s->st.stag_lane_dskip++;
     }

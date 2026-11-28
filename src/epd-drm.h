@@ -62,6 +62,7 @@ typedef struct {
      * evicts to their acks (summed over the runs), evicts taken over without
      * all acks, the runs' dma-buf sync time (ms, summed) */
     uint64_t stag_warms, stag_warm_px, stag_first;
+    uint64_t stag_lane_owed;                /* fit: lane pixels owed to a GC16 (a grey of the plane) */
     uint64_t stag_lane_arms, stag_lane_ack_frames, stag_lane_ack_late, stag_lane_dskip, stag_lane_finarmed, stag_lane_par;
     /* ... run ends' evicts / takeovers on the pool, the evicts' time (ms) */
     uint64_t stag_lane_xpar, stag_evicts;
