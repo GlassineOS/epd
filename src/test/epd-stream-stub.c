@@ -36,7 +36,8 @@ epd_stream *epd_stream_open(const char *wbf_path, int celsius, int hv)
 
 void epd_stream_set_content(epd_stream *s, const uint8_t *grey, int stride) { s->g = grey; s->gs = stride; }
 
-uint32_t epd_stream_submit(epd_stream *s, epd_rect r, int mode, int full)
+/* (weak, like epd_stream_unclaimed: epdd-defer-test has its own) */
+__attribute__((weak)) uint32_t epd_stream_submit(epd_stream *s, epd_rect r, int mode, int full)
 {
     if (!s->g) return 0;
     for (int y = r.y; y < r.y + r.h; y++) memcpy(s->img + (size_t)y * PW + r.x, s->g + (size_t)y * s->gs + r.x, r.w);
@@ -80,7 +81,7 @@ unsigned long long epd_stream_snapped(epd_stream *s) { (void)s; return 0; }
 void epd_stream_shortfall(epd_stream *s, int limit, double *mean, long *over) { (void)s; (void)limit; *mean = 0; *over = 0; }
 unsigned long long epd_stream_matched_px(epd_stream *s) { (void)s; return 0; }
 int epd_stream_free_ms(epd_stream *s, epd_rect r) { (void)s; (void)r; return 0; }   /* updates finish at once */
-int epd_stream_unclaimed(epd_stream *s, epd_rect r) { (void)s; (void)r; return 0; }
+__attribute__((weak)) int epd_stream_unclaimed(epd_stream *s, epd_rect r) { (void)s; (void)r; return 0; }
 void epd_stream_last_submit(epd_stream *s, double *l, double *t) { (void)s; *l = *t = 0; }
 void epd_stream_assume(epd_stream *s, int level5) { (void)s; (void)level5; }
 void epd_stream_set_temp(epd_stream *s, int celsius) { (void)s; (void)celsius; }

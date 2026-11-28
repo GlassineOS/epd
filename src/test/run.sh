@@ -57,7 +57,13 @@ if $CC -o "$V/x" "$V/x.c" $xlibs 2>/dev/null; then
         ../epd-motion.c ../epd-engine.c ../epd-comp.c ../epd-brush.c epd-stream-stub.c $xlibs -lm -lpthread ||
         { echo "epd-stream-stub: FAIL: the desktop daemon does not link on the stub"; false; }
     echo "epd-stream-stub: the desktop daemon links on it"
-else echo "epd-stream-stub: skipped (no X11 / EGL to link the daemon)"; fi
+    # its grab waits for the claim of the update under it (I10), alone: bursts elsewhere,
+    # the pen's ink kept, the order of the submits (the stub, this test's submits)
+    $CC -O2 -Wall -o $B/epdd-defer-test epdd-defer-test.c ../epd-wl.c ../epd-ingest.c ../epd-policy.c \
+        ../epd-motion.c ../epd-engine.c ../epd-comp.c ../epd-brush.c epd-stream-stub.c $xlibs -lm -lpthread 2>"$V/dw" ||
+        { cat "$V/dw"; false; }
+    $B/epdd-defer-test
+else echo "epd-stream-stub, epdd-defer-test: skipped (no X11 / EGL to link the daemon)"; fi
 
 # the device adapter (epd.conf) all the programs read: the waveform path, glassine-epdd's old
 # parser, the old battery reader, pen and touch names, the sample conf
