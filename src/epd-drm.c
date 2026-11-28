@@ -2055,7 +2055,7 @@ static void gpu_start(epd_stream *s)
     s->gpu = g;
     fprintf(stderr, "epd: drive frames on %s%s%s%s\n", g ? epd_gpu_renderer(g) : "the CPU (no GPU)",
             g && epd_stream_gpu == 2 ? ", checked against the CPU" : "",
-            g && epd_gpu_drive_state > 0 ? ", state " : "", g && epd_gpu_drive_state > 0 ? epd_gpu_drive_state_of(g) : "");
+            g ? ", state " : "", g ? epd_gpu_drive_state_of(g) : "");
 }
 
 /* the GPU is dropped (error, hang, a checked frame differed): the CPU renders

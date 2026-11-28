@@ -305,14 +305,6 @@
  * cleanup. Live; default off. stagger=check: on, and the CPU
  * reference steps a copy in lockstep (every 4th frame's words and
  * each hand-back's state compared, differences logged; slow)
- * drive_state=heap|tex the LUT drive shader's per-pixel codes :
- * heap = W in a shared dma-buf, written in place by the CPU and
- * sampled by the shader (no st upload; ABGR16161616, ABGR8888 if
- * that does not import); tex = the RGBA32UI texture st, packed
- * and uploaded (the default). The same frames. NOT live: taken
- * when the GPU opens (eink.conf "@drive_state=heap" at the
- * start, or GLASSINE_DRIVE_STATE=heap); a later change waits for
- * the next open (an epdd restart, or the GPU dropped and back)
  * stagger_direct=0|1 stagger frames image-stored into the scanout buffer (1, the
  * default) or drawn through its framebuffer as the engine's
  * frames are (0); live
@@ -533,7 +525,6 @@ extern double epd_gpu_stag_ms[3];
 extern double epd_gpu_bp4_ms[4];         /* epd-gpu.c: stagger_ctl 4's pack, visit, drive, frames */
 extern int epd_gpu_stag_tskip;         /* epd-gpu.c: stagger_tskip= */
 extern int epd_gpu_stag_lead;          /* epd-gpu.c: stagger_lead= */
-extern int epd_gpu_drive_state;        /* epd-gpu.c: drive_state= */
 #endif
 
 #define EBC_SEND_UPDATE 0x700c
@@ -845,7 +836,7 @@ static void upd_parse(const char *cmd)
  * eink.conf "@" line, a control line) is ignored, with one log line each */
 static void removed_knobs(const char *cmd)
 {
-    static const char *const gone[] = { "gpe=", "gtarget=", "ingest=gpu", "ingest=check" };
+    static const char *const gone[] = { "gpe=", "gtarget=", "ingest=gpu", "ingest=check", "drive_state=tex" };
     for (size_t i = 0; i < sizeof gone / sizeof *gone; i++)
         for (const char *v = cmd; (v = strstr(v, gone[i])); v++)
             if (v == cmd || !(isalnum((unsigned char)v[-1]) || v[-1] == '_'))

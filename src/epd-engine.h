@@ -275,7 +275,7 @@ typedef struct epd_pixel_ops {
  * (the stagger's cold word, epd_stag_cold; k is the stagger's,
  * kept as found)
  * W 16 bit (busy - 1) << 10 | target << 5 | level, EPD_PK_IDLE for busy 0
- * (the GPU's st code, epd-gpu.c state_row)
+ * (the GPU's W code, epd-gpu.c state_row)
  * T 8 bit target (as e->target, every pixel; the request bits 0)
  * epd_claim_kernel: 0 the arrays' pass (soa, default), 1 the packed pass
  * (packed), 2 both, the arrays' result kept and the packed one compared
@@ -309,15 +309,14 @@ static inline int epd_pk_lev(uint32_t d, uint16_t w, uint8_t t) { return w == EP
  * (epd_claim_state; -1 = GLASSINE_CLAIM_STATE=arrays|packed|check at epd_init,
  * not live): arrays (default) = the six arrays, today's code; packed = D, W,
  * T only (the claim on the words in place, claim_kernel packed forced; the
- * finish, the render, the queries on the words; epd-gpu imports W, so
- * drive_state heap is forced); check = both, the arrays the truth and D/W/T
+ * finish, the render, the queries on the words; epd-gpu imports W); check = both, the arrays the truth and D/W/T
  * kept beside them by the same steps, compared per claim over its rect
  * (epd_claim_state_diffs; no jobs, as claim_kernel=check). Rows EPD_PK_S
  * pixels apart (D 7680, W 3840, T 1920 bytes: imports them as they are).
  * W: the engine's allocation, a dma-buf (/dev/dma_heap/system, else a
  * udmabuf) when it can get one (wfd >= 0: epd_gpu_open imports it), else
- * malloc (GLASSINE_CLAIM_STATE_W=malloc forces it: epd-gpu then packs its st
- * texture from W, the tex fallback); D, T: malloc (not imported before). Under a job (drive_overlap)
+ * malloc (GLASSINE_CLAIM_STATE_W=malloc forces it: epd-gpu then packs a W
+ * of its own from it); D, T: malloc (not imported before). Under a job (drive_overlap)
  * its bands write D and T in place and W into Wsh (the rect's rows, r.w
  * apart): W, which the drive reads (the GPU's fs, the CPU's epd_render),
  * changes only at the apply (frame k + 2); D/T over the rect are then k + 2

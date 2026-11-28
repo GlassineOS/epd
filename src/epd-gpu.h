@@ -38,20 +38,18 @@ extern double epd_gpu_prof_pack;    /* (epd_sched_prof) s spent packing in epd_g
  * codes), merged, at most 2 * EPD_MAX_UPD */
 void epd_gpu_finishing(epd_gpu *g, const epd_engine *e);
 int epd_gpu_starts(epd_gpu *g, const epd_engine *e, const uint32_t *was, epd_rect *out);
-/* its CPU half: r's per-pixel state codes into s (rows of whole texels: r is
- * clipped and widened to multiples of 8 in x). 0 = nothing (empty rect).
- * Separate so the host tests check it without a GPU */
-int epd_gpu_pack_state(uint16_t *s, const epd_engine *e, epd_rect *r);
-/* drive_state= : where the drive shader's per-pixel codes
- * live. 0 tex = the RGBA32UI texture st, packed and uploaded (default); 1
- * heap = W, a dma-buf the CPU writes in place and the shader samples (the
- * system dma-heap, else a udmabuf: the host's stand-in), no upload (stale
- * codes as with tex; GLASSINE_DRIVE_STATE_FIN=idle: epd_gpu_finishing writes IDLE
- * instead, a measurement). -1: GLASSINE_DRIVE_STATE=heap|tex. Read
- * at epd_gpu_open; heap falls back to tex when the import fails. The same
- * frames either way. GLASSINE_DRIVE_STATE_FMT=8888: W as ABGR8888 (4 fetches a
- * word, the R2 fallback) instead of ABGR16161616 (2) */
-const char *epd_gpu_drive_state_of(const epd_gpu *g);   /* "tex", or W's format + source */
+/* its CPU half: r's per-pixel state codes into s (panel pixel (x, y) at
+ * s[y * stride + x]; r is clipped and widened to multiples of 8 in x).
+ * 0 = nothing (empty rect). Separate so the host tests check it without a
+ * GPU. The codes live in W, a dma-buf the CPU writes in place and the
+ * shader samples (the system dma-heap, else a udmabuf: the host's
+ * stand-in; claim_state packed: the engine's own W), no upload; without
+ * one epd_gpu_open fails. GLASSINE_DRIVE_STATE_FIN=idle: epd_gpu_finishing
+ * writes IDLE instead of leaving stale codes (a measurement; the arrays
+ * only). GLASSINE_DRIVE_STATE_FMT=8888: W as ABGR8888 (4 fetches a word)
+ * instead of ABGR16161616 (2) */
+int epd_gpu_pack_state(uint16_t *s, int stride, const epd_engine *e, epd_rect *r);
+const char *epd_gpu_drive_state_of(const epd_gpu *g);   /* W's format + source */
 /* Frames go into targets: 0 = a texture of the GPU's own (epd_gpu_open), more
  * from dma-bufs of EPD_LINE x EPD_LINES 32-bit words, rows pitch bytes apart
  * (the DRM scanout buffers: the frame lands where the link reads it, row
