@@ -709,7 +709,8 @@ static int stagger_suite(const char *wbf)
         if (getenv("STAG_STRIPE")) epd_stream_stag_stripe = atoi(getenv("STAG_STRIPE"));
         if (getenv("STAG_VERBOSE")) epd_stream_verbose = 1;
     }
-    epd_stream *s = hopen(wbf, 1);
+    int direct = getenv("STAG_DIRECT") != NULL;    /* (handoff=lock: the submitter's takes are marked, placed at the next upload) */
+    epd_stream *s = hopen(wbf, !direct);
     if (epd_stream_gpu_dead(s)) { fprintf(stderr, "epd-stream host: stagger: no GPU drive frames (skipped)\n"); epd_stream_close(s); return 0; }
     hfill((epd_rect){ 1800, 1380, 40, 20 }, 0);     /* (the link up first: before it the inbox's steps arrive at once) */
     epd_stream_submit(s, (epd_rect){ 1800, 1380, 40, 20 }, EPD_DU, 0);
@@ -743,6 +744,69 @@ static int stagger_suite(const char *wbf)
         CHECK(sg.stag_lane_owed > so.stag_lane_owed, "stagger (greys): no lane pixel owed (the case not reached)");
         CHECK(ng == 0, "stagger (greys): drained, %ld pixels not the plane's", ng);
     }
+    {   /* updates on the run's lines (design 4.3): a DU of a dithered card
+         * mid-scroll joins the run, a GC16 of greys over the run's lines waits
+         * for its quiet end; neither ends it; drained = the plane */
+        epd_stats s0, s1;
+        epd_stream_stats(s, &s0);
+        scroll(s, 4, 1);
+        for (int y = 300; y < 500; y++)
+            for (int x = 200; x < 520; x++) grey[(size_t)y * EPD_W + x] = ((x ^ y) & 1) ? 0xff : 0;
+        epd_stream_submit(s, (epd_rect){ 200, 300, 320, 200 }, EPD_DU, 0);
+        usleep(30000);
+        for (int y = 700; y < 800; y++)
+            for (int x = 300; x < 500; x++) grey[(size_t)y * EPD_W + x] = 0x40 + ((x / 20) % 8) * 0x10;
+        epd_stream_submit(s, (epd_rect){ 300, 700, 200, 100 }, EPD_GC16, 0);
+        epd_stream_wait_idle(s);
+        usleep(300000);
+        epd_stream_wait_idle(s);
+        epd_stream_stats(s, &s1);
+        static int16_t dc1[EPD_W * EPD_H];
+        static uint8_t lv1[EPD_W * EPD_H];
+        int r1;
+        epd_stream_dc_map(s, dc1, lv1, NULL, &r1);
+        long ng = 0;
+        for (size_t i = 0; i < sizeof lv1; i++) ng += lv1[i] != (grey[i] & 0xF0) >> 3;
+        fprintf(stderr, "epd-stream host: stagger (on the run): %llu joined, %llu exact waited, runs ended quiet %llu other %llu; %ld pixels not the plane's\n",
+                (unsigned long long)(s1.stag_joined - s0.stag_joined), (unsigned long long)(s1.stag_exact_wait - s0.stag_exact_wait),
+                (unsigned long long)(s1.stag_end_quiet - s0.stag_end_quiet), (unsigned long long)(s1.stag_end_other - s0.stag_end_other), ng);
+        CHECK(s1.stag_joined > s0.stag_joined, "stagger (on the run): the DU did not join the run");
+        CHECK(s1.stag_exact_wait > s0.stag_exact_wait, "stagger (on the run): the GC16 did not wait for the run");
+        CHECK(s1.stag_end_other == s0.stag_end_other && s1.stag_end_quiet > s0.stag_end_quiet, "stagger (on the run): the run did not end quiet");
+        CHECK(ng == 0, "stagger (on the run): drained, %ld pixels not the plane's", ng);
+    }
+    {   /* a run ended early (an exact update off its lines right behind a
+         * cut step): the lanes' unreached targets take WANT at the takeover,
+         * the run's end hands them to the engine (WANT boxes); drained = the plane */
+        epd_stats s0, s1;
+        epd_stream_stats(s, &s0);
+        s1 = s0;
+        for (int k = 0; k < 4 && s1.stag_take_want == s0.stag_take_want; k++) {
+            scroll(s, 2, 2 + k);
+            for (int y = 60; y < 1360; y++)
+                for (int x = 0; x < EPD_W; x++) grey[(size_t)y * EPD_W + x] = ((x / 13 + y / 19 + k) % 3) ? 0xff : 0;
+            epd_stream_submit(s, (epd_rect){ 0, 60, EPD_W, 1300 }, EPD_MODE_A2LEN(EPD_A2, 3), 0);
+            for (int y = 1380; y < 1400; y++)
+                for (int x = 1800; x < 1840; x++) grey[(size_t)y * EPD_W + x] = 0x80 + k * 0x10;
+            epd_stream_submit(s, (epd_rect){ 1800, 1380, 40, 20 }, EPD_GC16, 0);
+            epd_stream_wait_idle(s);
+            usleep(300000);
+            epd_stream_wait_idle(s);
+            epd_stream_stats(s, &s1);
+        }
+        static int16_t dc2[EPD_W * EPD_H];
+        static uint8_t lv2[EPD_W * EPD_H];
+        int r2;
+        epd_stream_dc_map(s, dc2, lv2, NULL, &r2);
+        long ng = 0;
+        for (size_t i = 0; i < sizeof lv2; i++) ng += lv2[i] != (grey[i] & 0xF0) >> 3;
+        fprintf(stderr, "epd-stream host: stagger (ended early): runs ended other %llu; %llu lines took WANT at a takeover, %llu WANT boxes; %ld pixels not the plane's\n",
+                (unsigned long long)(s1.stag_end_other - s0.stag_end_other), (unsigned long long)(s1.stag_take_want - s0.stag_take_want),
+                (unsigned long long)(s1.stag_want_boxes - s0.stag_want_boxes), ng);
+        CHECK(s1.stag_end_other > s0.stag_end_other, "stagger (ended early): no run ended by the update (the case not reached)");
+        CHECK(s1.stag_take_want > s0.stag_take_want && s1.stag_want_boxes > s0.stag_want_boxes, "stagger (ended early): no WANT handed to the engine");
+        CHECK(ng == 0, "stagger (ended early): drained, %ld pixels not the plane's", ng);
+    }
     memset(grey, 0xff, sizeof grey);
     epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 0);
     epd_stream_wait_idle(s);
@@ -756,14 +820,17 @@ static int stagger_suite(const char *wbf)
     for (size_t i = 0; i < sizeof lv; i++) nw += lv[i] != 30;
     fprintf(stderr, "epd-stream host: stagger (lanes): %llu runs (%llu exits), %llu steps, %llu frames; check %llu frames (%llu bad, %llu px), "
             "state bad %llu, self %llu (%llu bad); lanes: %llu arms, acks after %llu frames in all, %llu late, syncs %.2f ms; "
-            "ends quiet %llu other %llu; pool: %llu arms, %llu run-end passes; %ld pixels not white, %.1f s\n",
+            "ends quiet %llu other %llu; pool: %llu arms, %llu run-end passes; lines: %llu left wanting, %llu took WANT at a takeover, %llu WANT boxes; "
+            "%ld pixels not white, %s, %.1f s\n",
             (unsigned long long)st.stag_entries, (unsigned long long)st.stag_exits, (unsigned long long)st.stag_subs,
             (unsigned long long)st.stag_frames, (unsigned long long)st.stag_chk_frames, (unsigned long long)st.stag_chk_frames_bad,
             (unsigned long long)st.stag_chk_px_bad, (unsigned long long)st.stag_chk_state_bad, (unsigned long long)st.stag_chk_self,
             (unsigned long long)st.stag_chk_self_bad,
             (unsigned long long)st.stag_lane_arms, (unsigned long long)st.stag_lane_ack_frames, (unsigned long long)st.stag_lane_ack_late,
             st.stag_lane_sync_ms_sum, (unsigned long long)st.stag_end_quiet, (unsigned long long)st.stag_end_other,
-            (unsigned long long)st.stag_lane_par, (unsigned long long)st.stag_lane_xpar, nw, hnow() - t0);
+            (unsigned long long)st.stag_lane_par, (unsigned long long)st.stag_lane_xpar,
+            (unsigned long long)st.stag_lane_wait, (unsigned long long)st.stag_take_want, (unsigned long long)st.stag_want_boxes,
+            nw, direct ? "direct path" : "inbox", hnow() - t0);
     CHECK(st.stag_entries >= 2 && st.stag_exits == st.stag_entries, "stagger: %llu runs, %llu exits", (unsigned long long)st.stag_entries,
           (unsigned long long)st.stag_exits);
     CHECK(st.stag_chk_frames > 0 && !st.stag_chk_frames_bad && !st.stag_chk_state_bad && !st.stag_chk_self_bad,

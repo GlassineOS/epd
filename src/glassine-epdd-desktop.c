@@ -1043,6 +1043,7 @@ static int eng_wait_box(box b)
  * as DC-loaded — a full A2 one way is 9, so 60 = several unbalanced pushes */
 #define DC_WARN 60
 static int send_a2len;          /* send: the A2 cut of the update being sent (0 = none) */
+static __thread int send_ink;   /* send: a pen piece (the engine's ink first: epd_stream_submit_ink) */
 static epd_wl *wl;                 /* (defined with the wl source below) */
 /* ahead=predict: ms until sway should be answered (<= 0: now) — the next read
  * minus how long sway likely takes to deliver after DONE */
@@ -1071,7 +1072,8 @@ static void eng_update(const struct onyx_epdc_update *u)
     /* update_mode 2 (engine only): a flash of just the pixels that need one (epd_submit full 2) */
     epd_rect r = { u->x, u->y, u->width, u->height };
     int full = u->update_mode == 2 ? 2 : u->update_mode == 1;
-    epd_stream_submit(eng, r, mode, full);
+    if (send_ink) epd_stream_submit_ink(eng, r, mode, full);
+    else epd_stream_submit(eng, r, mode, full);
     tm.submit += tsec() - t0;
     tm.sub++;
     if (MP_ON && pthread_equal(pthread_self(), main_thread)) {     /* (the pen thread's submits: not the burst's) */
@@ -1129,6 +1131,13 @@ static void send(box b, int wf, int mode, int n)
     if (!eng && wf == WF_DU4) wf = WF_DU;       /* (adaptive is engine only) */
     send_u(b, wf, mode);
     send_a2len = 0;
+}
+/* the pen thread's ink: a DU marked as a pen piece */
+static void ink_send(box b)
+{
+    send_ink = 1;
+    send(b, WF_DU, M_PART, 0);
+    send_ink = 0;
 }
 static void send_u(box b, int wf, int mode)
 {
@@ -3937,7 +3946,7 @@ static void *pen_bench(void *arg)
         pt.x = x0 + (float)(x1 - x0) * i / n; pt.y = y0 + (float)(y1 - y0) * i / n; pt.t = tsec();
         pthread_mutex_lock(&buf_mu);
         box b = ink_seg(&disc, &st, &pt, 0);
-        send(b, WF_DU, M_PART, 0);
+        ink_send(b);
         ink_note(b);
         pthread_mutex_unlock(&buf_mu);
         pen_notify();
@@ -3982,7 +3991,7 @@ static void *pen_thread(void *arg)
             if (!box_empty(b) && pen_ok) {
                 pthread_mutex_lock(&buf_mu);
                 ink_note(b);
-                send(b, WF_DU, M_PART, 0);
+                ink_send(b);
                 pthread_mutex_unlock(&buf_mu);
                 inked = 1;
             }
@@ -4001,7 +4010,7 @@ static void *pen_thread(void *arg)
             if (!box_empty(hb) && pen_ok) {
                 pthread_mutex_lock(&buf_mu);
                 ink_note(hb);
-                send(hb, WF_DU, M_PART, 0);
+                ink_send(hb);
                 pthread_mutex_unlock(&buf_mu);
                 inked = 1;
             }
@@ -5500,18 +5509,21 @@ int main(int argc, char **argv)
                 memset(&dzr, 0, sizeof dzr);
                 if (es.stag_entries || es.stag_frames)
                     fprintf(stderr, "glassine-epdd-desktop: stagger: %llu runs (on avg %.1f max %.1f ms [cpu %.1f], off avg %.1f max %.1f ms), "
-                            "%llu cut steps taken (+%llu held, %llu given back), ended %llu quiet %llu other, %llu frames avg %.2f max %.2f ms (submit avg %.2f max %.2f)\n",
+                            "%llu cut steps taken (+%llu held, %llu given back, %llu updates joined, %llu exact ones waited for the end), ended %llu quiet %llu other, %llu frames avg %.2f max %.2f ms (submit avg %.2f max %.2f)\n",
                             (unsigned long long)es.stag_entries, AVG(stag_enter, stag_entries),
                             es.stag_entries ? es.stag_enter_cpu_ms_sum / es.stag_entries : 0, AVG(stag_exit, stag_exits),
                             (unsigned long long)es.stag_subs, (unsigned long long)es.stag_held, (unsigned long long)es.stag_flushed,
-                            (unsigned long long)es.stag_end_quiet, (unsigned long long)es.stag_end_other, (unsigned long long)es.stag_frames, AVG(stag, stag_frames), AVG(stag_sub, stag_frames));
+                            (unsigned long long)es.stag_joined, (unsigned long long)es.stag_exact_wait, (unsigned long long)es.stag_end_quiet, (unsigned long long)es.stag_end_other, (unsigned long long)es.stag_frames, AVG(stag, stag_frames), AVG(stag_sub, stag_frames));
                 if (es.stag_warms || es.stag_first)
                     fprintf(stderr, "glassine-epdd-desktop: stagger warm: %llu warms (avg %.2f max %.2f ms, %llu finished pixels resolved), %llu runs started by their first cut (stagger_entry=%s)\n",
                             (unsigned long long)es.stag_warms, AVG(stag_warm, stag_warms), (unsigned long long)es.stag_warm_px,
                             (unsigned long long)es.stag_first, epd_stream_stag_entry ? "first" : "engine");
                 if (es.stag_lane_arms)
-                    fprintf(stderr, "glassine-epdd-desktop: stagger lanes: %llu arms (%llu without a D clean, %llu FIN words on armed rows, %llu on the pool), acks %.1f frames after an evict on avg, %llu waited out; syncs %.3f ms a frame (%s)\n",
-                            (unsigned long long)es.stag_lane_arms, (unsigned long long)es.stag_lane_dskip, (unsigned long long)es.stag_lane_finarmed, (unsigned long long)es.stag_lane_par, es.stag_exits ? (double)es.stag_lane_ack_frames / es.stag_exits : 0,
+                    fprintf(stderr, "glassine-epdd-desktop: stagger lanes: %llu arms (%llu without a D clean, %llu FIN words on armed rows, %llu on the pool), "
+                            "lines: %llu left wanting at a place, %llu took WANT at a takeover, %llu WANT boxes to the engine (%llu refused: the queue full); acks %.1f frames after an evict on avg, %llu waited out; syncs %.3f ms a frame (%s)\n",
+                            (unsigned long long)es.stag_lane_arms, (unsigned long long)es.stag_lane_dskip, (unsigned long long)es.stag_lane_finarmed, (unsigned long long)es.stag_lane_par,
+                            (unsigned long long)es.stag_lane_wait, (unsigned long long)es.stag_take_want, (unsigned long long)es.stag_want_boxes, (unsigned long long)es.stag_want_full,
+                            es.stag_exits ? (double)es.stag_lane_ack_frames / es.stag_exits : 0,
                             (unsigned long long)es.stag_lane_ack_late, es.stag_frames ? es.stag_lane_sync_ms_sum / es.stag_frames : 0,
                             epd_dmabuf_partial == 1 ? "range" : "whole buffer");
                 if (es.stag_evicts)             /* (the run end's row work, the pool's share) */

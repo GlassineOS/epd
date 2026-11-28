@@ -32,6 +32,12 @@
  * partial of the real greys right behind. "popup=fast": the GC16 partial alone
  * (one transition, but GC16 walks even black/white pixels through its
  * greys: popups faded in; du looked better). "popup=gc16": no popup rule.
+ * With popup=du, what a popup uncovered (pol_popup_gone) gets the same quick
+ * repaint (dithered DU, then the GC16). In a run a popup is the DU only and
+ * its box waits on the dirty list for the cleanup's GC16 (on the engine the
+ * DU rides the run's lanes); a popup's or an uncovered area's box the pen
+ * inked within idle_ms waits the same way (ink first: no exact refresh under
+ * an active pen).
  * ASLEEP "sleep" (glassine-powerd suspend): banner shown, no updates until "wake"
  * A pending full refresh ("full", start, gamma change, resume) is a request flag,
  * served at the next step in any awake state.
@@ -92,8 +98,8 @@ void list_fold(boxlist *l, int max);    /* merge cheapest pairs until <= max */
 #define INK_SETTLE_MS 90          /* was COALESCE_MS * 3 when that was 30 */
 #define POST_INK_MS 1000        /* app repaints this soon after pen ink are its re-render of the stroke */
 #define INK_AA_PX 8             /* ink_redraw: a re-render may reach this far past the inked boxes (AA, width) */
-/* ink_clean=damage (default since "stock Boox doesn't GC16
- * after every pen stroke"): a stroke's cleanup is a DU of the app's content (no
+/* ink_clean=damage (default: no GC16
+ * after every pen stroke): a stroke's cleanup is a DU of the app's content (no
  * flash); its greys (anti-aliasing) wait as ink debt for ONE GC16 partial once
  * the pen has rested INK_DEBT_PAUSE_MS and the debt is worth it: the ghost
  * tiles (GTILE) the pen touched since then, INK_DEBT_AREA of the screen's (the
@@ -174,7 +180,7 @@ enum { M_PART = 0, M_SCREEN = 1, M_AREA = 2 };
 enum { A_SEND, A_GRAB, A_GRAB_ALL, A_CUT, A_BANNER };
 /* A_GRAB: copy X's pixels of b into the panel buffer (changed ones);
  * A_GRAB_ALL: every pixel of b; A_SEND: SEND_UPDATE b with wf/mode;
- * A_CUT: set cut_frame_num = n; A_BANNER: draw the "SLEEPING" bar into the buffer */
+ * A_CUT: set the frame cut to n; A_BANNER: draw the "SLEEPING" bar into the buffer */
 /* n: A_CUT the cut; A_SEND with WF_DU: an A2 cut to n frames (0 = none; engine only) */
 typedef struct { int kind; box b; int wf, mode, n; } action;
 #define MAXACT 48
@@ -302,6 +308,7 @@ typedef struct {
     int m_level;
     int run_cut;                /* this run used a cut A2 */
     int run_always;             /* this run holds a motion=always app's bursts (no small_motion cleanup) */
+    int run_said;               /* this run holds steps the app called motion (CONTENT_MOTION): it ends at the first other frame */
     unsigned long lvl_n[LV_N];  /* run updates per step (stats) */
     int state;
     int want_full;
@@ -347,6 +354,7 @@ typedef struct {
     boxlist popup;              /* popups mapped within POPUP_MS */
     /* the first still frame's debounce (pol_debounce_left; sway frames only) */
     int debounce_ms, debounce_gap, debounce_cap, debounce_tap_ms, debounce_tap_px, debounce_osk, osk_up;
+    int debounce_drag;                  /* debounce_drag=0|1: a tile handle is held (glassine-swayd): nothing waits */
     int64_t db_t0;              /* the hold's first damage; 0 = none */
     int db_tap;                 /* this step reads the damage near the tap: the hold stays */
     int tap_x, tap_y, tap_on;   /* the last contact (pol_tap, portrait px); on: tap_up not reached */
@@ -367,8 +375,24 @@ typedef struct {
  * always: the app's motion=always (see ALWAYS below);
  * calm: the shell's own surfaces (bar, popups): never motion — no press, no run,
  * no still floor; small changes a thresholded DU (cleaned later), large a GC16 partial;
- * pages: the app's pages= (see PAGES below; 0 = off) */
-typedef struct { int64_t now; boxlist ch; box pwin; int pm; int moving; double speed; int busy; int dither; int always; int pages; int calm; } burst_in;
+ * pages: the app's pages= (see PAGES below; 0 = off);
+ * content: what the app said the frames of this burst are (CONTENT_*, see below; 0 = nothing) */
+typedef struct { int64_t now; boxlist ch; box pwin; int pm; int moving; double speed; int busy; int dither; int always; int pages; int calm; int content; } burst_in;
+/* content hints (glassine_ink_surface_v1.set_content, through sway's FRAME): the app
+ * says what a frame is, so nothing has to be found out from the frames. The policy
+ * decides no UI question here: what is a page is the app's call.
+ * CONTENT_PAGE the frame replaces the page and is complete: no debounce hold
+ * (pol_damage_said), never a run or a press; ONE GC16 partial of what changed,
+ * whatever its size, and as with pages= every Nth large one flashes (the app's
+ * pages=N, else PAGES_FLASH). Inside a run's window it is the run's end picture:
+ * the run's cleanup takes it (one refresh, the cleanup's rules).
+ * CONTENT_MOTION a step of a movement the app drives: a run burst (the existing run:
+ * the speed ladder, the stagger, its cleanup after the quiet), with no finger or
+ * measured shift needed. The first burst in that run's window that is no such
+ * step ends the run at once, as its end picture (no wait for the quiet).
+ * Not with burst=du or a quality app (auto_paint), nor in an app forced to one paint
+ * (still=range above GC16): those keep their own rule. The popup and ink rows come first. */
+enum { CONTENT_NONE = 0, CONTENT_PAGE = 1, CONTENT_MOTION = 2 };
 /* pages=on|N (an app's eink.conf line, default off; KOReader, from a host study
  * of its frames): an app that REPLACES its page rather than moving it. A swipe
  * page turn kept epd-motion "moving" for MO_HOLD_MS on the finger alone, and a
@@ -425,6 +449,9 @@ void pol_engine(policy *p, int wait_ms);
 /* the first finger: down, and its speed in screen heights/s (0 = not moving) */
 void pol_finger(policy *p, int64_t now, int down, double v);
 void pol_damage(policy *p, int64_t now);                        /* X reported damage */
+/* damage the app said what it is (CONTENT_PAGE / CONTENT_MOTION for all of it): as
+ * pol_damage, but it starts no debounce hold (the app says the frame is meant) */
+void pol_damage_said(policy *p, int64_t now);
 void pol_input(policy *p, int64_t now);                         /* touch / pen / key: is active */
 /* the debounce: a still screen's first damage (nothing painted or damaged for
  * debounce_gap) waits until no damage came for debounce_ms, at most debounce_cap
@@ -439,6 +466,11 @@ void pol_wheel(policy *p, int64_t now);                         /* a wheel event
 void pol_window(policy *p, box b, int64_t now);                 /* a window (un)mapped / moved: its area */
 void pol_settled(policy *p, int64_t now);
 void pol_motion(policy *p, int on);                             /* a handle drag: everything is motion */                       /* a snapshot was just painted: the next read corrects it */
+/* the dead band's true frame (sway): ch = what in it differs from
+ * the panel. Not damage: no burst, no run, no later cleanup; these areas wait
+ * for the cleanup like DU'd ones, which takes them at its usual time. 0: not
+ * taken (single mode has no cleanup: paint them as a burst) */
+int pol_true(policy *p, const boxlist *ch);
 void pol_popup(policy *p, box b, int64_t now);
 void pol_popup_gone(policy *p, box b, int64_t now);             /* a popup / menu unmapped: its area */                  /* a popup / menu mapped: its area */
 void pol_ink(policy *p, box b, int64_t now, actions *out);     /* pen preview drawn at b */

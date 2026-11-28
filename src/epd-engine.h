@@ -108,6 +108,7 @@ typedef struct {
     uint64_t bmask;
     int bvalid;
     int job;                                /* its claim is out as a job (epd_set_overlap): submit leaves it alone */
+    int ink;                                /* a pen piece (epd_submit_ink) */
 } epd_pend;
 
 /* the owners a pass reports extents for: the step's run (A2, or all), its DU
@@ -146,6 +147,7 @@ typedef struct {
     /* why pending updates waited (per epd_schedule pass and update): an earlier
      * overlapping pending one / a pixel in flight elsewhere / no free run slot */
     uint64_t wait_order, wait_pixel, wait_slot;
+    uint64_t ink_around;                    /* pen pieces started around busy pixels (epd_submit_ink) */
     int nrun_max, npend_max;                /* peaks since epd_stats_reset */
     int cut;                                /* DU frame cut, see epd_set_cut */
     uint8_t *lutcache[2][16][64][EPD_LUT_CUTS];      /* [full][mode][temp][cut] */
@@ -649,6 +651,14 @@ void epd_levels(uint8_t *d, const uint8_t *s, int n);
  * GC16/GL16 since their last one (e->stale); the rest is left as it is.
  * Returns its id, 0 if empty or the queue is full. */
 uint32_t epd_submit(epd_engine *e, epd_rect r, int mode, int full);
+/* a pen piece (ink first, design 4.6 part 1): as epd_submit, but it never
+ * waits behind an earlier pending update's rect (the order rule), starts at
+ * once on every pixel of its rect that is idle in W whatever runs or waits
+ * over it (the busy ones stay with it, kept, claimed when they come free),
+ * and is never folded with or into another update (a GC16 taking a piece in
+ * would make the ink wait for it) nor merged but with another piece. With no
+ * piece submitted the engine is unchanged */
+uint32_t epd_submit_ink(epd_engine *e, epd_rect r, int mode, int full);
 /* Start what can start. Returns the number of running updates (0 = nothing
  * to send). */
 int epd_schedule(epd_engine *e);

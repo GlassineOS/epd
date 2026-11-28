@@ -29,6 +29,9 @@
  * full     the queue full while an owed box waits: it waits, then runs
  * bands    two far-apart owed pixels in two claim bands, a pending DU between
  *          them: two tight boxes inside the claim's rect, the DU stays DU
+ * ink      a pen piece (epd_submit_ink) over a running GC16, and over a
+ *          running and a pending one: it claims its idle pixels in its first
+ *          schedule (no order wait, never folded), the rest when free
  * popup    I10 (glassine-epdd-desktop's grab waits for the claim): the DU of
  *          a dithered card, then the greys and their GC16 once the DU has
  *          claimed, with the area free and busy: the DU drives every changed
@@ -444,6 +447,49 @@ int main(int argc, char **argv)
                 }
             CHECK(miss == 0, "popup (%s, payback %d): the DU missed %ld changed pixels of the dither", busy ? "busy" : "free", pb, miss);
             CHECK(led_mode[EPD_GC16] > 0, "popup (%s, payback %d): no GC16 drove the greys", busy ? "busy" : "free", pb);
+        }
+
+        /* ink (design 4.6 part 1): a pen piece over a running GC16 and a
+         * pending GC16 behind it: in the next schedule it claims every pixel of
+         * its rect that is idle (no order wait, not folded into the GC16), the
+         * busy ones when they come free */
+        for (int busy = 0; busy < 2; busy++) {
+            e = fresh(pb);
+            begin();
+            epd_rect g1 = { 500, 300, 600, 400 }, g2 = { 800, 500, 500, 400 }, pc = { 1060, 650, 120, 60 };
+            if (busy) { fill(g1, 1); sub(e, g1, EPD_GC16, 0); frame(e); }
+            fill(g2, 1);
+            sub(e, g2, EPD_GC16, 0);
+            if (!busy) frame(e);                 /* (free: g2 runs; busy: g2 waits behind g1) */
+            for (int y = pc.y; y < pc.y + pc.h; y++)
+                for (int x = pc.x; x < pc.x + pc.w; x++) G[(size_t)y * EPD_W + x] = (uint8_t)(((x + y) / 3 & 1) ? 0 : 0xff);
+            for (int y = pc.y; y < pc.y + pc.h; y++) memcpy(gsub + (size_t)y * EPD_W + pc.x, G + (size_t)y * EPD_W + pc.x, (size_t)pc.w);
+            epd_state_get(e, lv0, NULL, bz0, NULL, NULL, NULL);
+            static uint8_t was_busy[EPD_NPX];
+            memcpy(was_busy, bz0, sizeof was_busy);
+            int np0 = e->npend;
+            uint64_t ia = e->ink_around;
+            epd_submit_ink(e, pc, EPD_DU, 0);
+            CHECK(e->npend == np0 + 1, "ink (%s, payback %d): the piece folded or merged into another update (%d pending, %d before)",
+                  busy ? "pending" : "running", pb, e->npend, np0);
+            sched(e);
+            epd_state_get(e, NULL, tg1, bz1, NULL, NULL, NULL);
+            long idle = 0, took = 0, wrong = 0;
+            for (int y = pc.y; y < pc.y + pc.h; y++)
+                for (int x = pc.x; x < pc.x + pc.w; x++) {
+                    size_t i = (size_t)y * EPD_W + x;
+                    if (was_busy[i] || lv0[i] == lev(G[i])) continue;
+                    idle++;
+                    if (bz1[i] && bz1[i] - 1 < EPD_RUN_SLOTS && EPD_MODE_BASE(e->run[bz1[i] - 1].mode) == EPD_DU) took++;
+                    else wrong++;
+                }
+            epd_advance(e, NULL, NULL);
+            finish(e, busy ? "ink (pending)" : "ink (running)");
+            printf("epd-content: ink (%s GC16 over it, payback %d): %ld idle pixels to change, %ld claimed by the piece in its first schedule, %llu started around busy pixels\n",
+                   busy ? "a running and a pending" : "a running", pb, idle, took, (unsigned long long)(e->ink_around - ia));
+            CHECK(idle > 0 && wrong == 0, "ink (%s, payback %d): %ld of %ld idle pixels not claimed by the piece in its first schedule",
+                  busy ? "pending" : "running", pb, wrong, idle);
+            CHECK(e->ink_around > ia, "ink (%s, payback %d): the piece did not start around busy pixels (the case not reached)", busy ? "pending" : "running", pb);
         }
 
         /* kept (payback only): a cut A2_OR_DU started around payback pixels */

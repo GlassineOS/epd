@@ -173,7 +173,7 @@ static void forget(policy *p)
     memset(p->ink_tile, 0, sizeof p->ink_tile); p->ink_tiles = 0;
     p->cand.n = 0; p->stale.n = 0; p->popup.n = 0; p->ptr_dirty.n = 0;
     p->run_bursts = 0; p->run_box = (box){0}; p->run_win = (box){0};
-    p->run_cut = 0; p->run_always = 0;
+    p->run_cut = 0; p->run_always = 0; p->run_said = 0;
     p->m_w = 0; p->m_level = LV_GC16; p->m_down_since = 0; p->stall_t = 0;
 }
 
@@ -248,6 +248,7 @@ void pol_config(policy *p, const char *cmd)
     if ((v = strstr(cmd, "du_max="))) p->du_max = atof(v + 7);
     if ((v = strstr(cmd, "flash_min="))) p->flash_min = atof(v + 10);
     if ((v = strstr(cmd, "debounce_ms="))) { p->debounce_ms = atoi(v + 12); if (p->debounce_ms < 0) p->debounce_ms = 0; }
+    if ((v = strstr(cmd, "debounce_drag="))) p->debounce_drag = atoi(v + 14) != 0;
     if ((v = strstr(cmd, "debounce_gap="))) p->debounce_gap = atoi(v + 13);
     if ((v = strstr(cmd, "debounce_cap="))) p->debounce_cap = atoi(v + 13);
     if ((v = strstr(cmd, "debounce_tap_ms="))) p->debounce_tap_ms = atoi(v + 16);
@@ -403,7 +404,7 @@ static int wheel_held(const policy *p, int64_t now);
 /* a contact, pen or wheel in use, a popup's paint due: the first frame must not wait */
 static int db_busy(const policy *p, int64_t now)
 {
-    return p->c.drag || wheel_held(p, now) || (p->c.touch.down && p->c.touch.v >= DB_FINGER_V) ||
+    return p->c.drag || p->debounce_drag || wheel_held(p, now) || (p->c.touch.down && p->c.touch.v >= DB_FINGER_V) ||
            now - p->c.ink_t < DB_INK_MS;
 }
 static int db_may_start(const policy *p, int64_t now)
@@ -435,9 +436,9 @@ int pol_debounce_clip(const policy *p, box dmg, int64_t now, box *out)
     return 1;
 }
 
-void pol_damage(policy *p, int64_t now)
+static void damage(policy *p, int64_t now, int said)
 {
-    if (db_may_start(p, now)) { p->db_t0 = now; if (p->log) p->log("debounce: holding the first frame\n"); }
+    if (!said && db_may_start(p, now)) { p->db_t0 = now; if (p->log) p->log("debounce: holding the first frame\n"); }
     int64_t g = now - p->last_dmg;
     if (p->last_dmg > 0 && g >= RW_MIN_GAP_MS && g <= p->run_wait_max) {
         p->rw_t[p->rw_i] = now; p->rw_gap[p->rw_i] = (int)g;
@@ -445,6 +446,8 @@ void pol_damage(policy *p, int64_t now)
     }
     p->last_dmg = now;
 }
+void pol_damage(policy *p, int64_t now) { damage(p, now, 0); }
+void pol_damage_said(policy *p, int64_t now) { damage(p, now, 1); }
 
 /* how long a quiet spell ends what is dirty (see RW_N in epd-policy.h);
  * -1: not now (a finger is down in a run) */
@@ -565,6 +568,15 @@ static void ink_note(policy *p, box b, int64_t now)
     list_add(&p->ink_rec, b);
     p->c.ink_t = now;
     ink_tiles_mark(p, b);
+}
+
+/* the pen inked inside b within the rest time (the cleanup's idle_ms): no
+ * exact refresh of b yet (ink first, design 4.6 part 2) */
+static int ink_in(const policy *p, box b, int64_t t)
+{
+    if (t - p->c.ink_t >= p->idle_ms) return 0;
+    for (int k = 0; k < p->ink_rec.n; k++) if (!box_empty(box_clip(b, p->ink_rec.b[k]))) return 1;
+    return 0;
 }
 
 /* the changed rects inside what the pen just inked (+- INK_AA_PX), the others
@@ -689,6 +701,14 @@ static int single(const policy *p)
     return p->still_range && p->adaptive && p->has_engine && p->m_min == p->m_max;
 }
 
+int pol_true(policy *p, const boxlist *ch)
+{
+    if (single(p)) return 0;
+    for (int i = 0; i < ch->n; i++) list_add(&p->dirty, ch->b[i]);
+    if (ch->n) pending(p);
+    return 1;
+}
+
 /* the range's fast end (mmin wins a clash, as in motion_step) */
 static int top_step(const policy *p) { return p->m_max > p->m_min ? p->m_max : p->m_min; }
 
@@ -757,7 +777,7 @@ static void cleanup(policy *p, int64_t now, actions *out)
         p->stale.n = 0;
         p->dirty.n = 0; p->ink_held = 0; p->inkd.n = 0; p->inkr.n = 0; p->ptr_dirty.n = 0;
         p->run_bursts = 0; p->run_box = (box){0}; p->run_win = (box){0};
-        p->run_cut = 0; p->run_always = 0;
+        p->run_cut = 0; p->run_always = 0; p->run_said = 0;
         p->m_w = 0; p->m_level = LV_GC16; p->m_down_since = 0;
         p->stall_t = 0;
         to(p, S_IDLE);
@@ -844,7 +864,7 @@ static void cleanup(policy *p, int64_t now, actions *out)
     }
     p->dirty.n = 0; p->ink_held = 0;
     p->run_bursts = 0; p->run_box = (box){0}; p->run_win = (box){0};
-    p->run_cut = 0; p->run_always = 0;
+    p->run_cut = 0; p->run_always = 0; p->run_said = 0;
     p->m_w = 0; p->m_level = LV_GC16; p->m_down_since = 0;
     p->stall_t = 0;
     to(p, S_IDLE);
@@ -1078,7 +1098,7 @@ static int engaged_popup(const policy *p, int64_t t) { return p->c.drag || wheel
 /* pol_burst's rows,
  * in priority order: the first whose guard holds wins. POPUP and GONE come
  * before INK_RE (the doc's table lists INK_RE first; the code's order is this) */
-enum { R_NONE, R_POPUP, R_GONE, R_INK_RE, R_RUN, R_PRESS, R_STILL_FLOOR, R_TAIL_LARGE,
+enum { R_NONE, R_POPUP, R_GONE, R_INK_RE, R_SAID_PAGE, R_SAID_END, R_RUN, R_PRESS, R_STILL_FLOOR, R_TAIL_LARGE,
        R_PAGE, R_CALM_LARGE, R_FLASH, R_GC16, R_DU };
 /* a burst's facts: what the rows' guards read (the prologue computes them) */
 typedef struct {
@@ -1086,6 +1106,23 @@ typedef struct {
     int flash;                  /* area/screen >= flash_min */
     int wide;                   /* the largest rect / screen > du_max */
 } burst_facts;
+
+/* an app forced to one paint above GC16 (still=range): its repaints keep that paint */
+static int still_floor(const policy *p)
+{
+    return p->still_range && p->adaptive && p->has_engine && (p->m_min != LV_GC16 || single(p));
+}
+/* the content hints apply (see CONTENT_* in epd-policy.h) */
+static int said(const policy *p, const burst_in *in, int kind)
+{
+    return in->content == kind && !in->calm && auto_paint(p, in->pm) && !still_floor(p);
+}
+static int in_run_win(const policy *p, const boxlist *ch)
+{
+    for (int i = 0; i < ch->n; i++) if (!box_empty(box_clip(ch->b[i], p->run_win))) return 1;
+    return 0;
+}
+static int pages_every(const burst_in *in) { return in->pages > 0 ? in->pages : PAGES_FLASH; }
 
 /* which row a burst is: pure, no state changes */
 static int classify(const policy *p, const burst_in *in, const boxlist *ch, const burst_facts *f, int64_t t)
@@ -1112,8 +1149,14 @@ static int classify(const policy *p, const burst_in *in, const boxlist *ch, cons
     /* calm (the shell's bar and popups, "all interaction
      * here should be Calm"): a tap's highlight was a press = dithered DU or the
      * cut-A2 floor (a grey smudge); never a run, a press or the still floor */
+    /* what the app said (CONTENT_*): a run ends with the first frame in its window
+     * that is no step of it (a run of said steps: any such frame; any run: a page);
+     * a page elsewhere is one GC16 partial */
+    if (p->state == S_RUN && in_run_win(p, ch) && !single(p) &&
+        (said(p, in, CONTENT_PAGE) || (p->run_said && in->content != CONTENT_MOTION && !in->calm && auto_paint(p, pm)))) return R_SAID_END;
+    if (said(p, in, CONTENT_PAGE)) return R_SAID_PAGE;
     if (!in->calm && auto_paint(p, pm) &&
-        (in->always || pm == PM_FAST || p->c.drag || in->moving ||
+        (in->always || pm == PM_FAST || p->c.drag || in->moving || said(p, in, CONTENT_MOTION) ||
          (!restacked(p, t) && (((f->gc16_busy || f->busy) && !f->tail) || p->state == S_RUN)))) return R_RUN;
     /* finger down: fast like a run, so the first scroll step shows at once —
      * a GC16 here (the first repaint of a scroll is large) queued every later
@@ -1246,33 +1289,57 @@ int pol_burst(policy *p, const burst_in *in, actions *out)
     if (f.tail && (f.gc16_busy || f.busy) && row != R_NONE && row != R_POPUP && row != R_GONE && row != R_INK_RE && row != R_RUN && p->log) p->log("run tail: no run (the end GC16 is ours)\n");
     /* pages=: every burst that gets this far counts (a page or the flash after them) */
     if ((row == R_PAGE || row == R_CALM_LARGE || row == R_FLASH) && p->burst_auto && f.flash && in->pages) ++p->pages_n;
+    if (row == R_SAID_PAGE && f.flash) ++p->pages_n;
     switch (row) {
     case R_NONE: return how;
     /* a popup's paint, no flash of the rest of the panel: a dithered DU (the
      * card at once), the GC16 partial of its exact greys right behind
      * (popup=du, default); popup=fast skips the DU (one transition, but a GC16
      * fades black/white in; du looked better). Not a run, nothing
-     * left for the cleanup. */
-    case R_POPUP:
+     * left for the cleanup. In a run (design 4.3): the DU only (on the
+     * engine it rides the run's lanes), the box on the dirty list: the
+     * cleanup's GC16 gives the greys once the area is quiet. A box the pen
+     * inked within the rest time (popup=du, ink first: no exact refresh
+     * under an active pen): the same */
+    case R_POPUP: {
         list_fold(&ch, 3);
-        if (p->popup_fast == 2)                 /* popup=du: dithered DU first (A2 on the engine) */
+        int run = p->state == S_RUN, held = 0;
+        if (p->popup_fast == 2 || run)          /* popup=du: dithered DU first (A2 on the engine) */
             for (int i = 0; i < ch.n; i++) send(p, out, ch.b[i], WF_DU, M_PART, t);
         for (int i = 0; i < ch.n; i++) {
+            if (run || (p->popup_fast == 2 && ink_in(p, ch.b[i], t))) { list_add(&p->dirty, ch.b[i]); held++; continue; }
             if (p->popup_fast == 2) grab(out, ch.b[i]);
             send_gc16(p, out, ch.b[i], M_PART, G_FOREIGN, t);
         }
-        if (p->log) p->log(p->popup_fast == 2 ? "popup paint: DU + GC16\n" : "popup paint: GC16\n");
-        return p->popup_fast == 2 ? (p->popup_dither ? C_DITHER : C_THRESH) : C_ALL;
-    /* what a popup uncovered: one GC16 partial, no DU (popup=du's DU there left
-     * grey ghosts), no run, nothing left for the cleanup */
-    case R_GONE:
+        if (held) pending(p);
+        if (p->log) p->log(held == ch.n ? "popup paint: DU, the GC16 when quiet (%s)\n" : p->popup_fast == 2 ? "popup paint: DU + GC16\n" : "popup paint: GC16\n",
+                           run ? "a run" : "the pen");
+        return p->popup_fast == 2 || run ? (p->popup_dither ? C_DITHER : C_THRESH) : C_ALL;
+    }
+    /* what a popup uncovered: a quick repaint (the user's decision: Q13 in
+     * section 8 of the unified finish design, the reasons in its evidence
+     * notes): popup=du as a popup's paint, the dithered DU of what is under
+     * it at once and the exact GC16 right behind (on still content), or
+     * when the area is quiet (the pen inked there within the rest time: the
+     * box on the dirty list). Code note against it: before, this was one
+     * GC16 and no DU, because "popup=du's DU there left grey ghosts".
+     * popup=fast: one GC16 partial, as before. No run */
+    case R_GONE: {
         list_fold(&ch, 3);
+        int du = p->popup_fast == 2, held = 0;
         for (int i = 0; i < ch.n; i++) {
             list_drop_inside(&p->stale, ch.b[i]);
+            if (du) send(p, out, ch.b[i], WF_DU, M_PART, t);
+        }
+        for (int i = 0; i < ch.n; i++) {
+            if (du && ink_in(p, ch.b[i], t)) { list_add(&p->dirty, ch.b[i]); held++; continue; }
+            if (du) grab(out, ch.b[i]);
             send_gc16(p, out, ch.b[i], M_PART, G_FOREIGN, t);
         }
-        if (p->log) p->log("popup gone paint: GC16\n");
-        return C_ALL;
+        if (held) pending(p);
+        if (p->log) p->log(!du ? "popup gone paint: GC16\n" : held == ch.n ? "popup gone paint: DU, the GC16 when the pen is quiet\n" : "popup gone paint: DU + GC16\n");
+        return du ? (p->popup_dither ? C_DITHER : C_THRESH) : C_ALL;
+    }
     case R_INK_RE:
         list_fold(&ch, 3);
         for (int i = 0; i < ch.n; i++) {
@@ -1283,6 +1350,27 @@ int pol_burst(policy *p, const burst_in *in, actions *out)
         pending(p);
         if (p->log) p->log("ink redraw: DU, the GC16 after the last one\n");
         return C_BW;
+    /* the app said page: one GC16 partial of what changed, exact, whatever its
+     * size; every Nth large one flashes its window (the partials' ghosts), as pages= */
+    case R_SAID_PAGE:
+        if (f.flash && !(p->pages_n % (unsigned)pages_every(in))) {
+            p->pages_n = 0;
+            send_gc16(p, out, box_empty(box_clip(all, in->pwin)) ? all : box_clip(all, in->pwin), M_AREA, G_FOREIGN, t);
+            if (!box_inside(all, in->pwin)) send_gc16(p, out, all, M_PART, G_FOREIGN, t);
+            if (p->log) p->log("page (said): the flash after %d partials\n", pages_every(in) - 1);
+        } else {
+            send_gc16(p, out, all, M_PART, G_FOREIGN, t);
+            if (p->log) p->log("page (said): GC16 partial (%u of %d before a flash)\n", f.flash ? p->pages_n % (unsigned)pages_every(in) : 0, pages_every(in));
+        }
+        gc16_cleans(p, &ch);
+        return C_ALL;
+    /* the run's end picture: its pixels go in exact, and the run's cleanup, now,
+     * takes them with what the run left (one refresh, the cleanup's own rules) */
+    case R_SAID_END:
+        for (int i = 0; i < ch.n; i++) list_add(&p->dirty, ch.b[i]);
+        if (p->log) p->log("run end: a frame that is no step of it (%s)\n", in->content == CONTENT_PAGE ? "said: page" : "nothing said");
+        cleanup(p, t, out);
+        return C_ALL;
     case R_RUN:
         to(p, S_RUN);
             /* its end flash is clipped to the window it happens in (the union
@@ -1296,6 +1384,7 @@ int pol_burst(policy *p, const burst_in *in, actions *out)
         for (int i = 0; i < ch.n; i++) p->run_box = box_union(p->run_box, box_clip(ch.b[i], p->run_win));
         if (t - p->c.ink_t > POST_INK_MS) p->run_bursts++;
         if (in->always) p->run_always = 1;
+        if (in->content == CONTENT_MOTION) p->run_said = 1;
         if (p->cut_auto) cut(p, out, 5, t);
         if (p->adaptive && p->has_engine) {
             int lv = motion_step(p, t, in->speed);

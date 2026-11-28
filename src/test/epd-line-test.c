@@ -1,0 +1,649 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Copyright GlassineOS contributors */
+/* epd-line-test — the line map L (epd-stagger.h epd_line_*) against the
+ * stagger_ctl 4 CPU twin (epd-bp4.h bp4_lane_rows) standing in for the GPU:
+ * the twin arms a lane from the engine's D, evicts into D and acks, exactly as
+ * the GPU's pass does, so the CPU's side (place, the target write, evict,
+ * takeover, release, lost) runs on the protocol it has in the daemon.
+ *
+ * epd-line-test <eink_waveform.wbf> [steps] [seed]
+ *
+ * Part 1, the staged model (black/white content): the lanes before the line
+ * map staged a cut step's targets per pixel (S.tgt; S.ld the armed pixels;
+ * the 16-px pad kept its own target) and copied them into T at the upload.
+ * That model is kept here as the reference: from the same engine state, a
+ * place of r (mark) must give the same T, D, W, the same armed set and the
+ * same D rows to clean, over random arms and twin frames.
+ *
+ * Part 2, runs as step 3's run machine has them (the engine is not scheduled
+ * while lines are armed; the run's end evicts everything, takes it over, hands
+ * the WANT lines to the engine and drains it): random cut steps (content
+ * written into the plane first, I1; greys too), direct-path marks placed at
+ * the next upload, twin frames, GC16 submits over armed lines whose greys are
+ * committed into the plane at once (they wait for the run's end), rest evicts
+ * of a rect mid-run with motion beside them, GPU losses. Checked at every step:
+ * - I3: a CPU step never changes D of a line the GPU owns (ARMED, EVICTING);
+ * - I4: a line armed now has no FIN word, its row is in the part's D rows to
+ *   clean and in T's written rows (the caller cleans and notes those);
+ * - I5: no ARMED line has a busy W pixel, and place leaves busy lines parked
+ *   with WANT (a separate case: a place over a running update);
+ * - I9: at every frame (a submit) each T target on ARMED and EVICTING lines is
+ *   black, white, or the pixel's level at its line's arm, with a GC16's greys
+ *   committed over armed lines; a line holding a grey of the plane arms like
+ *   any other (its grey pixels' T = their own level; the run's end gives the
+ *   greys back: drained = the plane);
+ * - transitions: place PARKED -> ARMED only, evict ARMED -> EVICTING, takeover
+ *   ARMED / EVICTING -> PARKED; the age kept by a takeover;
+ * - WANT at a takeover = WANT before, or a pixel's T target != D's level;
+ * - the band counters = a recount;
+ * - ownership: every pixel whose plane level is neither its lane target (a
+ *   GPU-owned line) nor its level (a PARKED line) has WANT on its line or a
+ *   pending, running or owed update over it: an owed grey's pixel is in an
+ *   owed box, nothing is lost;
+ * - lost: the armed lines' levels = their T targets, stale; every line PARKED,
+ *   WANT and the age kept; the WANT lines handed to the engine reach the
+ *   plane.
+ * After every run's end, the engine drained: every pixel's level is the
+ * plane's. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../epd-engine.h"
+#include "../epd-stagger.h"
+#include "../epd-bp4.h"
+#include "test-rand.h"
+
+static epd_engine E;
+static uint8_t G[EPD_NPX];
+static epd_lines L;
+static uint8_t ACK[(EPD_W / 8) * EPD_H];
+static bp4_state C4;
+static bp_masks M4;
+static epd_stag_par P;
+static uint32_t WD[EPD_WORDS];
+static uint32_t F;
+static epd_rect NOTE;
+static long bad;
+static uint8_t *L0;             /* L before a step */
+static uint32_t *D0;            /* D before a step */
+static long n_arm, n_tgt, n_wait, n_busy, n_take_want, n_owed, n_lost, n_lut, n_ev, n_runs, n_rest, n_greyarm, n_lostwant;
+static uint8_t ALV[EPD_NPX];    /* each pixel's level at its line's arm (I9: a grey of the plane's T target) */
+
+#define FAIL(...) do { if (bad++ < 30) { printf("FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
+
+static uint8_t *slurp(const char *p, size_t *n)
+{
+    FILE *f = fopen(p, "rb");
+    if (!f) { perror(p); exit(2); }
+    fseek(f, 0, SEEK_END); *n = (size_t)ftell(f); fseek(f, 0, SEEK_SET);
+    uint8_t *d = malloc(*n);
+    if (!d || fread(d, 1, *n, f) != *n) exit(2);
+    fclose(f);
+    return d;
+}
+
+static unsigned lev(uint8_t g) { return (unsigned)(g & 0xF0) >> 3; }
+static size_t pq(int x, int y) { return (size_t)y * EPD_PK_S + (size_t)x; }
+static unsigned lst(const uint8_t *l, int lx, int y) { return l[(size_t)y * EPD_LN_W + lx] & EPD_LN_STATE; }
+static int gpu_owned(unsigned st) { return st == EPD_LN_ARMED || st == EPD_LN_EVICTING; }
+static void rect_add(epd_rect *d, epd_rect r)
+{
+    if (r.w <= 0 || r.h <= 0) return;
+    if (d->w <= 0) { *d = r; return; }
+    int x0 = d->x < r.x ? d->x : r.x, y0 = d->y < r.y ? d->y : r.y;
+    int x1 = d->x + d->w > r.x + r.w ? d->x + d->w : r.x + r.w, y1 = d->y + d->h > r.y + r.h ? d->y + d->h : r.y + r.h;
+    *d = (epd_rect){ x0, y0, x1 - x0, y1 - y0 };
+}
+static int in_rect(epd_rect r, int x, int y) { return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h; }
+static epd_rect rnd_rect(int wmax, int hmax)
+{
+    int w = 1 + rand() % wmax, h = 1 + rand() % hmax;
+    int x = rand() % (EPD_W - w + 1), y = rand() % (EPD_H - h + 1);
+    return (epd_rect){ x, y, w, h };
+}
+
+/* ---- the checks ---- */
+static int covered(int x, int y);
+static void snap(void)
+{
+    memcpy(L0, L.l, EPD_LN_N);
+    memcpy(D0, E.pk->D, (size_t)EPD_PK_S * EPD_H * 4);
+}
+enum { OP_PLACE, OP_EVICT, OP_TAKE, OP_ENGINE, OP_NONE };
+/* I3 and the transitions of one CPU step (op) since snap() */
+static void step_check(const char *what, int op)
+{
+    long d3 = 0, tr = 0;
+    int ex = -1, ey = -1;
+    for (int y = 0; y < EPD_H; y++)
+        for (int lx = 0; lx < EPD_LN_W; lx++) {
+            unsigned a = lst(L0, lx, y), b = lst(L.l, lx, y);
+            if (gpu_owned(a) && memcmp(D0 + pq(lx * 16, y), E.pk->D + pq(lx * 16, y), 64)) {
+                d3++;
+                if (ex < 0) {
+                    ex = lx * 16; ey = y;
+                    if (getenv("LT_DEBUG")) for (int i = 0; i < 16; i++) if (D0[pq(ex + i, y)] != E.pk->D[pq(ex + i, y)])
+                        printf("  %d,%d: D %08x -> %08x W %03x T %02x covered %d\n", ex + i, y, D0[pq(ex + i, y)], E.pk->D[pq(ex + i, y)], E.pk->W[pq(ex + i, y)], E.pk->T[pq(ex + i, y)], covered(ex + i, y));
+                }
+            }
+            int ok = a == b;
+            if (!ok) switch (op) {
+                case OP_PLACE: ok = a == EPD_LN_PARKED && b == EPD_LN_ARMED; break;
+                case OP_EVICT: ok = a == EPD_LN_ARMED && b == EPD_LN_EVICTING; break;
+                case OP_TAKE: ok = gpu_owned(a) && b == EPD_LN_PARKED; break;
+                default: ok = 0;
+            }
+            if (!ok && tr++ < 3) FAIL("%s: line %d,%d went %u -> %u", what, lx * 16, y, a, b);
+        }
+    if (d3) FAIL("%s: I3: D of %ld GPU-owned lines written by the CPU (first %d,%d)", what, d3, ex, ey);
+}
+/* the counters = a recount */
+static void count_check(const char *what)
+{
+    epd_ln_count c;
+    memset(&c, 0, sizeof c);
+    for (int y = 0; y < EPD_H; y++)
+        for (int lx = 0; lx < EPD_LN_W; lx++) {
+            unsigned b = L.l[(size_t)y * EPD_LN_W + lx];
+            c.armed[y / 64] += (b & 3) == EPD_LN_ARMED;
+            c.evicting[y / 64] += (b & 3) == EPD_LN_EVICTING;
+            c.want[y / 64] += !!(b & EPD_LN_WANT);
+        }
+    if (memcmp(&c, &L.c, sizeof c)) FAIL("%s: the band counters differ from a recount", what);
+}
+static int covered(int x, int y)
+{
+    for (int i = 0; i < E.nowed; i++) if (in_rect(E.owed[i], x, y)) return 1;
+    for (int i = 0; i < E.npend; i++) if (in_rect(E.pend[i].r, x, y)) return 1;
+    for (int k = 0; k < EPD_MAX_UPD; k++) if (E.run[k].nframes && in_rect(E.run[k].r, x, y)) return 1;
+    return 0;
+}
+/* ownership: a pixel whose plane level is not its lane target (a GPU-owned
+ * line) or not its level (the CPU's) has WANT on its line or an update over it */
+static void own_check(const char *what)
+{
+    long n = 0;
+    int ex = -1, ey = -1;
+    const epd_pk *k = E.pk;
+    for (int y = 0; y < EPD_H; y++)
+        for (int lx = 0; lx < EPD_LN_W; lx++) {
+            unsigned b = L.l[(size_t)y * EPD_LN_W + lx];
+            if (b & EPD_LN_WANT) continue;
+            int go = gpu_owned(b & 3);
+            for (int i = 0; i < 16; i++) {
+                int x = lx * 16 + i;
+                size_t q = pq(x, y);
+                unsigned gl = lev(G[(size_t)y * EPD_W + x]);
+                unsigned have = go ? k->T[q] & 31u : (unsigned)epd_pk_lev(k->D[q], k->W[q], k->T[q]);
+                if (have == gl || covered(x, y)) continue;
+                if (!n++) { ex = x; ey = y; }
+            }
+        }
+    if (n) FAIL("%s: %ld pixels' content owned by nobody (first %d,%d: plane %u, line %u)", what, n, ex, ey,
+                lev(G[(size_t)ey * EPD_W + ex]), L.l[(size_t)ey * EPD_LN_W + ex / 16]);
+}
+
+/* a frame: the submit's checks (I9, I5), T's noted rows packed, the twin's pass */
+static void frame(void)
+{
+    const epd_pk *k = E.pk;
+    long n9 = 0, n5 = 0;
+    for (int y = 0; y < EPD_H; y++)
+        for (int lx = 0; lx < EPD_LN_W; lx++) {
+            unsigned st = lst(L.l, lx, y);
+            if (!gpu_owned(st)) continue;
+            for (int i = 0; i < 16; i++) {
+                size_t q = pq(lx * 16 + i, y);
+                unsigned t = k->T[q] & 31u;
+                n9 += t != 0 && t != 30 && t != ALV[(size_t)y * EPD_W + lx * 16 + i];
+                n5 += st == EPD_LN_ARMED && k->W[q] != EPD_PK_IDLE;
+            }
+        }
+    if (n9) FAIL("frame %u: I9: %ld grey targets on GPU-owned lines (not the pixel's level at its arm)", F, n9);
+    if (n5) FAIL("frame %u: I5: %ld busy or FIN W words on ARMED lines", F, n5);
+    if (NOTE.w > 0) bp4_lane_pack(&C4, k->T, NOTE);
+    NOTE = (epd_rect){ 0, 0, 0, 0 };
+    bp4_lane_rows(&C4, &M4, &P, bp4_vm(&P), F, E.tpl, WD, 0, EPD_H, E.pk->D, E.pk->D, ACK);
+    F++;
+}
+
+/* ---- the CPU's side as the stream does it ---- */
+/* place pr (mark: every line of it) split in np row parts (the pool's), the
+ * counters merged after; owed boxes to the engine, T's rows noted */
+static void place(epd_rect r, int mark, int np, const char *what)
+{
+    epd_rect pr = epd_stag_lane_pad(r);
+    if (pr.w <= 0) return;
+    snap();
+    static uint8_t pl[EPD_NPX];
+    for (int y = pr.y; y < pr.y + pr.h; y++)
+        for (int x = pr.x; x < pr.x + pr.w; x++) {
+            size_t q = pq(x, y);
+            pl[(size_t)y * EPD_W + x] = (uint8_t)epd_pk_lev(E.pk->D[q], E.pk->W[q], E.pk->T[q]);
+        }
+    int wopen = 0;
+    if (np > 1 && epd_line_any(&L, pr, EPD_LN_PARKED, !mark)) { epd_pk_w_rows(&E, pr.y, pr.y + pr.h); wopen = 1; }
+    int wr = 0;
+    epd_ln_part o[4];
+    for (int i = 0; i < np; i++) {
+        int y0 = pr.y + pr.h * i / np, y1 = pr.y + pr.h * (i + 1) / np;
+        epd_line_place(&E, &L, G, EPD_W, pr, y0, y1, mark, wopen, 0, 1, &o[i]);
+    }
+    for (int i = 0; i < np; i++) {
+        epd_ln_count_add(&L.c, &o[i].d);
+        wr |= o[i].wrote_w;
+        if (o[i].owed) { epd_owe(&E, (epd_rect){ o[i].ob[0], o[i].ob[1], o[i].ob[2] - o[i].ob[0], o[i].ob[3] - o[i].ob[1] }); n_owed += (long)o[i].owed; }
+        if (o[i].ty1 > o[i].ty0) rect_add(&NOTE, (epd_rect){ pr.x, o[i].ty0, pr.w, o[i].ty1 - o[i].ty0 });
+        if (o[i].finarmed) FAIL("%s: %llu FIN words on ARMED lines", what, (unsigned long long)o[i].finarmed);
+        n_arm += o[i].armed; n_tgt += o[i].targeted; n_wait += o[i].waiting; n_busy += o[i].busy;
+    }
+    if (wr) epd_pk_w_sync(&E);
+    /* I4 for the lines armed now */
+    for (int y = pr.y; y < pr.y + pr.h; y++) {
+        const epd_ln_part *q = &o[0];
+        for (int i = 0; i < np; i++) if (y >= pr.y + pr.h * i / np && y < pr.y + pr.h * (i + 1) / np) q = &o[i];
+        for (int lx = pr.x / 16; lx < (pr.x + pr.w) / 16; lx++) {
+            unsigned a = lst(L0, lx, y), b = lst(L.l, lx, y);
+            if (a == b || b != EPD_LN_ARMED) continue;
+            int fin = 0, grey = 0;
+            for (int i = 0; i < 16; i++) {
+                size_t px = (size_t)y * EPD_W + lx * 16 + i;
+                unsigned gl = lev(G[px]), want = gl == 0 || gl == 30 ? gl : pl[px];
+                fin |= E.pk->W[pq(lx * 16 + i, y)] == EPD_PK_FIN;
+                grey |= gl != 0 && gl != 30;
+                ALV[px] = pl[px];
+                if (E.pk->T[pq(lx * 16 + i, y)] != (uint8_t)(want | EPD_PK_ARM))
+                    FAIL("%s: line %d,%d armed with T %02x, not the plane's black/white level or the pixel's own | ARM", what, lx * 16, y, E.pk->T[pq(lx * 16 + i, y)]);
+            }
+            n_greyarm += grey;
+            if (fin) FAIL("%s: I4: line %d,%d armed with a FIN word", what, lx * 16, y);
+            if (y < q->dy0 || y >= q->dy1) FAIL("%s: I4: line %d,%d armed, its row not in the D clean", what, lx * 16, y);
+            if (y < q->ty0 || y >= q->ty1) FAIL("%s: line %d,%d armed, its row not in T's written rows", what, lx * 16, y);
+        }
+    }
+    /* a grey never keeps a line from arming (place rules 1-3): a line placed
+     * now and left PARKED shows every black/white pixel of the plane, or is
+     * busy in W, or holds an evict request */
+    long nblk = 0;
+    for (int y = pr.y; y < pr.y + pr.h; y++)
+        for (int lx = pr.x / 16; lx < (pr.x + pr.w) / 16; lx++) {
+            unsigned a = L0[(size_t)y * EPD_LN_W + lx];
+            if (lst(L.l, lx, y) != EPD_LN_PARKED || (a & 3) || (!mark && !(a & EPD_LN_WANT))) continue;
+            int why = 0, diff = 0;
+            for (int i = 0; i < 16; i++) {
+                size_t q = pq(lx * 16 + i, y);
+                unsigned gl = lev(G[(size_t)y * EPD_W + lx * 16 + i]);
+                why |= (E.pk->W[q] != EPD_PK_IDLE && E.pk->W[q] != EPD_PK_FIN) || (E.pk->T[q] & EPD_PK_EVICT);
+                diff |= (gl == 0 || gl == 30) && gl != (unsigned)epd_pk_lev(E.pk->D[q], E.pk->W[q], E.pk->T[q]);
+            }
+            nblk += diff && !why;
+        }
+    if (nblk) FAIL("%s: %ld lines left parked with black/white pixels to show and nothing in the way (a grey must not block an arm)", what, nblk);
+    step_check(what, OP_PLACE);
+}
+/* a lane-class update: new content into the plane over r (I1), then placed */
+static void lane_update(epd_rect r, int greys, const char *what)
+{
+    int ph = rand() & 7, sz = 2 + rand() % 9;
+    for (int y = r.y; y < r.y + r.h; y++)
+        for (int x = r.x; x < r.x + r.w; x++) {
+            int c = ((x / sz) + (y / sz) * 3 + ph) % 5;
+            G[(size_t)y * EPD_W + x] = greys && c == 4 ? (uint8_t)(0x40 + (rand() % 8) * 0x10) : c & 1 ? 0xFF : 0x00;
+        }
+    place(r, 1, 1 + rand() % 4, what);
+}
+static void evict(epd_rect r)
+{
+    snap();
+    epd_rect pr = epd_line_evict(&E, &L, r, ACK, &L.c);
+    rect_add(&NOTE, pr);
+    step_check("evict", OP_EVICT);
+    n_ev++;
+}
+/* frames until every word of pr acked (at most STG_ACK_MAX, as the stream) */
+static void wait_acks(epd_rect pr, int motion, const char *what)
+{
+    int f = 0;
+    for (; f < 64 && epd_stag_lane_unacked(&E, ACK, pr); f++) {
+        frame();
+        if (motion && rand() % 3 == 0) {        /* (motion: lane-class updates keep marking the evicted lines) */
+            epd_rect u = rnd_rect(300, 200);
+            if (rand() & 1) u = (epd_rect){ pr.x + rand() % (pr.w > 0 ? pr.w : 1), pr.y + rand() % (pr.h > 0 ? pr.h : 1), 1 + rand() % 200, 1 + rand() % 100 };
+            u.w = u.x + u.w > EPD_W ? EPD_W - u.x : u.w;
+            u.h = u.y + u.h > EPD_H ? EPD_H - u.y : u.h;
+            lane_update(u, 0, "update while evicting");
+        }
+    }
+    if (epd_stag_lane_unacked(&E, ACK, pr)) FAIL("%s: %ld words of %d,%d %dx%d not acked after %d frames", what, epd_stag_lane_unacked(&E, ACK, pr), pr.x, pr.y, pr.w, pr.h, f);
+}
+static void takeover(epd_rect r, const char *what)
+{
+    epd_rect pr = epd_stag_lane_pad(r);
+    /* the WANT each line must take: WANT before, or a target not reached */
+    static uint8_t want[EPD_LN_N];
+    for (int y = pr.y; y < pr.y + pr.h; y++)
+        for (int lx = pr.x / 16; lx < (pr.x + pr.w) / 16; lx++) {
+            unsigned b = L.l[(size_t)y * EPD_LN_W + lx], un = 0;
+            if (gpu_owned(b & 3))
+                for (int i = 0; i < 16; i++) un |= (E.pk->T[pq(lx * 16 + i, y)] & 31u) != (E.pk->D[pq(lx * 16 + i, y)] & 31u);
+            want[(size_t)y * EPD_LN_W + lx] = (b & EPD_LN_WANT) || un;
+        }
+    snap();
+    long nw = epd_line_takeover(&E, &L, pr, &L.c);
+    n_take_want += nw;
+    rect_add(&NOTE, pr);
+    step_check(what, OP_TAKE);
+    long nx = 0;
+    for (int y = pr.y; y < pr.y + pr.h; y++)
+        for (int lx = pr.x / 16; lx < (pr.x + pr.w) / 16; lx++) {
+            nx += !!(L.l[(size_t)y * EPD_LN_W + lx] & EPD_LN_WANT) != want[(size_t)y * EPD_LN_W + lx];
+            nx += EPD_LN_AGE(L.l[(size_t)y * EPD_LN_W + lx]) != EPD_LN_AGE(L0[(size_t)y * EPD_LN_W + lx]);
+            for (int i = 0; i < 16; i++) if (E.pk->T[pq(lx * 16 + i, y)] & ~31u) nx++;
+        }
+    if (nx) FAIL("%s: %ld lines' WANT (or T's request bits) not as the takeover rule says", what, nx);
+}
+/* the engine until idle, the twin's frames beside it; nothing GPU-owned
+ * under what it claims (step 3: the engine runs only between runs, or here
+ * beside lanes it does not touch) */
+static void engine_run(void)
+{
+    for (int n = 0; n < 4000 && !epd_idle(&E); n++) {
+        for (int i = 0; i < E.npend + E.nowed; i++) {
+            epd_rect u = epd_stag_lane_pad(i < E.npend ? E.pend[i].r : E.owed[i - E.npend]);
+            rect_add(&NOTE, u);                 /* (a claim writes T: the GPU's copy) */
+            if (epd_line_any(&L, u, EPD_LN_ARMED, 0) || epd_line_any(&L, u, EPD_LN_EVICTING, 0)) FAIL("the engine's rect %d,%d %dx%d over GPU-owned lines", u.x, u.y, u.w, u.h);
+        }
+        snap();
+        epd_schedule(&E);
+        epd_advance(&E, NULL, NULL);
+        step_check("the engine's frame", OP_ENGINE);
+        frame();
+    }
+    if (!epd_idle(&E)) FAIL("the engine not idle after 4000 frames");
+}
+/* the WANT lines to the engine at the run's last cut mode, as lane_want_flush:
+ * a box per band, WANT cleared once the engine took it */
+static void want_hand(const char *what)
+{
+    epd_rect b[EPD_LN_NB];
+    int n = epd_line_want_boxes(&L, b);
+    for (int i = 0; i < n; i++) {
+        if (!epd_submit(&E, b[i], EPD_MODE_A2LEN(EPD_A2, 3), 0)) { FAIL("%s: the queue refused a WANT box", what); continue; }
+        epd_line_want_clear(&L, b[i]);
+    }
+    for (int i = 0; i < n; i++) if (epd_line_any(&L, b[i], EPD_LN_PARKED, 1)) FAIL("%s: WANT left in a box the engine took", what);
+}
+/* a run's end as stag_advance / stag_exit: the evict over the whole panel (the
+ * run's ldbox padded), its acks (no arms: a drain takes none), the takeover,
+ * the WANT lines to the engine at the run's last cut mode, the engine drained;
+ * then every level is the plane's */
+static void run_end(const char *what)
+{
+    epd_rect all = { 0, 0, EPD_W, EPD_H };
+    evict(all);
+    wait_acks(all, 0, what);
+    takeover(all, what);
+    want_hand(what);
+    count_check(what);
+    own_check(what);
+    engine_run();
+    long nd = 0;
+    int ex = -1;
+    for (size_t i = 0; i < EPD_NPX; i++)
+        if ((unsigned)epd_px_level(&E, i) != lev(G[i])) { if (ex < 0) ex = (int)i; nd++; }
+    if (nd) FAIL("%s: drained, %ld pixels not the plane's (first %d,%d: level %d, plane %u)", what, nd, ex % EPD_W, ex / EPD_W,
+                 epd_px_level(&E, (size_t)ex), lev(G[ex]));
+    for (size_t i = 0; i < EPD_LN_N; i++) if (L.l[i] & 7) { FAIL("%s: a line not PARKED or with WANT after the run's end", what); break; }
+    n_runs++;
+}
+/* I5: a place over a running update (no lane anywhere else): its busy lines
+ * stay PARKED with WANT, the others arm, and the update's frames never write
+ * D of an armed line; then the run's end */
+static void busy_case(void)
+{
+    epd_rect q = rnd_rect(400, 300);
+    for (int y = q.y; y < q.y + q.h; y++)
+        for (int x = q.x; x < q.x + q.w; x++) G[(size_t)y * EPD_W + x] = (uint8_t)(((x / 7 + y / 5) & 1) * 0xFF);
+    epd_submit(&E, q, EPD_GC16, 0);
+    rect_add(&NOTE, epd_stag_lane_pad(q));
+    epd_schedule(&E);
+    epd_advance(&E, NULL, NULL);
+    frame();
+    epd_rect u = { q.x + q.w / 2, q.y, q.w, q.h + 40 };
+    u.w = u.x + u.w > EPD_W ? EPD_W - u.x : u.w;
+    u.h = u.y + u.h > EPD_H ? EPD_H - u.y : u.h;
+    for (int y = u.y; y < u.y + u.h; y++)
+        for (int x = u.x; x < u.x + u.w; x++) G[(size_t)y * EPD_W + x] = (uint8_t)(((x / 3 + y / 9) & 1) * 0xFF);
+    place(u, 1, 2, "place over a running update");
+    for (int n = 0; n < 4000 && E.nrun; n++) {     /* (only the running one: nothing new claims) */
+        snap();
+        epd_advance(&E, NULL, NULL);
+        step_check("the running update's frame", OP_ENGINE);
+        frame();
+    }
+    place((epd_rect){ 0, 0, EPD_W, EPD_H }, 0, 1, "the busy lines placed after the update");
+    run_end("the busy case's run end");
+}
+/* a GC16 over armed lines while the run goes on: its greys committed into
+ * the plane at once (the pending update reads them at its claim, after the
+ * run's end), then a cut step over them: the target write must not take them
+ * (I9), place must not arm toward them */
+static void lut_update(epd_rect q)
+{
+    for (int y = q.y; y < q.y + q.h; y++)
+        for (int x = q.x; x < q.x + q.w; x++) G[(size_t)y * EPD_W + x] = (uint8_t)(((x / 7 + y / 5) % 16) * 0x11);
+    epd_submit(&E, q, EPD_GC16, 0);
+    epd_rect u = { q.x - 20 > 0 ? q.x - 20 : 0, q.y, q.w, q.h };
+    place(u, 1, 2, "a cut step over a GC16's greys");
+    n_lut++;
+}
+static void lost(void)
+{
+    static uint8_t tg[EPD_NPX], was[EPD_LN_N];
+    for (size_t i = 0; i < EPD_NPX; i++) tg[i] = E.pk->T[epd_pk_at(i)] & 31;
+    memcpy(was, L.l, EPD_LN_N);
+    epd_line_lost(&E, &L);
+    long nb = 0;
+    for (int y = 0; y < EPD_H; y++)
+        for (int lx = 0; lx < EPD_LN_W; lx++) {
+            size_t li = (size_t)y * EPD_LN_W + lx;
+            if (L.l[li] != (uint8_t)((was[li] & ~EPD_LN_STATE) | EPD_LN_PARKED)) nb++;   /* (PARKED, WANT and the age kept) */
+            n_lostwant += !(was[li] & 3) && (was[li] & EPD_LN_WANT);
+            if (!gpu_owned(was[li] & 3)) continue;
+            for (int i = 0; i < 16; i++) {
+                size_t px = (size_t)y * EPD_W + lx * 16 + i;
+                if (epd_px_level(&E, px) != tg[px] || !epd_px_stale(&E, px)) nb++;
+            }
+        }
+    for (size_t q = 0; q < (size_t)EPD_PK_S * EPD_H; q++) nb += (E.pk->T[q] & ~31u) != 0;
+    if (nb) FAIL("lost: %ld lines, pixels or T bytes not as the rule says", nb);
+    count_check("lost");
+    bp4_lane_park(&C4);                         /* (the GPU's lanes are gone with it) */
+    memset(ACK, 1, sizeof ACK);
+    NOTE = (epd_rect){ 0, 0, EPD_W, EPD_H };
+    /* the lines left wanting, as stag_lost hands them on: the parked ones
+     * reach the plane through the engine (the armed ones' content is the
+     * flash's: their levels are taken as reached) */
+    want_hand("lost");
+    count_check("lost's hand-off");
+    engine_run();
+    long nw = 0;
+    for (int y = 0; y < EPD_H; y++)
+        for (int lx = 0; lx < EPD_LN_W; lx++) {
+            size_t li = (size_t)y * EPD_LN_W + lx;
+            if (!(was[li] & EPD_LN_WANT) || (was[li] & 3)) continue;
+            for (int i = 0; i < 16; i++) {
+                size_t px = (size_t)y * EPD_W + lx * 16 + i;
+                nw += (unsigned)epd_px_level(&E, px) != lev(G[px]);
+            }
+        }
+    if (nw) FAIL("lost: %ld pixels of the lines left wanting not the plane's after the hand-off", nw);
+    epd_submit(&E, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 0);     /* (the stream's full flash) */
+    engine_run();
+    n_lost++;
+}
+
+static void reset_page(int greys)
+{
+    for (size_t i = 0; i < EPD_NPX; i++) {
+        int x = (int)(i % EPD_W), y = (int)(i / EPD_W), c = (x / 9 + y / 13) % 4;
+        G[i] = greys && c == 3 ? 0x80 : c & 1 ? 0xFF : 0;
+    }
+    epd_submit(&E, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 1);
+    engine_run();
+}
+
+/* ---- part 1: the staged model ---- */
+static void part1(int steps)
+{
+    static uint8_t Tr[(size_t)EPD_PK_S * EPD_H];
+    static uint16_t Wr[(size_t)EPD_PK_S * EPD_H];
+    static uint32_t Dr[(size_t)EPD_PK_S * EPD_H];
+    static uint8_t ld[EPD_NPX];
+    long nd = 0, nt = 0, nl = 0, nc = 0, narm = 0, nskip = 0;
+    reset_page(1);                              /* (standing greys among the black/white: a line holding one arms like any other) */
+    for (int s = 0; s < steps; s++) {
+        epd_rect r = rnd_rect(s % 5 ? 400 : EPD_W, s % 5 ? 300 : EPD_H), pr = epd_stag_lane_pad(r);
+        int ph = rand() & 7;
+        for (int y = r.y; y < r.y + r.h; y++)
+            for (int x = r.x; x < r.x + r.w; x++) G[(size_t)y * EPD_W + x] = ((x / 5 + y / 3 + ph) % 3) ? 0xFF : 0;
+        /* the reference: the staged arm of the lanes before L (resolve on rows
+         * with a pixel not armed, r := the plane's level | ARM, the pad its own
+         * target | ARM, ld marked, those rows' D cleaned) */
+        memcpy(Tr, E.pk->T, sizeof Tr);
+        memcpy(Wr, E.pk->W, sizeof Wr);
+        memcpy(Dr, E.pk->D, sizeof Dr);
+        for (int y = 0; y < EPD_H; y++)
+            for (int x = 0; x < EPD_W; x++) ld[(size_t)y * EPD_W + x] = gpu_owned(epd_ln_state(&L, x, y));
+        int dy0 = EPD_H, dy1 = 0;
+        for (int y = pr.y; y < pr.y + pr.h; y++) {
+            int fresh = memchr(ld + (size_t)y * EPD_W + pr.x, 0, (size_t)pr.w) != NULL;
+            for (int x = pr.x; x < pr.x + pr.w; x++) {
+                size_t q = pq(x, y);
+                if (fresh && Wr[q] == EPD_PK_FIN) { Dr[q] = (Dr[q] & ~31u) | (Tr[q] & 31u); Wr[q] = EPD_PK_IDLE; }
+                unsigned gl = lev(G[(size_t)y * EPD_W + x]);
+                Tr[q] = (uint8_t)((in_rect(r, x, y) && (gl == 0 || gl == 30) ? gl : Tr[q] & 31u) | EPD_PK_ARM);
+                ld[(size_t)y * EPD_W + x] = 1;
+            }
+            if (fresh) { if (y < dy0) dy0 = y; dy1 = y + 1; }
+        }
+        static uint8_t was[EPD_LN_N], pl[EPD_NPX];
+        memcpy(was, L.l, EPD_LN_N);
+        for (int y = pr.y; y < pr.y + pr.h; y++)
+            for (int x = pr.x; x < pr.x + pr.w; x++) {
+                size_t q = pq(x, y);
+                pl[(size_t)y * EPD_W + x] = (uint8_t)epd_pk_lev(E.pk->D[q], E.pk->W[q], E.pk->T[q]);
+            }
+        snap();
+        epd_ln_part o;
+        epd_line_place(&E, &L, G, EPD_W, pr, pr.y, pr.y + pr.h, 1, 0, 0, 0, &o);
+        epd_ln_count_add(&L.c, &o.d);
+        if (o.wrote_w) epd_pk_w_sync(&E);
+        if (o.ty1 > o.ty0) rect_add(&NOTE, (epd_rect){ pr.x, o.ty0, pr.w, o.ty1 - o.ty0 });
+        narm += o.armed;
+        /* the model armed every line of pr; L arms the lines with something
+         * to show (design 4.2 place rule 2): a line the model armed and L
+         * left parked must show the plane already (its arm drove nothing new);
+         * a line L owns: T, D and W as the model's; every pixel's level as
+         * the model's; L's D rows to clean within the model's */
+        for (int y = 0; y < EPD_H; y++)
+            for (int lx = 0; lx < EPD_LN_W; lx++) {
+                size_t q0 = pq(lx * 16, y);
+                int mod = ld[(size_t)y * EPD_W + lx * 16], own = gpu_owned(epd_ln_state(&L, lx * 16, y));
+                if (own && (memcmp(Tr + q0, E.pk->T + q0, 16) || memcmp(Dr + q0, E.pk->D + q0, 64) || memcmp(Wr + q0, E.pk->W + q0, 32))) nt++;
+                if (own && !mod) nl++;
+                if (mod && !own) {
+                    int same = 1;
+                    for (int i = 0; i < 16; i++)
+                        same &= (unsigned)epd_pk_lev(E.pk->D[q0 + i], E.pk->W[q0 + i], E.pk->T[q0 + i]) == lev(G[(size_t)y * EPD_W + lx * 16 + i]);
+                    if (!same) nl++;
+                    else nskip++;
+                }
+                for (int i = 0; i < 16; i++)
+                    nd += epd_pk_lev(Dr[q0 + i], Wr[q0 + i], Tr[q0 + i]) != epd_pk_lev(E.pk->D[q0 + i], E.pk->W[q0 + i], E.pk->T[q0 + i]);
+                if (own && !gpu_owned(was[(size_t)y * EPD_LN_W + lx] & 3))
+                    for (int i = 0; i < 16; i++) ALV[(size_t)y * EPD_W + lx * 16 + i] = pl[(size_t)y * EPD_W + lx * 16 + i];
+            }
+        nc += o.dy1 > o.dy0 && (o.dy0 < dy0 || o.dy1 > dy1);
+        if (o.owed || o.waiting || o.busy) FAIL("part 1 step %d: black/white content left wanting or owed", s);
+        step_check("part 1", OP_PLACE);
+        for (int f = rand() % 3; f >= 0; f--) frame();
+    }
+    if (nt || nd || nl || nc) FAIL("part 1: the line map vs the staged model in %d steps: owned lines' T/D/W differ %ld, levels %ld, armed set %ld, D clean rows %ld",
+                                   steps, nt, nd, nl, nc);
+    else
+    printf("epd-line: part 1: %d arms == the staged model (owned lines' T, D, W; every level; the D rows to clean), %ld lines armed, %ld the model armed with nothing to show\n", steps, narm, nskip);
+    run_end("part 1's run end");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2) { fprintf(stderr, "usage: %s <eink_waveform.wbf> [steps] [seed]\n", argv[0]); return 2; }
+    int steps = argc > 2 ? atoi(argv[2]) : 300;
+    srand(argc > 3 ? (unsigned)atoi(argv[3]) : 1);
+    size_t n;
+    uint8_t *wbf = slurp(argv[1], &n);
+    if (epd_init(&E, wbf, n, 24)) { fprintf(stderr, "bad waveform\n"); return 2; }
+    if (!E.pk) { fprintf(stderr, "epd-line: needs claim_state=packed (D, W, T)\n"); return 2; }
+    epd_set_model(&E, 0, 1);
+    epd_assume(&E, 30);
+    memset(G, 0xFF, sizeof G);
+    epd_set_content(&E, G, EPD_W);
+    epd_submit(&E, (epd_rect){ 0, 0, 8, 8 }, EPD_GC16, 1);      /* (op_prep: op_r) */
+    while (epd_schedule(&E)) epd_advance(&E, NULL, NULL);
+    P = (epd_stag_par){ .G = 2, .n = 1, .ctl = 4, .K = 8, .R = E.op_r ? E.op_r : 9, .payrule = 1, .pcap = 3, .htop = 2 };
+    if (!bp4_par_ok(&P)) { fprintf(stderr, "epd-line: bp4 does not take R %d\n", P.R); return 2; }
+    if (epd_lines_init(&L) || bp4_alloc(&C4) || bp_masks_make(&M4, &P) || !(L0 = malloc(EPD_LN_N)) ||
+        !(D0 = malloc((size_t)EPD_PK_S * EPD_H * 4))) return 2;
+    C4.kidle = 1;
+    bp4_lane_park(&C4);
+    memset(ACK, 1, sizeof ACK);
+    memcpy(WD, E.tpl, sizeof WD);
+
+    part1(steps / 3 > 20 ? steps / 3 : 20);
+
+    /* part 2 */
+    reset_page(1);
+    busy_case();
+    for (int s = 0; s < steps; s++) {
+        int k = rand() % 24;
+        char nm[48];
+        snprintf(nm, sizeof nm, "step %d", s);
+        if (k < 9) lane_update(rnd_rect(k < 2 ? EPD_W : 500, k < 2 ? 700 : 300), k == 3 || k == 8, nm);
+        else if (k < 12) { for (int f = 1 + rand() % 3; f > 0; f--) frame(); }
+        else if (k < 14) lut_update(rnd_rect(400, 250));
+        else if (k < 17) {                      /* (rest of a rect: evict, acks with motion beside it, takeover, re-placed) */
+            epd_rect pr = epd_stag_lane_pad(rnd_rect(600, 300));
+            evict(pr);
+            wait_acks(pr, 1, nm);
+            takeover(pr, nm);
+            place((epd_rect){ 0, 0, EPD_W, EPD_H }, 0, 2, "the WANT lines placed again");
+            n_rest++;
+        } else if (k < 20) {
+            snap();
+            epd_rect m = epd_line_mark(&L, rnd_rect(500, 300));     /* (the direct path: marked, placed at the next upload) */
+            step_check("mark", OP_NONE);
+            place(m, 0, 1, "the marks placed");
+        } else if (k < 22) {
+            if (rand() & 1) for (int i = 0; i < 4; i++) epd_lines_tick(&L);
+            run_end(nm);
+        } else if (rand() % 4 == 0) {
+            if (rand() & 1) epd_line_mark(&L, rnd_rect(500, 300));     /* (a direct-path mark not placed yet: wanting at the loss) */
+            lost();
+        }
+        else frame();
+        count_check(nm);
+        own_check(nm);
+        if (bad > 30) break;
+    }
+    run_end("part 2's last run end");
+    printf("epd-line: part 2: %d steps: %ld runs, %ld arms, %ld target writes, %ld lines left wanting (%ld busy), "
+           "%ld lines took WANT at a takeover, %ld owed pixels, %ld GC16s over lanes, %ld rest evicts (%ld evicts), %ld GPU losses (%ld lines wanting), %ld lines armed with a grey, %u frames\n",
+           steps, n_runs, n_arm, n_tgt, n_wait, n_busy, n_take_want, n_owed, n_lut, n_rest, n_ev, n_lost, n_lostwant, n_greyarm, F);
+    if (!n_arm || !n_tgt || !n_wait || !n_busy || !n_take_want || !n_owed || !n_lut || !n_rest || !n_lost || !n_greyarm || !n_lostwant)
+        FAIL("a case not reached (arms %ld, targets %ld, wanting %ld, busy %ld, takeover WANT %ld, owed %ld, GC16 %ld, rest %ld, lost %ld, "
+             "lines armed with a grey %ld, lines wanting at a loss %ld)",
+             n_arm, n_tgt, n_wait, n_busy, n_take_want, n_owed, n_lut, n_rest, n_lost, n_greyarm, n_lostwant);
+    printf("epd-line: %s (%ld failures)\n", bad ? "FAILED" : "ok", bad);
+    return bad ? 1 : 0;
+}

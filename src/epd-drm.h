@@ -63,6 +63,14 @@ typedef struct {
      * all acks, the runs' dma-buf sync time (ms, summed) */
     uint64_t stag_warms, stag_warm_px, stag_first;
     uint64_t stag_lane_owed;                /* fit: lane pixels owed to a GC16 (a grey of the plane) */
+    /* the line map: lines left with WANT at a place (busy, an evict not
+     * acked, evicting), lines that took WANT at a takeover (a lane target not
+     * reached), WANT boxes given to the engine at a run's end or a GPU loss,
+     * boxes the full queue refused (WANT kept, handed on later) */
+    uint64_t stag_lane_wait, stag_take_want, stag_want_boxes, stag_want_full;
+    /* updates on the run's armed lines: black/white partials that joined the
+     * run (a popup's DU, a pen piece), exact ones that waited for its end */
+    uint64_t stag_joined, stag_exact_wait;
     uint64_t stag_lane_arms, stag_lane_ack_frames, stag_lane_ack_late, stag_lane_dskip, stag_lane_finarmed, stag_lane_par;
     /* ... run ends' evicts / takeovers on the pool, the evicts' time (ms) */
     uint64_t stag_lane_xpar, stag_evicts;
@@ -71,7 +79,7 @@ typedef struct {
     double stag_enter_ms_sum, stag_enter_ms_max, stag_exit_ms_sum, stag_exit_ms_max, stag_ms_sum, stag_ms_max, stag_sub_ms_sum, stag_sub_ms_max,
            stag_enter_cpu_ms_sum;
     /* the engine's (epd-engine.h) */
-    uint64_t merged, superseded, wait_order, wait_pixel, wait_slot;
+    uint64_t merged, superseded, wait_order, wait_pixel, wait_slot, ink_around;
     int nrun_max, npend_max;
     /* the hand-off inbox (epd_stream_inbox): messages the drive
      * thread applied, the most in one drain, appends that waited for a slot
@@ -92,6 +100,10 @@ void epd_stream_set_content(epd_stream *s, const uint8_t *grey, int stride);
 /* an update of rect r (clipped) to the content plane's greys: its id, 0 if
  * empty or no content plane is set */
 uint32_t epd_stream_submit(epd_stream *s, epd_rect r, int mode, int full);
+/* a pen piece (the pen thread's DU): epd_submit_ink's rules (ink first: it
+ * waits behind no other update's rect, never folds with one); on a
+ * stagger run's lines it joins the run as any black/white partial */
+uint32_t epd_stream_submit_ink(epd_stream *s, epd_rect r, int mode, int full);
 /* ms until an update submitted over r now could start (what runs and waits
  * over r finishes; 0 = at once): glassine-epdd-desktop reads a motion run's next frame
  * just in time for it instead of every run_ms */

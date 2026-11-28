@@ -109,6 +109,8 @@ c -o $B/epd-stagger-test ../epd-engine.c ../epd-stagger.c epd-stagger-test.c -lp
 $B/epd-stagger-test "$WBF" > "$V/stagger-cpu.log" && tail -1 "$V/stagger-cpu.log" || { tail -20 "$V/stagger-cpu.log"; false; }
 c -o $B/epd-handover-test ../epd-engine.c ../epd-stagger.c epd-handover-test.c
 $B/epd-handover-test "$WBF" > "$V/handover.log" && tail -1 "$V/handover.log" || { tail -20 "$V/handover.log"; false; }
+c -o $B/epd-line-test ../epd-engine.c ../epd-stagger.c epd-line-test.c
+$B/epd-line-test "$WBF" > "$V/line.log" && tail -1 "$V/line.log" || { tail -20 "$V/line.log"; false; }
 c -o $B/epd-jit-test epd-jit-test.c
 $B/epd-jit-test
 
@@ -238,6 +240,10 @@ elif ! grep -q 'stagger_ctl 4: bit planes' "$sl" && grep -q -e 'staggered steps 
     echo "epd-stream stagger: skipped (no device configuration: $(grep -m1 -e 'staggered steps not available (no lanes' -e 'no dma-buf for D/T' "$sl"))"
 elif [ $r = 0 ] && grep -q 'stagger_ctl 4: bit planes' "$sl" && grep -q 'epd-stream host: stagger (lanes): ' "$sl" &&
     grep -q 'epd-stream host: ok' "$sl"; then grep 'epd-stream host: stagger (' "$sl"
+    # the direct path (handoff=lock): the submitter marks WANT, the upload places
+    GLASSINE_CLAIM_STATE=packed STAG_CTL4=1 STAG_STRIPE=0 STAG_DIRECT=1 $B/epd-stream-stagger "$WBF" 1 stagger > "$V/stream-stagger-direct.log" 2>&1 &&
+        grep -q 'epd-stream host: ok' "$V/stream-stagger-direct.log" && grep 'epd-stream host: stagger (lanes' "$V/stream-stagger-direct.log" ||
+        { tail -30 "$V/stream-stagger-direct.log"; echo "epd-stream stagger (direct): FAIL"; false; }
 else tail -30 "$sl"; echo "epd-stream stagger: FAIL"; false; fi
 c -o $B/epd-ingest-test ../epd-ingest.c epd-ingest-test.c -lEGL -lgbm -lm
 $B/epd-ingest-test || [ $? = 77 ]

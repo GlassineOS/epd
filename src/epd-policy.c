@@ -570,6 +570,15 @@ static void ink_note(policy *p, box b, int64_t now)
     ink_tiles_mark(p, b);
 }
 
+/* the pen inked inside b within the rest time (the cleanup's idle_ms): no
+ * exact refresh of b yet (ink first, design 4.6 part 2) */
+static int ink_in(const policy *p, box b, int64_t t)
+{
+    if (t - p->c.ink_t >= p->idle_ms) return 0;
+    for (int k = 0; k < p->ink_rec.n; k++) if (!box_empty(box_clip(b, p->ink_rec.b[k]))) return 1;
+    return 0;
+}
+
 /* the changed rects inside what the pen just inked (+- INK_AA_PX), the others
  * small ones (<= du_max: a DU anyway; Rnote its undo button and
  * scrollbar change with every stroke); at least one inside */
@@ -1287,27 +1296,50 @@ int pol_burst(policy *p, const burst_in *in, actions *out)
      * card at once), the GC16 partial of its exact greys right behind
      * (popup=du, default); popup=fast skips the DU (one transition, but a GC16
      * fades black/white in; du looked better). Not a run, nothing
-     * left for the cleanup. */
-    case R_POPUP:
+     * left for the cleanup. In a run (design 4.3): the DU only (on the
+     * engine it rides the run's lanes), the box on the dirty list: the
+     * cleanup's GC16 gives the greys once the area is quiet. A box the pen
+     * inked within the rest time (popup=du, ink first: no exact refresh
+     * under an active pen): the same */
+    case R_POPUP: {
         list_fold(&ch, 3);
-        if (p->popup_fast == 2)                 /* popup=du: dithered DU first (A2 on the engine) */
+        int run = p->state == S_RUN, held = 0;
+        if (p->popup_fast == 2 || run)          /* popup=du: dithered DU first (A2 on the engine) */
             for (int i = 0; i < ch.n; i++) send(p, out, ch.b[i], WF_DU, M_PART, t);
         for (int i = 0; i < ch.n; i++) {
+            if (run || (p->popup_fast == 2 && ink_in(p, ch.b[i], t))) { list_add(&p->dirty, ch.b[i]); held++; continue; }
             if (p->popup_fast == 2) grab(out, ch.b[i]);
             send_gc16(p, out, ch.b[i], M_PART, G_FOREIGN, t);
         }
-        if (p->log) p->log(p->popup_fast == 2 ? "popup paint: DU + GC16\n" : "popup paint: GC16\n");
-        return p->popup_fast == 2 ? (p->popup_dither ? C_DITHER : C_THRESH) : C_ALL;
-    /* what a popup uncovered: one GC16 partial, no DU (popup=du's DU there left
-     * grey ghosts), no run, nothing left for the cleanup */
-    case R_GONE:
+        if (held) pending(p);
+        if (p->log) p->log(held == ch.n ? "popup paint: DU, the GC16 when quiet (%s)\n" : p->popup_fast == 2 ? "popup paint: DU + GC16\n" : "popup paint: GC16\n",
+                           run ? "a run" : "the pen");
+        return p->popup_fast == 2 || run ? (p->popup_dither ? C_DITHER : C_THRESH) : C_ALL;
+    }
+    /* what a popup uncovered: a quick repaint (the user's decision: Q13 in
+     * section 8 of the unified finish design, the reasons in its evidence
+     * notes): popup=du as a popup's paint, the dithered DU of what is under
+     * it at once and the exact GC16 right behind (on still content), or
+     * when the area is quiet (the pen inked there within the rest time: the
+     * box on the dirty list). Code note against it: before, this was one
+     * GC16 and no DU, because "popup=du's DU there left grey ghosts".
+     * popup=fast: one GC16 partial, as before. No run */
+    case R_GONE: {
         list_fold(&ch, 3);
+        int du = p->popup_fast == 2, held = 0;
         for (int i = 0; i < ch.n; i++) {
             list_drop_inside(&p->stale, ch.b[i]);
+            if (du) send(p, out, ch.b[i], WF_DU, M_PART, t);
+        }
+        for (int i = 0; i < ch.n; i++) {
+            if (du && ink_in(p, ch.b[i], t)) { list_add(&p->dirty, ch.b[i]); held++; continue; }
+            if (du) grab(out, ch.b[i]);
             send_gc16(p, out, ch.b[i], M_PART, G_FOREIGN, t);
         }
-        if (p->log) p->log("popup gone paint: GC16\n");
-        return C_ALL;
+        if (held) pending(p);
+        if (p->log) p->log(!du ? "popup gone paint: GC16\n" : held == ch.n ? "popup gone paint: DU, the GC16 when the pen is quiet\n" : "popup gone paint: DU + GC16\n");
+        return du ? (p->popup_dither ? C_DITHER : C_THRESH) : C_ALL;
+    }
     case R_INK_RE:
         list_fold(&ch, 3);
         for (int i = 0; i < ch.n; i++) {
