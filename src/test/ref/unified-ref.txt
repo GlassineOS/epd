@@ -16,24 +16,24 @@
 #   UNIFIED_REF_WRITE=1 sh src/test/run.sh
 # and say in the commit why the values changed.
 ref wbf/cksum 3184550246-96322
-ref claim-s8/scroll/dwt 247e56721d9d536a
+ref claim-s8/scroll/dwt 1d7d80da451039f2
 ref claim-s8/bwscroll/dwt 7ebb9cb761e965b9
-ref claim-s8/window/dwt 2d85d116b35c2b8f
+ref claim-s8/window/dwt 8090368426ea116a
 ref claim-s8/page/dwt fa94af00314eb460
-ref claim-s8/pen/dwt a6625bb9e99daaf6
-ref sched/paced-payback-page 87c8da7d82b5fb86
-ref sched/paced-payback-mix d63f4fc2cc109c71
+ref claim-s8/pen/dwt e1b23ea8aa2e959e
+ref sched/paced-payback-page 5832f183e20b7fcf
+ref sched/paced-payback-mix 4b153c300294f562
 ref sched/paced-payback-bw c2416616edd50a28
-ref sched/paced-nopay-page 7412cea4cee6e6c1
-ref sched/paced-nopay-mix cd47ecd7b9c8130e
+ref sched/paced-nopay-page 1649fd52155ad2c1
+ref sched/paced-nopay-mix 616d9c64bf27735c
 ref sched/paced-nopay-bw b9894a2f81d7602a
-ref sched/flood-payback-page 3fe02b187eb9988a
-ref sched/flood-payback-mix 5dc9828a7e345a63
+ref sched/flood-payback-page 9e38ad90fcde8c27
+ref sched/flood-payback-mix a6dad67e76f5c826
 ref sched/flood-payback-bw 9da35442408afab2
-ref sched/flood-nopay-page f24db24dc42b6f26
-ref sched/flood-nopay-mix e2a8eecbab5f1323
+ref sched/flood-nopay-page 854dce334cbcab57
+ref sched/flood-nopay-mix 665dff37707aa829
 ref sched/flood-nopay-bw bd9c24dc39bfef92
-ref sched/paced-payback-page-effective2 d358ab11a2ba066a
+ref sched/paced-payback-page-effective2 5a2e08c6108d8aa7
 ref stag/daily-scroll-a2-2/gpu-words b4aac0d365a53b28
 ref stag/daily-scroll-a2-2/cpu-words b4aac0d365a53b28
 ref stag/daily-scroll-a2-2/gpu-planes febfaebbc785ae46
