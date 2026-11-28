@@ -143,7 +143,7 @@ int main(int argc, char **argv)
             memset(scr, 255, (size_t)EPD_W * EPD_H);
             epd_submit(&E[k], all, EPD_GC16, 1);
             drain(&E[k]);
-            memset(E[k].dc, 0, sizeof E[k].dc);
+            memset(E[k].dc, 0, EPD_NPX * sizeof *E[k].dc);
         }
     }
 
@@ -185,7 +185,7 @@ int main(int argc, char **argv)
             { double m; long o; epd_op_stats(&E[k], 3, &m, &o); end_sf[k] += m; end_over[k] += o; }
             epd_submit(&E[k], all, EPD_GC16, 1); flash[k] += drain(&E[k]);
         }
-        for (int k = 1; k < NE; k++) if (memcmp(E[0].level, E[k].level, sizeof E[0].level)) lev_same = 0;
+        for (int k = 1; k < NE; k++) if (memcmp(E[0].level, E[k].level, EPD_NPX * sizeof *E[0].level)) lev_same = 0;
         if (rand() % 3 == 0) dir = -dir;
     }
     static const char *const nm[NE] = { "off", "v1", "v2 6/2", "v3 nonblock", "v4 heal", "v5 model+heal", "v6 panel", "v7 preempt", "v8 panel+dc", "v9 snap" };
@@ -239,7 +239,7 @@ int main(int argc, char **argv)
             memset(scr, 255, (size_t)EPD_W * EPD_H);
             epd_submit(&P[k], all, EPD_GC16, 1);
             drain(&P[k]);
-            memset(P[k].dc, 0, sizeof P[k].dc);
+            memset(P[k].dc, 0, EPD_NPX * sizeof *P[k].dc);
         }
         epd_set_snap(&P[1], 1);
         double sf[2] = { 0 };
@@ -291,7 +291,7 @@ int main(int argc, char **argv)
             memset(scr, 255, (size_t)EPD_W * EPD_H);
             epd_submit(&Q[k], all, EPD_GC16, 1);
             drain(&Q[k]);
-            memset(Q[k].dc, 0, sizeof Q[k].dc);
+            memset(Q[k].dc, 0, EPD_NPX * sizeof *Q[k].dc);
             epd_set_matched(&Q[k], 0);      /* (an A2/2 that nothing lengthens: as a fast fling's) */
             memset(scr, 0, (size_t)EPD_W * EPD_H);
             epd_submit(&Q[k], px, EPD_MODE_A2LEN(EPD_A2, 2), 0);
