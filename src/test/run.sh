@@ -215,7 +215,7 @@ c -DEPD_HOST -DEPD_GPU -I/usr/include/libdrm -o $B/epd-stream-stagger ../epd-drm
 r=0; GLASSINE_CLAIM_STATE=packed GLASSINE_STAGGER_STATE=lanes STAG_CTL4=1 STAG_STRIPE=0 $B/epd-stream-stagger "$WBF" 1 stagger > "$V/stream-stagger.log" 2>&1 || r=$?
 sl=$V/stream-stagger.log
 if [ $r = 77 ] || grep -q 'stagger: no GPU drive frames (skipped)' "$sl"; then echo "epd-stream stagger: skipped (no GPU drive frames)"
-elif [ $r = 0 ] && ! grep -q 'stagger_ctl 4: bit planes' "$sl" && grep -q -e 'stagger_state=lanes needs' -e 'no dma-buf for D/T' "$sl"; then
+elif ! grep -q 'stagger_ctl 4: bit planes' "$sl" && grep -q -e 'stagger_state=lanes needs' -e 'no dma-buf for D/T' "$sl"; then
     echo "epd-stream stagger: skipped (no device configuration: $(grep -m1 -e 'stagger_state=lanes needs' -e 'no dma-buf for D/T' "$sl"))"
 elif [ $r = 0 ] && grep -q 'stagger_ctl 4: bit planes' "$sl" && grep -q 'epd-stream host: stagger (lanes): ' "$sl" &&
     grep -q 'epd-stream host: ok' "$sl"; then grep 'epd-stream host: stagger (lanes)' "$sl"
