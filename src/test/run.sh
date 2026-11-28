@@ -109,6 +109,8 @@ c -o $B/epd-stagger-test ../epd-engine.c ../epd-stagger.c epd-stagger-test.c -lp
 $B/epd-stagger-test "$WBF" > "$V/stagger-cpu.log" && tail -1 "$V/stagger-cpu.log" || { tail -20 "$V/stagger-cpu.log"; false; }
 c -o $B/epd-handover-test ../epd-engine.c ../epd-stagger.c epd-handover-test.c
 $B/epd-handover-test "$WBF" > "$V/handover.log" && tail -1 "$V/handover.log" || { tail -20 "$V/handover.log"; false; }
+c -o $B/epd-line-test ../epd-engine.c ../epd-stagger.c epd-line-test.c
+$B/epd-line-test "$WBF" > "$V/line.log" && tail -1 "$V/line.log" || { tail -20 "$V/line.log"; false; }
 c -o $B/epd-jit-test epd-jit-test.c
 $B/epd-jit-test
 

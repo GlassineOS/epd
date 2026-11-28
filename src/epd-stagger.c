@@ -449,6 +449,284 @@ void epd_stag_lane_mirror(epd_stag *s, const epd_engine *e, epd_rect r)
     }
 }
 
+/* ---- the line map L (epd-stagger.h) ---- */
+int epd_lines_init(epd_lines *L)
+{
+    memset(L, 0, sizeof *L);
+    L->l = calloc(EPD_LN_N, 1);
+    return L->l ? 0 : -1;
+}
+
+void epd_lines_free(epd_lines *L)
+{
+    free(L->l);
+    memset(L, 0, sizeof *L);
+}
+
+void epd_lines_reset(epd_lines *L)
+{
+    if (L->l) memset(L->l, 0, EPD_LN_N);
+    memset(&L->c, 0, sizeof L->c);
+}
+
+/* the lines of r (16-px aligned, clipped): [*l0, *l1) */
+static int ln_cols(epd_rect r, int *l0, int *l1)
+{
+    r = clip(r);
+    if (r.w <= 0 || r.h <= 0) return 0;
+    *l0 = r.x / EPD_LN_PX;
+    *l1 = (r.x + r.w + EPD_LN_PX - 1) / EPD_LN_PX;
+    return 1;
+}
+
+static inline void ln_owe(epd_ln_part *o, int x, int y)
+{
+    if (!o->owed) { o->ob[0] = x; o->ob[2] = x + 1; o->ob[1] = y; o->ob[3] = y + 1; }
+    else {
+        if (x < o->ob[0]) o->ob[0] = x;
+        if (x + 1 > o->ob[2]) o->ob[2] = x + 1;
+        if (y < o->ob[1]) o->ob[1] = y;
+        if (y + 1 > o->ob[3]) o->ob[3] = y + 1;
+    }
+    o->owed++;
+}
+
+static inline void ln_rows(int *a, int *b, int y)
+{
+    if (y < *a) *a = y;
+    if (y + 1 > *b) *b = y + 1;
+}
+
+/* the level the plane's byte asks for (the claim's levels_of: (g >> 4) << 1) */
+static inline unsigned ln_lev(uint8_t g) { return (unsigned)(g & 0xF0) >> 3; }
+
+void epd_line_place(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_rect pr, int y0, int y1, int mark, int wopen, int dall, int chk,
+                    epd_ln_part *o)
+{
+    epd_pk *k = e->pk;
+    memset(o, 0, sizeof *o);
+    o->dy0 = o->ty0 = EPD_H;
+    int l0, l1;
+    if (!ln_cols(pr, &l0, &l1)) return;
+    if (y0 < pr.y) y0 = pr.y;
+    if (y1 > pr.y + pr.h) y1 = pr.y + pr.h;
+    for (int y = y0; y < y1; y++) {
+        uint8_t *lr = L->l + (size_t)y * EPD_LN_W;
+        size_t q = (size_t)y * EPD_PK_S;
+        const uint8_t *gr = g + (size_t)y * gs;
+        if (dall) ln_rows(&o->dy0, &o->dy1, y);
+        for (int lx = l0; lx < l1; lx++) {
+            unsigned b = lr[lx], st = b & EPD_LN_STATE;
+            if (!mark && !(b & EPD_LN_WANT)) continue;
+            int x0 = lx * EPD_LN_PX;
+            uint8_t *t = k->T + q + x0;
+            const uint8_t *gp = gr + x0;
+            if (st == EPD_LN_EVICTING) {        /* (not the CPU's yet: placed after its takeover) */
+                epd_ln_put(&o->d, y, lr + lx, b | EPD_LN_WANT);
+                o->waiting++;
+                continue;
+            }
+            if (st == EPD_LN_ARMED) {           /* the target write: black/white where it differs, greys owed */
+                int ch = 0;
+                for (int i = 0; i < EPD_LN_PX; i++) {
+                    unsigned gl = ln_lev(gp[i]), old = t[i] & 31u;
+                    if (gl == old) continue;
+                    if (gl == 0 || gl == 30) { t[i] = (uint8_t)(gl | EPD_PK_ARM); ch = 1; }
+                    else ln_owe(o, x0 + i, y);
+                }
+                if (chk) {
+                    const uint16_t *w = k->W + q + x0;
+                    for (int i = 0; i < EPD_LN_PX; i++) o->finarmed += w[i] == EPD_PK_FIN;
+                }
+                if (ch) { ln_rows(&o->ty0, &o->ty1, y); o->targeted++; }
+                epd_ln_put(&o->d, y, lr + lx, ch ? (b & ~(EPD_LN_WANT | 0xF8u)) : (b & ~EPD_LN_WANT));
+                continue;
+            }
+            /* PARKED: place */
+            uint16_t *w = k->W + q + x0;
+            uint32_t *d = k->D + q + x0;
+            int busy = 0, fin = 0, fit = 0, owe = 0, grey = 0, ev = 0;
+            for (int i = 0; i < EPD_LN_PX; i++) {
+                busy |= w[i] != EPD_PK_IDLE && w[i] != EPD_PK_FIN;
+                fin |= w[i] == EPD_PK_FIN;
+                ev |= t[i] & EPD_PK_EVICT;
+            }
+            if (ev) {                           /* (in an evict's box, its words not acked yet: an arm would clear the request, the word never acks; placed after the takeover) */
+                epd_ln_put(&o->d, y, lr + lx, b | EPD_LN_WANT);
+                o->waiting++;
+                continue;
+            }
+            if (busy) {                         /* (a LUT update runs here: it finishes first, I5) */
+                epd_ln_put(&o->d, y, lr + lx, b | EPD_LN_WANT);
+                o->busy++;
+                continue;
+            }
+            for (int i = 0; i < EPD_LN_PX; i++) {
+                unsigned gl = ln_lev(gp[i]), lv = (unsigned)epd_pk_lev(d[i], w[i], t[i]);
+                int bw = gl == 0 || gl == 30;
+                fit |= bw && gl != lv;
+                if (!bw && gl != lv) { ln_owe(o, x0 + i, y); owe = 1; }
+                grey |= !bw && gl == lv;
+            }
+            if (!fit && !owe) {                 /* (nothing differs: done) */
+                if (b & EPD_LN_WANT) epd_ln_put(&o->d, y, lr + lx, b & ~EPD_LN_WANT);
+                continue;
+            }
+            if (owe || grey) {                  /* (I9: no lane may hold a grey; owed ones go to the GC16, the line waits) */
+                epd_ln_put(&o->d, y, lr + lx, b | EPD_LN_WANT);
+                o->waiting++;
+                continue;
+            }
+            if (fin) {
+                if (!wopen) { epd_pk_w_rows(e, y, y + 1); wopen = -1; }
+                else if (wopen < 0) epd_pk_w_rows(e, y, y + 1);
+                resolve_line(d, w, t);
+                o->wrote_w = 1;
+            }
+            for (int i = 0; i < EPD_LN_PX; i++) t[i] = (uint8_t)(ln_lev(gp[i]) | EPD_PK_ARM);
+            epd_ln_put(&o->d, y, lr + lx, EPD_LN_ARMED);           /* (WANT cleared, age 0) */
+            ln_rows(&o->dy0, &o->dy1, y);
+            ln_rows(&o->ty0, &o->ty1, y);
+            o->armed++;
+        }
+    }
+}
+
+epd_rect epd_line_mark(epd_lines *L, epd_rect r)
+{
+    r = epd_stag_lane_pad(r);
+    int l0, l1;
+    if (!ln_cols(r, &l0, &l1)) return r;
+    for (int y = r.y; y < r.y + r.h; y++) {
+        uint8_t *lr = L->l + (size_t)y * EPD_LN_W;
+        for (int lx = l0; lx < l1; lx++)
+            if (!(lr[lx] & EPD_LN_WANT)) epd_ln_put(&L->c, y, lr + lx, lr[lx] | EPD_LN_WANT);
+    }
+    return r;
+}
+
+epd_rect epd_line_evict(epd_engine *e, epd_lines *L, epd_rect r, const uint8_t *ack, epd_ln_count *c)
+{
+    r = epd_stag_lane_evict(e, r, ack);
+    int l0, l1;
+    if (!ln_cols(r, &l0, &l1)) return r;
+    for (int y = r.y; y < r.y + r.h; y++) {
+        uint8_t *lr = L->l + (size_t)y * EPD_LN_W;
+        for (int lx = l0; lx < l1; lx++)
+            if ((lr[lx] & EPD_LN_STATE) == EPD_LN_ARMED) epd_ln_put(c, y, lr + lx, (lr[lx] & ~EPD_LN_STATE) | EPD_LN_EVICTING);
+    }
+    return r;
+}
+
+long epd_line_takeover(epd_engine *e, epd_lines *L, epd_rect r, epd_ln_count *c)
+{
+    epd_pk *k = e->pk;
+    long nw = 0;
+    r = epd_stag_lane_pad(r);
+    int l0, l1;
+    if (!ln_cols(r, &l0, &l1)) return 0;
+    for (int y = r.y; y < r.y + r.h; y++) {
+        uint8_t *lr = L->l + (size_t)y * EPD_LN_W;
+        size_t q = (size_t)y * EPD_PK_S;
+        for (int lx = l0; lx < l1; lx++) {
+            unsigned b = lr[lx], st = b & EPD_LN_STATE;
+            uint8_t *t = k->T + q + lx * EPD_LN_PX;
+            if (st != EPD_LN_ARMED && st != EPD_LN_EVICTING) {
+                for (int i = 0; i < EPD_LN_PX; i++) t[i] &= 31;
+                continue;
+            }
+            const uint32_t *d = k->D + q + lx * EPD_LN_PX;
+            unsigned un = 0;
+            for (int i = 0; i < EPD_LN_PX; i++) {
+                unsigned dl = d[i] & 31u;
+                un |= (t[i] & 31u) ^ dl;
+                t[i] = (uint8_t)dl;
+            }
+            unsigned v = (b & ~EPD_LN_STATE) | (un ? EPD_LN_WANT : 0) | EPD_LN_PARKED;    /* (the age kept: quiet counts from the last change) */
+            nw += un && !(b & EPD_LN_WANT);
+            epd_ln_put(c, y, lr + lx, v);
+        }
+    }
+    return nw;
+}
+
+void epd_line_touch(epd_lines *L, epd_rect r)
+{
+    r = epd_stag_lane_pad(r);
+    int l0, l1;
+    if (!ln_cols(r, &l0, &l1)) return;
+    for (int y = r.y; y < r.y + r.h; y++) {
+        uint8_t *lr = L->l + (size_t)y * EPD_LN_W;
+        for (int lx = l0; lx < l1; lx++) lr[lx] &= (uint8_t)~0xF8u;     /* (the age only: no counter changes) */
+    }
+}
+
+long epd_line_lost(epd_engine *e, epd_lines *L)
+{
+    epd_pk *k = e->pk;
+    long n = 0;
+    for (int bd = 0; bd < EPD_LN_NB; bd++) {
+        if (!L->c.armed[bd] && !L->c.evicting[bd]) continue;
+        int ye = (bd + 1) * EPD_LN_BAND < EPD_H ? (bd + 1) * EPD_LN_BAND : EPD_H;
+        for (int y = bd * EPD_LN_BAND; y < ye; y++) {
+            const uint8_t *lr = L->l + (size_t)y * EPD_LN_W;
+            for (int lx = 0; lx < EPD_LN_W; lx++) {
+                unsigned st = lr[lx] & EPD_LN_STATE;
+                if (st != EPD_LN_ARMED && st != EPD_LN_EVICTING) continue;
+                n++;
+                for (int i = 0; i < EPD_LN_PX; i++) {
+                    size_t px = (size_t)y * EPD_W + (size_t)lx * EPD_LN_PX + (size_t)i;
+                    int tg = k->T[epd_pk_at(px)] & 31;
+                    epd_px_put(e, px, EPD_F_LEVEL | EPD_F_TARGET | EPD_F_STALE, tg, tg, 0, 0, 0, 1);
+                }
+            }
+        }
+    }
+    for (size_t q = 0; q < (size_t)EPD_PK_S * EPD_H; q++) k->T[q] &= 31;
+    epd_lines_reset(L);
+    return n;
+}
+
+int epd_line_want_take(epd_lines *L, epd_rect *out)
+{
+    int n = 0;
+    for (int bd = 0; bd < EPD_LN_NB; bd++) {
+        if (!L->c.want[bd]) continue;
+        int ye = (bd + 1) * EPD_LN_BAND < EPD_H ? (bd + 1) * EPD_LN_BAND : EPD_H, x0 = EPD_LN_W, x1 = 0, ya = EPD_H, yb = 0;
+        for (int y = bd * EPD_LN_BAND; y < ye; y++) {
+            uint8_t *lr = L->l + (size_t)y * EPD_LN_W;
+            for (int lx = 0; lx < EPD_LN_W; lx++) {
+                if (!(lr[lx] & EPD_LN_WANT)) continue;
+                if (lx < x0) x0 = lx;
+                if (lx + 1 > x1) x1 = lx + 1;
+                ln_rows(&ya, &yb, y);
+                epd_ln_put(&L->c, y, lr + lx, lr[lx] & ~EPD_LN_WANT);
+            }
+        }
+        if (x1 > x0) out[n++] = (epd_rect){ x0 * EPD_LN_PX, ya, (x1 - x0) * EPD_LN_PX, yb - ya };
+    }
+    return n;
+}
+
+void epd_lines_tick(epd_lines *L)
+{
+    for (size_t i = 0; i < EPD_LN_N; i++)
+        if (EPD_LN_AGE(L->l[i]) < EPD_LN_AGEMAX) L->l[i] = (uint8_t)(L->l[i] + 8u);
+}
+
+int epd_line_any(const epd_lines *L, epd_rect pr, unsigned st, int want)
+{
+    int l0, l1;
+    pr = clip(pr);
+    if (!ln_cols(pr, &l0, &l1)) return 0;
+    for (int y = pr.y; y < pr.y + pr.h; y++) {
+        const uint8_t *lr = L->l + (size_t)y * EPD_LN_W;
+        for (int lx = l0; lx < l1; lx++)
+            if ((lr[lx] & EPD_LN_STATE) == st && (!want || (lr[lx] & EPD_LN_WANT))) return 1;
+    }
+    return 0;
+}
+
 long epd_stag_active(const epd_stag *s)
 {
     long n = 0;
