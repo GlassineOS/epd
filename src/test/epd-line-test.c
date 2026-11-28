@@ -498,7 +498,7 @@ static void part1(int steps)
 {
     static uint8_t Tr[(size_t)EPD_PK_S * EPD_H];
     static uint16_t Wr[(size_t)EPD_PK_S * EPD_H];
-    static uint32_t Dr[(size_t)EPD_PK_S * (EPD_H + EPD_PK_DPAD)];
+    static uint32_t Dr[(size_t)EPD_PK_S * EPD_H];
     static uint8_t ld[EPD_NPX];
     long nd = 0, nt = 0, nl = 0, nc = 0, narm = 0, nskip = 0;
     reset_page(1);                              /* (standing greys among the black/white: a line holding one arms like any other) */
