@@ -628,6 +628,47 @@ static int host_suite(const char *wbf)
         epd_claim_bands = nb0;
     }
 
+    /* unclaimed (I10, glassine-epdd-desktop's grab waits on it): a DU behind a
+     * running GC16 is unclaimed over its rect (not beside it) until the
+     * GC16 ends and it claims; both paths. Then the popup pair the way the
+     * daemon does it: the dither, its DU, the wait, the greys, their GC16 */
+    for (int ib = 0; ib < 2; ib++) {
+        s = hopen(wbf, ib);
+        epd_rect card = { 400, 300, 600, 400 }, beside = { 1200, 300, 300, 300 };
+        blocker(s, card);
+        hfill(card, 0);
+        epd_stream_submit(s, card, EPD_DU, 0);
+        int u0 = epd_stream_unclaimed(s, card), ub = epd_stream_unclaimed(s, beside), ui = epd_stream_unclaimed(s, (epd_rect){ 500, 400, 10, 10 });
+        double t0 = hnow();
+        while (epd_stream_unclaimed(s, card) && hnow() - t0 < 5) usleep(500);
+        double tw = hnow() - t0;
+        CHECK(u0 && ui && !ub, "unclaimed(%s): over the DU %d, inside it %d, beside it %d (want 1 1 0)", ib ? "inbox" : "lock", u0, ui, ub);
+        CHECK(tw < 5, "unclaimed(%s): the DU never claimed", ib ? "inbox" : "lock");
+        epd_stream_wait_idle(s);
+        CHECK(!epd_stream_unclaimed(s, card), "unclaimed(%s): idle, still unclaimed", ib ? "inbox" : "lock");
+        for (int y = card.y; y < card.y + card.h; y++)
+            for (int x = card.x; x < card.x + card.w; x++) grey[(size_t)y * EPD_W + x] = (x ^ y) & 3 ? 0xff : 0;
+        epd_stream_submit(s, card, EPD_DU, 0);
+        t0 = hnow();
+        while (epd_stream_unclaimed(s, card) && hnow() - t0 < 5) usleep(500);
+        for (int y = card.y; y < card.y + card.h; y++)
+            for (int x = card.x; x < card.x + card.w; x++) grey[(size_t)y * EPD_W + x] = (uint8_t)((x - card.x) / 40 * 17);
+        epd_stream_submit(s, card, EPD_GC16, 0);
+        epd_stream_wait_idle(s);
+        static int16_t dc[EPD_W * EPD_H];
+        static uint8_t lv[EPD_W * EPD_H];
+        int r;
+        epd_stream_dc_map(s, dc, lv, NULL, &r);
+        long nd = 0;
+        for (size_t i = 0; i < sizeof lv; i++) nd += lv[i] != (grey[i] & 0xF0) >> 3;
+        CHECK(nd == 0, "unclaimed(%s): the popup pair drained, %ld pixels not the plane's", ib ? "inbox" : "lock", nd);
+        fprintf(stderr, "epd-stream host: unclaimed (%s): the DU behind a GC16 claimed after %.0f ms\n", ib ? "inbox" : "lock", tw * 1e3);
+        memset(grey, 0xff, sizeof grey);
+        epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 0);
+        epd_stream_wait_idle(s);
+        epd_stream_close(s);
+    }
+
 #ifdef LIVE
     update_suite(wbf);
 #endif

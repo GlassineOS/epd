@@ -98,6 +98,10 @@ uint32_t epd_stream_submit(epd_stream *s, epd_rect r, int mode, int full);
 /* the last epd_stream_submit's parts in ms: the inbox's (or the lock's) wait, the engine's epd_submit */
 void epd_stream_last_submit(epd_stream *s, double *lock_ms, double *tgt_ms);
 int epd_stream_free_ms(epd_stream *s, epd_rect r);
+/* whether an update submitted over r has not claimed yet (its content, the
+ * content plane there, not read: a second content written over r now would
+ * be the one it shows). glassine-epdd-desktop's grab waits on it (I10) */
+int epd_stream_unclaimed(epd_stream *s, epd_rect r);
 /* the engine's DC record (epd_dc_stats): largest |net drive frames|, pixels beyond limit */
 void epd_stream_dc(epd_stream *s, int limit, int *max_abs, long *over);
 /* the DC record (panel order, EPD_W x EPD_H) and the levels, copied under the lock */

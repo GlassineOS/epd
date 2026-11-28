@@ -4175,21 +4175,106 @@ static void vlog(const char *fmt, ...)
     va_end(ap);
 }
 
-/* carry out the policy's decisions, in order */
+/* one of the policy's decisions; fr: a grab's own frame (paint_frame's), else
+ * the grab reads the source */
+static void act_one(Display *dpy, Window root, const action *a, const frame *fr)
+{
+    switch (a->kind) {
+    case A_SEND:     pthread_mutex_lock(&buf_mu); send(a->b, a->wf, a->mode, a->n); pthread_mutex_unlock(&buf_mu); break;
+    case A_GRAB:
+    case A_GRAB_ALL:
+        if (fr) { pthread_mutex_lock(&buf_mu); commit(fr, a->kind == A_GRAB_ALL, C_ALL); pthread_mutex_unlock(&buf_mu); }
+        else if (a->kind == A_GRAB) grab(dpy, root, a->b, 0, NULL);
+        else { boxlist ignore = {0}; grab(dpy, root, a->b, 1, &ignore); }
+        break;
+    case A_CUT:      pthread_mutex_lock(&buf_mu); set_cut(a->n); pthread_mutex_unlock(&buf_mu); break;
+    case A_BANNER:   boost_set(0);           /* suspend follows: no clocks held up */
+                     pthread_mutex_lock(&buf_mu);
+                     if (pill_px) pill_draw(); else sleep_banner(pol.W, pol.H);
+                     pthread_mutex_unlock(&buf_mu); break;
+    }
+}
+
+/* ---- one content per area in flight (I10) -----------------------------------
+ * The engine reads the content (shadow, its content plane) when an update
+ * claims, not when it is sent. A grab commits a second content (the exact
+ * greys) over an area: the popup paint (a dithered DU, the grab, a GC16) and
+ * the ink redraw. Done while the DU over that area has not claimed, the DU
+ * would show the greys' black and white only: the card's fast first paint
+ * gone. So a grab over an area with an unclaimed update waits for the claim
+ * (epd_stream_unclaimed), and so does the rest of the action list behind it
+ * (in order; later action lists queue behind it, and the main loop starts no
+ * burst meanwhile: the contents keep the order of the paints). A grab from
+ * paint_frame keeps a copy of its frame. Costs no panel time: the GC16 behind
+ * the grab could not start before the DU anyway. A paint_frame over a waiting
+ * grab, a full list or DFR_MAX_MS of waiting run the tail at once (as main
+ * did). Not covered: the pen thread's ink drawn into the area meanwhile is
+ * overwritten by the grab's commit (as on main, there within microseconds). */
+#define DFR_MAX_MS 2000
+static struct {
+    int on, i;
+    actions a;
+    frame fr[MAXACT];       /* (g: a grab's own frame, else NULL) */
+    int64_t t0;
+    unsigned long n, forced, ms_sum, ms_max;    /* "stats" */
+} dfr;
+
+static int is_grab(const action *a) { return a->kind == A_GRAB || a->kind == A_GRAB_ALL; }
+static int grab_busy(box b)
+{
+    if (!eng || box_empty(b)) return 0;
+    epd_rect r = { PW - b.y1, b.x0, b.y1 - b.y0, b.x1 - b.x0 };      /* portrait -> panel, as send */
+    return epd_stream_unclaimed(eng, r);
+}
+
+/* the waiting tail on: ms until it wants to look again, -1 = nothing waits */
+static int dfr_step(Display *dpy, Window root, int force)
+{
+    while (dfr.on && dfr.i < dfr.a.n) {
+        const action *a = &dfr.a.a[dfr.i];
+        int64_t w = now_ms() - dfr.t0;
+        if (!force && is_grab(a) && grab_busy(a->b)) {
+            if (w < DFR_MAX_MS) return 2;
+            dfr.forced++;
+            fprintf(stderr, "glassine-epdd-desktop: a grab waited %lld ms for the engine's claim: run now\n", (long long)w);
+        }
+        frame *f = dfr.fr[dfr.i].g ? &dfr.fr[dfr.i] : NULL;
+        if (is_grab(a)) {
+            dfr.ms_sum += (unsigned long)w;
+            if ((unsigned long)w > dfr.ms_max) dfr.ms_max = (unsigned long)w;
+            vlog("grab %d,%d-%d,%d after the claim: %lld ms\n", a->b.x0, a->b.y0, a->b.x1, a->b.y1, (long long)w);
+        }
+        dfr.i++;
+        act_one(dpy, root, a, f);
+        if (f) { free(f->g); f->g = NULL; }
+    }
+    dfr.on = 0; dfr.i = dfr.a.n = 0;
+    return -1;
+}
+
+/* a to the tail (fr: copied); a full tail runs first */
+static void dfr_add(Display *dpy, Window root, const action *a, const frame *fr)
+{
+    if (dfr.on && dfr.a.n == MAXACT) dfr_step(dpy, root, 1);
+    if (!dfr.on) { dfr.on = 1; dfr.i = dfr.a.n = 0; dfr.t0 = now_ms(); dfr.n++; }
+    frame c = {0};
+    if (fr) {
+        size_t n = (size_t)(fr->b.x1 - fr->b.x0) * fr->s;
+        c = *fr;
+        if (!(c.g = malloc(n))) { dfr_step(dpy, root, 1); act_one(dpy, root, a, fr); return; }
+        memcpy(c.g, fr->g, n);
+    }
+    dfr.fr[dfr.a.n] = c;
+    dfr.a.a[dfr.a.n++] = *a;
+}
+
+/* carry out the policy's decisions, in order (a grab over an unclaimed update: see dfr) */
 static void run_actions(Display *dpy, Window root, const actions *o)
 {
     for (int i = 0; i < o->n; i++) {
         const action *a = &o->a[i];
-        switch (a->kind) {
-        case A_SEND:     pthread_mutex_lock(&buf_mu); send(a->b, a->wf, a->mode, a->n); pthread_mutex_unlock(&buf_mu); break;
-        case A_GRAB:     grab(dpy, root, a->b, 0, NULL); break;
-        case A_GRAB_ALL: { boxlist ignore = {0}; grab(dpy, root, a->b, 1, &ignore); break; }
-        case A_CUT:      pthread_mutex_lock(&buf_mu); set_cut(a->n); pthread_mutex_unlock(&buf_mu); break;
-        case A_BANNER:   boost_set(0);           /* suspend follows: no clocks held up */
-                         pthread_mutex_lock(&buf_mu);
-                         if (pill_px) pill_draw(); else sleep_banner(pol.W, pol.H);
-                         pthread_mutex_unlock(&buf_mu); break;
-        }
+        if (dfr.on || (is_grab(a) && grab_busy(a->b))) dfr_add(dpy, root, a, NULL);
+        else act_one(dpy, root, a, NULL);
     }
 }
 
@@ -4302,6 +4387,8 @@ static void true_frames(Display *dpy, Window root, boxlist *pend, int64_t *first
  * confirms). Returns when the commit was done (timing). */
 static int64_t paint_frame(Display *dpy, Window root, const frame *fr, int popup, actions *out)
 {
+    for (int i = dfr.i; dfr.on && i < dfr.a.n; i++)     /* a newer content over a waiting grab: the grab first */
+        if (is_grab(&dfr.a.a[i]) && !box_empty(box_clip(dfr.a.a[i].b, fr->b))) { dfr.forced++; dfr_step(dpy, root, 1); }
     burst_in in = { .now = now_ms(), .pwin = fr->b, .pm = PM_AUTO };
     if (popup) {
         list_add(&in.ch, fr->b);
@@ -4321,15 +4408,9 @@ static int64_t paint_frame(Display *dpy, Window root, const frame *fr, int popup
     int64_t t_commit = now_ms();
     for (int i = 0; i < out->n; i++) {
         const action *a = &out->a[i];
-        if (a->kind == A_GRAB || a->kind == A_GRAB_ALL) {     /* the real greys: ours */
-            pthread_mutex_lock(&buf_mu);
-            commit(fr, a->kind == A_GRAB_ALL, C_ALL);
-            pthread_mutex_unlock(&buf_mu);
-        } else {
-            actions one = { .n = 1 };
-            one.a[0] = *a;
-            run_actions(dpy, root, &one);
-        }
+        if (is_grab(a) && (dfr.on || grab_busy(a->b))) dfr_add(dpy, root, a, fr);     /* the real greys: ours, after the claim */
+        else if (dfr.on) dfr_add(dpy, root, a, NULL);
+        else act_one(dpy, root, a, is_grab(a) ? fr : NULL);
     }
     out->n = 0;
     if (!imp_check.n) imp_check_at = now_ms() + IMP_CHECK_MS;
@@ -5176,6 +5257,11 @@ int main(int argc, char **argv)
                 memset(pol.lvl_n, 0, sizeof pol.lvl_n);
                 memset(&tm, 0, sizeof tm);
             }
+            if (strstr(cmd, "stats") && dfr.n) {
+                fprintf(stderr, "glassine-epdd-desktop: grabs after the claim (I10): %lu waits, %lu ms total, max %lu, %lu run early\n",
+                        dfr.n, dfr.ms_sum, dfr.ms_max, dfr.forced);
+                dfr.n = dfr.ms_sum = dfr.ms_max = dfr.forced = 0;
+            }
             if (strstr(cmd, "stats") && eng) {  /* since the last "stats"; then reset */
                 if (drive_prof == 1) epd_stream_prof_dump(eng, NULL);     /* (the summary + the frames ring as CSV) */
                 if (MP_ON) main_prof_print();
@@ -5547,7 +5633,8 @@ int main(int argc, char **argv)
         pol_engine(&pol, ew);
         if (wl_true.n && !inking && !held) true_frames(dpy, root, &pend, &first_dmg, t);
         double tps = MP_ON ? tsec() : 0;
-        int st = pol_step(&pol, t, inking, held ? 0 : pend.n, first_dmg, &out);
+        int dfr_t = dfr_step(dpy, root, 0);            /* (a grab waiting for a claim: no step until it ran) */
+        int st = dfr_t >= 0 ? STEP_NONE : pol_step(&pol, t, inking, held ? 0 : pend.n, first_dmg, &out);
         double tpe = MP_ON ? tsec() : 0;
         run_actions(dpy, root, &out);
         out.n = 0;
@@ -5725,6 +5812,7 @@ int main(int argc, char **argv)
         int stt = settle_timeout(now_ms());
         if (stt >= 0 && stt < timeout) timeout = stt;
         if (ptr_t >= 0 && ptr_t < timeout) timeout = ptr_t;
+        if (dfr.on && timeout > 2) timeout = 2;
         if (wl && wl_ahead && pol.state == S_RUN && epd_wl_pending(wl)) {
             int64_t dt = wl_done_at + wl_ahead_ms - now_ms(), due = ahead_due(&pend);
             if (due > dt) dt = due;

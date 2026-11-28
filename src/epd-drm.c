@@ -219,6 +219,11 @@ struct eng_view {
     int est[2][16];             /* [full][base mode]: a pending's frames (A2 with a length: the length) */
     int stag_on;                /* STG_ON: a new target every frame, nothing to wait for */
     int hz;
+    /* the updates that have not claimed (their content not read yet, I10):
+     * every pending (kept ones too: their rest reads at its start) and the
+     * stagger's held rects (read when it enters) */
+    epd_rect unc[EPD_MAX_PENDING + STG_HOLD];
+    int nunc;
 };
 
 struct epd_stream {
@@ -3347,9 +3352,12 @@ static void view_publish(epd_stream *s)
     }
     for (int f = 0; f < 2; f++)
         for (int m = 0; m < 16; m++) v->est[f][m] = epd_pend_frames_est(e, m, f);
+    v->nunc = 0;
+    for (int i = 0; i < e->npend; i++) v->unc[v->nunc++] = e->pend[i].r;
     v->stag_on = 0;
 #ifdef EPD_GPU
     v->stag_on = s->stg.state == STG_ON;
+    for (int k = 0; k < s->stg.nhr; k++) v->unc[v->nunc++] = s->stg.hr[k];
 #endif
     v->hz = s->mode.vrefresh ? s->mode.vrefresh : 85;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -4174,6 +4182,34 @@ int epd_stream_free_ms(epd_stream *s, epd_rect r)
     int hz = s->mode.vrefresh ? s->mode.vrefresh : 85;
     pthread_mutex_unlock(&s->mu);
     return (n * 1000 + hz - 1) / hz;
+}
+
+int epd_stream_unclaimed(epd_stream *s, epd_rect r)
+{
+    if (!rect_clip(&r)) return 0;
+    if (epd_stream_inbox) {
+        static __thread struct eng_view v;
+        struct inmsg in[INBOX_N];
+        pthread_mutex_lock(&s->imu);           /* the ring first, then the view (see inbox_drain) */
+        int nin = s->icount;
+        for (int i = 0; i < nin; i++) in[i] = s->in[(s->ihead + i) % INBOX_N];
+        pthread_mutex_unlock(&s->imu);
+        view_read(s, &v);
+        for (int i = 0; i < nin; i++) {
+            epd_rect q = in[i].r;
+            if (in[i].kind == IN_SUBMIT && rect_clip(&q) && rects_overlap(q, r)) return 1;
+        }
+        for (int i = 0; i < v.nunc; i++) if (rects_overlap(v.unc[i], r)) return 1;
+        return 0;
+    }
+    int n = 0;
+    pthread_mutex_lock(&s->mu);
+    for (int i = 0; i < s->e.npend && !n; i++) n = rects_overlap(s->e.pend[i].r, r);
+#ifdef EPD_GPU
+    for (int k = 0; k < s->stg.nhr && !n; k++) n = rects_overlap(s->stg.hr[k], r);
+#endif
+    pthread_mutex_unlock(&s->mu);
+    return n;
 }
 
 void epd_stream_assume(epd_stream *s, int level5)
