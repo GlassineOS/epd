@@ -222,6 +222,9 @@ echo "unified-ref: $(( $(date +%s) - rt0 )) s"
 if [ $have_gl = 0 ]; then echo "GPU tests: skipped (no EGL/gbm)"; exit 0; fi
 c -DEPD_GPU -I/usr/include/libdrm -o $B/epd-pack-test ../epd-gpu.c ../epd-engine.c ../epd-stagger.c epd-pack-test.c -lEGL -lpthread
 GLASSINE_CLAIM_STATE=arrays $B/epd-pack-test || [ $? = 77 ]   # (packs from the arrays)
+# the GPU drive frames against the CPU engine, word for word (epd-gpu.c needs epd-stagger.c)
+c -DEPD_GPU -I/usr/include/libdrm -o $B/epd-gpu-test ../epd-gpu.c ../epd-engine.c ../epd-stagger.c epd-gpu-test.c -lEGL -lpthread
+$B/epd-gpu-test "$WBF" > "$V/gpu.log" && tail -1 "$V/gpu.log" || skip77 "$V/gpu.log"
 c -DEPD_GPU -I/usr/include/libdrm -o $B/epd-stagger-gpu ../epd-gpu.c ../epd-engine.c ../epd-stagger.c epd-stagger-test.c -lEGL -lpthread
 $B/epd-stagger-gpu "$WBF" 120 > "$V/stagger.log" && tail -2 "$V/stagger.log" || skip77 "$V/stagger.log"
 # the stream's stagger in the device configuration (lanes, ctl 4, the blue noise, pay=panel) on the
