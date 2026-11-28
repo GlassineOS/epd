@@ -2616,14 +2616,50 @@ static void stag_warm(epd_stream *s)
     if (epd_stream_verbose) fprintf(stderr, "epd: stagger warm: %ld finished pixels resolved (%.2f ms)\n", n, (now() - t0) * 1e3);
 }
 
+/* updates that land on a run's armed lines (design 4.3, the interim form
+ * inside the run machine): a black/white partial (DU, A2, A2_OR_DU uncut;
+ * a popup's dithered card, a pen piece) rides the lanes; an exact one
+ * (GC16, GL16, DU4) waits in the engine for the run's end */
+static int stag_bw_partial(int mode, int full)
+{
+    int b = EPD_MODE_BASE(mode);
+    return !full && (b == EPD_DU || b == EPD_A2 || b == EPD_A2_OR_DU);
+}
+static int stag_exact(int mode)
+{
+    int b = EPD_MODE_BASE(mode);
+    return b == EPD_GC16 || b == EPD_GL16 || b == EPD_DU4;
+}
+static int rects_overlap(epd_rect a, epd_rect b);
+/* r touches a line of the run (armed, or taken on the direct path and not
+ * placed yet) */
+static int stag_on_run(const epd_stream *s, epd_rect r)
+{
+    epd_rect pr = epd_stag_lane_pad(r);
+    return (s->stg.wbox.w > 0 && rects_overlap(s->stg.wbox, pr)) || epd_line_any(&s->stg.L, pr, EPD_LN_ARMED, 0);
+}
+
 /* under the lock (a submitter): a cut step over r into the stagger (its
  * id), or 0: the engine takes it. While armed (the
  * stagger waits for the engine to get idle) cut steps are held; anything
- * else gives them to the engine first. Anything else submitted while the
- * stagger runs ends it (the drain) */
+ * else gives them to the engine first. While the stagger runs: a black/white
+ * partial on its lines joins it, an exact update on its lines waits in the
+ * engine for its end (stag_advance), anything else ends it (the drain) */
 static uint32_t stag_take(epd_stream *s, epd_rect r, int mode, int full)
 {
     int cut = epd_stream_stagger && stag_cut(mode, full);
+    if (!cut && s->stg.state == STG_ON && stag_on_run(s, r)) {
+        if (stag_bw_partial(mode, full)) {      /* (the run's own n and mode stay: its next cut sets them) */
+            lane_take(s, r, lane_xpar_on());
+            s->stg.quiet = 0;
+            s->st.stag_joined++;
+            return stag_id(s);
+        }
+        if (stag_exact(mode)) {
+            s->st.stag_exact_wait++;
+            return 0;                           /* (the engine queues it; nothing is scheduled during a run) */
+        }
+    }
     if (!cut) {
         if (s->stg.arm) stag_hold_flush(s);
         if (s->stg.state == STG_ON) {
@@ -3143,6 +3179,17 @@ static int stag_frame(epd_stream *s, int nb)
 /* under the lock, the frame rendered: the stagger's frame count on; ON ->
  * DRAIN when the engine has something queued, the targets stopped changing
  * or the stream quits; a drain done -> the engine */
+/* a pending update that ends the run: any but an exact one on the run's
+ * lines (stag_take let it wait for the run's end; ldbox holds every line
+ * the run armed) */
+static int stag_pend_ends(const epd_stream *s)
+{
+    for (int i = 0; i < s->e.npend; i++) {
+        const epd_pend *p = &s->e.pend[i];
+        if (!stag_exact(p->mode) || !rects_overlap(p->r, s->stg.ldbox)) return 1;
+    }
+    return 0;
+}
 static void stag_advance(epd_stream *s)
 {
     stag_check_frame(s);
@@ -3157,9 +3204,10 @@ static void stag_advance(epd_stream *s)
         int linger = epd_stream_stag_linger * 85 / 1000;  /* (frames: 85 Hz) */
         if (bound < linger) bound = linger;
         if (s->stg.quiet > bound) s->st.stag_end_quiet++;
-        if (s->e.npend || s->quit || s->stg.quiet > bound || !epd_stream_stagger) {
+        int pend = stag_pend_ends(s);
+        if (pend || s->quit || s->stg.quiet > bound || !epd_stream_stagger) {
             s->stg.state = STG_DRAIN;
-            s->stg.drain_left = s->stg.p.ctl || s->e.npend || s->quit ? s->stg.nmax : 0;
+            s->stg.drain_left = s->stg.p.ctl || pend || s->quit ? s->stg.nmax : 0;
         }
     } else {                            /* the evict's acks (after this frame's fence); none after STG_ACK_MAX: taken over */
         if (s->stg.evd && (lane_acked(s) || ++s->stg.evf > STG_ACK_MAX)) {

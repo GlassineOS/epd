@@ -5500,11 +5500,11 @@ int main(int argc, char **argv)
                 memset(&dzr, 0, sizeof dzr);
                 if (es.stag_entries || es.stag_frames)
                     fprintf(stderr, "glassine-epdd-desktop: stagger: %llu runs (on avg %.1f max %.1f ms [cpu %.1f], off avg %.1f max %.1f ms), "
-                            "%llu cut steps taken (+%llu held, %llu given back), ended %llu quiet %llu other, %llu frames avg %.2f max %.2f ms (submit avg %.2f max %.2f)\n",
+                            "%llu cut steps taken (+%llu held, %llu given back, %llu updates joined, %llu exact ones waited for the end), ended %llu quiet %llu other, %llu frames avg %.2f max %.2f ms (submit avg %.2f max %.2f)\n",
                             (unsigned long long)es.stag_entries, AVG(stag_enter, stag_entries),
                             es.stag_entries ? es.stag_enter_cpu_ms_sum / es.stag_entries : 0, AVG(stag_exit, stag_exits),
                             (unsigned long long)es.stag_subs, (unsigned long long)es.stag_held, (unsigned long long)es.stag_flushed,
-                            (unsigned long long)es.stag_end_quiet, (unsigned long long)es.stag_end_other, (unsigned long long)es.stag_frames, AVG(stag, stag_frames), AVG(stag_sub, stag_frames));
+                            (unsigned long long)es.stag_joined, (unsigned long long)es.stag_exact_wait, (unsigned long long)es.stag_end_quiet, (unsigned long long)es.stag_end_other, (unsigned long long)es.stag_frames, AVG(stag, stag_frames), AVG(stag_sub, stag_frames));
                 if (es.stag_warms || es.stag_first)
                     fprintf(stderr, "glassine-epdd-desktop: stagger warm: %llu warms (avg %.2f max %.2f ms, %llu finished pixels resolved), %llu runs started by their first cut (stagger_entry=%s)\n",
                             (unsigned long long)es.stag_warms, AVG(stag_warm, stag_warms), (unsigned long long)es.stag_warm_px,

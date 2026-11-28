@@ -744,6 +744,37 @@ static int stagger_suite(const char *wbf)
         CHECK(sg.stag_lane_owed > so.stag_lane_owed, "stagger (greys): no lane pixel owed (the case not reached)");
         CHECK(ng == 0, "stagger (greys): drained, %ld pixels not the plane's", ng);
     }
+    {   /* updates on the run's lines (design 4.3): a DU of a dithered card
+         * mid-scroll joins the run, a GC16 of greys over the run's lines waits
+         * for its quiet end; neither ends it; drained = the plane */
+        epd_stats s0, s1;
+        epd_stream_stats(s, &s0);
+        scroll(s, 4, 1);
+        for (int y = 300; y < 500; y++)
+            for (int x = 200; x < 520; x++) grey[(size_t)y * EPD_W + x] = ((x ^ y) & 1) ? 0xff : 0;
+        epd_stream_submit(s, (epd_rect){ 200, 300, 320, 200 }, EPD_DU, 0);
+        usleep(30000);
+        for (int y = 700; y < 800; y++)
+            for (int x = 300; x < 500; x++) grey[(size_t)y * EPD_W + x] = 0x40 + ((x / 20) % 8) * 0x10;
+        epd_stream_submit(s, (epd_rect){ 300, 700, 200, 100 }, EPD_GC16, 0);
+        epd_stream_wait_idle(s);
+        usleep(300000);
+        epd_stream_wait_idle(s);
+        epd_stream_stats(s, &s1);
+        static int16_t dc1[EPD_W * EPD_H];
+        static uint8_t lv1[EPD_W * EPD_H];
+        int r1;
+        epd_stream_dc_map(s, dc1, lv1, NULL, &r1);
+        long ng = 0;
+        for (size_t i = 0; i < sizeof lv1; i++) ng += lv1[i] != (grey[i] & 0xF0) >> 3;
+        fprintf(stderr, "epd-stream host: stagger (on the run): %llu joined, %llu exact waited, runs ended quiet %llu other %llu; %ld pixels not the plane's\n",
+                (unsigned long long)(s1.stag_joined - s0.stag_joined), (unsigned long long)(s1.stag_exact_wait - s0.stag_exact_wait),
+                (unsigned long long)(s1.stag_end_quiet - s0.stag_end_quiet), (unsigned long long)(s1.stag_end_other - s0.stag_end_other), ng);
+        CHECK(s1.stag_joined > s0.stag_joined, "stagger (on the run): the DU did not join the run");
+        CHECK(s1.stag_exact_wait > s0.stag_exact_wait, "stagger (on the run): the GC16 did not wait for the run");
+        CHECK(s1.stag_end_other == s0.stag_end_other && s1.stag_end_quiet > s0.stag_end_quiet, "stagger (on the run): the run did not end quiet");
+        CHECK(ng == 0, "stagger (on the run): drained, %ld pixels not the plane's", ng);
+    }
     memset(grey, 0xff, sizeof grey);
     epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 0);
     epd_stream_wait_idle(s);

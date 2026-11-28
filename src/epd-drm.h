@@ -67,6 +67,9 @@ typedef struct {
      * busy, evicting), lines that took WANT at a takeover (a lane target not
      * reached), WANT boxes given to the engine at a run's end */
     uint64_t stag_lane_wait, stag_take_want, stag_want_boxes;
+    /* updates on the run's armed lines: black/white partials that joined the
+     * run (a popup's DU, a pen piece), exact ones that waited for its end */
+    uint64_t stag_joined, stag_exact_wait;
     uint64_t stag_lane_arms, stag_lane_ack_frames, stag_lane_ack_late, stag_lane_dskip, stag_lane_finarmed, stag_lane_par;
     /* ... run ends' evicts / takeovers on the pool, the evicts' time (ms) */
     uint64_t stag_lane_xpar, stag_evicts;
