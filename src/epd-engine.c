@@ -667,7 +667,7 @@ const uint8_t *epd_claim_tg(const epd_claim_plan *pl, int y, uint8_t *buf)
     return buf;
 }
 
-/* fit (I6, §3.3a of the design): a pixel whose plane level the claim's modes
+/* fit (I6): a pixel whose plane level the claim's modes
  * cannot show is not claimed. Its target in the row becomes the level it has
  * (idle) or the one it heads to (busy: left to its run); idle at another level
  * it is owed: into the band's box, driven by a partial GC16 later (epd_owe) */
