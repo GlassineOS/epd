@@ -47,6 +47,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <pthread.h>
 #include "../epd-drm.h"
 #include "../epd-adapter.h"
 
@@ -681,7 +682,9 @@ static int host_suite(const char *wbf)
  * with stagger=check: a scroll of cut A2/3 steps 30 ms apart, a GC16 popup in
  * the middle (a non-cut update: the run ends), more scroll, a white GC16.
  * Runs started and ended, arms taken, no check difference (frames, state,
- * self), no evict waited out, every pixel white at the end */
+ * self), no evict waited out, every pixel white at the end. One scroll with a
+ * writer thread changing the plane at full rate (the target phase writes T
+ * only in the window: the check stays 0 bad) */
 static void scroll(epd_stream *s, int n, int ph)
 {
     for (int i = 0; i < n; i++) {
@@ -694,6 +697,28 @@ static void scroll(epd_stream *s, int n, int ph)
         epd_stream_submit(s, (epd_rect){ 0, 60, EPD_W, 1300 }, EPD_MODE_A2LEN(EPD_A2, 3), 0);
         usleep(30000);
     }
+}
+
+/* the writer thread of the target phase's determinism (design 3.6): the
+ * content plane changed at full rate, no submit, while the run drives (the
+ * phase reads the plane without a lock; T is the one latch the GPU and the
+ * check's CPU twin both read, so the check stays 0 bad however the plane
+ * tears) */
+static volatile int g_wr_on;
+static unsigned long g_wr_n;
+static void *g_writer(void *a)
+{
+    (void)a;
+    unsigned k = 1;
+    while (__atomic_load_n(&g_wr_on, __ATOMIC_ACQUIRE)) {
+        for (int y = 60; y < 1360; y += 3)
+            for (int x = 0; x < EPD_W; x++) {
+                k = k * 1103515245u + 12345u;
+                __atomic_store_n(&grey[(size_t)y * EPD_W + x], (uint8_t)((k >> 16) % 5 == 0 ? 0x80 : (k >> 17) & 1 ? 0xff : 0), __ATOMIC_RELAXED);
+            }
+        g_wr_n++;
+    }
+    return NULL;
 }
 
 static int stagger_suite(const char *wbf)
@@ -806,6 +831,42 @@ static int stagger_suite(const char *wbf)
         CHECK(s1.stag_end_other > s0.stag_end_other, "stagger (ended early): no run ended by the update (the case not reached)");
         CHECK(s1.stag_take_want > s0.stag_take_want && s1.stag_want_boxes > s0.stag_want_boxes, "stagger (ended early): no WANT handed to the engine");
         CHECK(ng == 0, "stagger (ended early): drained, %ld pixels not the plane's", ng);
+    }
+    {   /* the target phase in the window (design 3.6, I8): a writer thread
+         * changes the plane at full rate during a scroll; the check (GPU
+         * against its CPU twin, both reading T) stays 0 bad. The writer owes
+         * I1: after it stops, one covering submit; drained = the plane */
+        epd_stats s0, s1;
+        epd_stream_stats(s, &s0);
+        pthread_t wt;
+        g_wr_n = 0;
+        __atomic_store_n(&g_wr_on, 1, __ATOMIC_RELEASE);
+        int wok = !pthread_create(&wt, NULL, g_writer, NULL);
+        scroll(s, 16, 5);
+        __atomic_store_n(&g_wr_on, 0, __ATOMIC_RELEASE);
+        if (wok) pthread_join(wt, NULL);
+        for (int y = 60; y < 1360; y++)
+            for (int x = 0; x < EPD_W; x++) grey[(size_t)y * EPD_W + x] = ((x / 7 + y / 9) & 1) ? 0xff : 0;
+        epd_stream_submit(s, (epd_rect){ 0, 60, EPD_W, 1300 }, EPD_MODE_A2LEN(EPD_A2, 3), 0);
+        epd_stream_wait_idle(s);
+        usleep(300000);
+        epd_stream_wait_idle(s);
+        epd_stream_stats(s, &s1);
+        static int16_t dc3[EPD_W * EPD_H];
+        static uint8_t lv3[EPD_W * EPD_H];
+        int r3;
+        epd_stream_dc_map(s, dc3, lv3, NULL, &r3);
+        long ng = 0;
+        for (size_t i = 0; i < sizeof lv3; i++) ng += lv3[i] != (grey[i] & 0xF0) >> 3;
+        fprintf(stderr, "epd-stream host: stagger (plane writer): %lu passes over the plane meanwhile, %llu steps, check %llu frames (%llu bad), "
+                "self %llu bad; %ld pixels not the plane's\n", g_wr_n, (unsigned long long)(s1.stag_subs - s0.stag_subs),
+                (unsigned long long)(s1.stag_chk_frames - s0.stag_chk_frames), (unsigned long long)(s1.stag_chk_frames_bad - s0.stag_chk_frames_bad),
+                (unsigned long long)(s1.stag_chk_self_bad - s0.stag_chk_self_bad), ng);
+        CHECK(wok && g_wr_n > 0, "stagger (plane writer): the writer did not run");
+        CHECK(s1.stag_subs > s0.stag_subs && s1.stag_chk_frames > s0.stag_chk_frames, "stagger (plane writer): no checked frames (the case not reached)");
+        CHECK(s1.stag_chk_frames_bad == s0.stag_chk_frames_bad && s1.stag_chk_state_bad == s0.stag_chk_state_bad &&
+              s1.stag_chk_self_bad == s0.stag_chk_self_bad, "stagger (plane writer): check differences");
+        CHECK(ng == 0, "stagger (plane writer): drained, %ld pixels not the plane's", ng);
     }
     memset(grey, 0xff, sizeof grey);
     epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 0);

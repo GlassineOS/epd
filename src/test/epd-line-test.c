@@ -43,11 +43,15 @@
  * - lost: the armed lines' levels = their T targets, stale; every line PARKED,
  *   WANT and the age kept; the WANT lines handed to the engine reach the
  *   plane.
+ * - banded == serial: a place in parts (the target phase's, on threads side
+ *   by side) gives the T, D, W, L and counters one part over the rect gives.
  * After every run's end, the engine drained: every pixel's level is the
  * plane's. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
+#include <pthread.h>
 #include "../epd-engine.h"
 #include "../epd-stagger.h"
 #include "../epd-bp4.h"
@@ -208,6 +212,74 @@ static void frame(void)
 }
 
 /* ---- the CPU's side as the stream does it ---- */
+/* the target phase's parts (epd-drm.c lane_place): np parts of pr's rows
+ * (epd_line_part_rows), on np threads side by side (threads) or one after
+ * the other; W's rows opened once first when the parts run side by side and a
+ * line may be armed (a part then never opens W itself) */
+#define NPART 4
+static struct { epd_rect pr; int mark, np, wopen; epd_ln_part *o; } PJ;
+static void part_run(int i)
+{
+    int y0, y1;
+    epd_line_part_rows(PJ.pr, i, PJ.np, &y0, &y1);
+    epd_line_place(&E, &L, G, EPD_W, PJ.pr, y0, y1, PJ.mark, PJ.wopen, 0, 1, &PJ.o[i]);
+}
+static void *part_thread(void *a) { part_run((int)(intptr_t)a); return NULL; }
+static void run_parts(epd_rect pr, int mark, int np, int threads, epd_ln_part *o)
+{
+    PJ.pr = pr; PJ.mark = mark; PJ.np = np; PJ.o = o;
+    PJ.wopen = np > 1 && epd_line_any(&L, pr, EPD_LN_PARKED, !mark);
+    if (PJ.wopen) epd_pk_w_rows(&E, pr.y, pr.y + pr.h);
+    pthread_t t[NPART];
+    int nt = 0;
+    for (int i = threads ? 1 : 0; i < np; i++)
+        if (!threads || pthread_create(&t[nt], NULL, part_thread, (void *)(intptr_t)i)) part_run(i);
+        else nt++;
+    if (threads) part_run(0);
+    for (int i = 0; i < nt; i++) pthread_join(t[i], NULL);
+}
+/* banded == serial (design step 4): from the same state, the phase's np
+ * parts on np threads and one part over all of pr give the same T, D, W
+ * (the whole panel), the same L and counters, and the same numbers of lines
+ * armed, targeted, left wanting, busy, and of pixels owed (the owed boxes are
+ * per part by design: each part's own tight box); the state left as the
+ * serial run left it, then the caller places again (banded) */
+static long n_band;
+static void band_check(epd_rect pr, int mark, int np, const char *what)
+{
+    const size_t nw = (size_t)EPD_PK_S * EPD_H;
+    static uint8_t T0[(size_t)EPD_PK_S * EPD_H], T1[(size_t)EPD_PK_S * EPD_H], L0b[EPD_LN_N], L1[EPD_LN_N];
+    static uint16_t W0[(size_t)EPD_PK_S * EPD_H], W1[(size_t)EPD_PK_S * EPD_H];
+    static uint32_t Db0[(size_t)EPD_PK_S * EPD_H], D1[(size_t)EPD_PK_S * EPD_H];
+    epd_ln_count c0 = L.c, c1;
+    memcpy(T0, E.pk->T, nw); memcpy(W0, E.pk->W, nw * 2); memcpy(Db0, E.pk->D, nw * 4); memcpy(L0b, L.l, EPD_LN_N);
+    epd_ln_part o[NPART];
+    long s[2][5] = { { 0 } };
+    run_parts(pr, mark, 1, 0, o);
+    epd_ln_count_add(&L.c, &o[0].d);
+    if (o[0].wrote_w) epd_pk_w_sync(&E);
+    s[0][0] = o[0].armed; s[0][1] = o[0].targeted; s[0][2] = o[0].waiting; s[0][3] = o[0].busy; s[0][4] = (long)o[0].owed;
+    c1 = L.c;
+    memcpy(T1, E.pk->T, nw); memcpy(W1, E.pk->W, nw * 2); memcpy(D1, E.pk->D, nw * 4); memcpy(L1, L.l, EPD_LN_N);
+    memcpy(E.pk->T, T0, nw); memcpy(E.pk->W, W0, nw * 2); memcpy(E.pk->D, Db0, nw * 4); memcpy(L.l, L0b, EPD_LN_N);
+    L.c = c0;
+    run_parts(pr, mark, np, 1, o);
+    int wr = 0;
+    for (int i = 0; i < np; i++) {
+        epd_ln_count_add(&L.c, &o[i].d);
+        wr |= o[i].wrote_w;
+        s[1][0] += o[i].armed; s[1][1] += o[i].targeted; s[1][2] += o[i].waiting; s[1][3] += o[i].busy; s[1][4] += (long)o[i].owed;
+    }
+    if (wr) epd_pk_w_sync(&E);
+    if (memcmp(T1, E.pk->T, nw) || memcmp(W1, E.pk->W, nw * 2) || memcmp(D1, E.pk->D, nw * 4) || memcmp(L1, L.l, EPD_LN_N) ||
+        memcmp(&c1, &L.c, sizeof c1) || memcmp(s[0], s[1], sizeof s[0]))
+        FAIL("%s: the phase in %d parts on %d threads != one part (T %d, W %d, D %d, L %d, counters %d, lines/owed %d)", what, np, np,
+             !!memcmp(T1, E.pk->T, nw), !!memcmp(W1, E.pk->W, nw * 2), !!memcmp(D1, E.pk->D, nw * 4), !!memcmp(L1, L.l, EPD_LN_N),
+             !!memcmp(&c1, &L.c, sizeof c1), !!memcmp(s[0], s[1], sizeof s[0]));
+    memcpy(E.pk->T, T0, nw); memcpy(E.pk->W, W0, nw * 2); memcpy(E.pk->D, Db0, nw * 4); memcpy(L.l, L0b, EPD_LN_N);
+    L.c = c0;
+    n_band++;
+}
 /* place pr (mark: every line of it) split in np row parts (the pool's), the
  * counters merged after; owed boxes to the engine, T's rows noted */
 static void place(epd_rect r, int mark, int np, const char *what)
@@ -221,14 +293,10 @@ static void place(epd_rect r, int mark, int np, const char *what)
             size_t q = pq(x, y);
             pl[(size_t)y * EPD_W + x] = (uint8_t)epd_pk_lev(E.pk->D[q], E.pk->W[q], E.pk->T[q]);
         }
-    int wopen = 0;
-    if (np > 1 && epd_line_any(&L, pr, EPD_LN_PARKED, !mark)) { epd_pk_w_rows(&E, pr.y, pr.y + pr.h); wopen = 1; }
     int wr = 0;
-    epd_ln_part o[4];
-    for (int i = 0; i < np; i++) {
-        int y0 = pr.y + pr.h * i / np, y1 = pr.y + pr.h * (i + 1) / np;
-        epd_line_place(&E, &L, G, EPD_W, pr, y0, y1, mark, wopen, 0, 1, &o[i]);
-    }
+    epd_ln_part o[NPART];
+    if (np > 1) band_check(pr, mark, np, what);
+    run_parts(pr, mark, np, np > 1, o);
     for (int i = 0; i < np; i++) {
         epd_ln_count_add(&L.c, &o[i].d);
         wr |= o[i].wrote_w;
@@ -241,7 +309,7 @@ static void place(epd_rect r, int mark, int np, const char *what)
     /* I4 for the lines armed now */
     for (int y = pr.y; y < pr.y + pr.h; y++) {
         const epd_ln_part *q = &o[0];
-        for (int i = 0; i < np; i++) if (y >= pr.y + pr.h * i / np && y < pr.y + pr.h * (i + 1) / np) q = &o[i];
+        for (int i = 0; i < np; i++) { int a, b; epd_line_part_rows(pr, i, np, &a, &b); if (y >= a && y < b) q = &o[i]; }
         for (int lx = pr.x / 16; lx < (pr.x + pr.w) / 16; lx++) {
             unsigned a = lst(L0, lx, y), b = lst(L.l, lx, y);
             if (a == b || b != EPD_LN_ARMED) continue;
@@ -644,6 +712,8 @@ int main(int argc, char **argv)
         FAIL("a case not reached (arms %ld, targets %ld, wanting %ld, busy %ld, takeover WANT %ld, owed %ld, GC16 %ld, rest %ld, lost %ld, "
              "lines armed with a grey %ld, lines wanting at a loss %ld)",
              n_arm, n_tgt, n_wait, n_busy, n_take_want, n_owed, n_lut, n_rest, n_lost, n_greyarm, n_lostwant);
+    if (!n_band) FAIL("no banded phase compared with the serial one");
+    else printf("epd-line: the target phase in parts on threads == one part, bit for bit (T, D, W, L, counters): %ld places\n", n_band);
     printf("epd-line: %s (%ld failures)\n", bad ? "FAILED" : "ok", bad);
     return bad ? 1 : 0;
 }
