@@ -11,3 +11,12 @@ Rules:
   passes on the new code, a check that parity2's divergences are confined to what changed,
   and then a re-freeze: copy the new files here (through the same renames) in the same
   commit.
+
+# The device configuration's reference values
+
+`unified-ref.txt` holds hashes of the engine's and the stagger's output in the device
+configuration (packed state, lanes, ctl 4, 4 bands), recorded from one commit; its header
+says which. run.sh recomputes them and fails on any line that differs. Changes that delete
+code paths (the arrays' state, the runs layout, staging buffers) must keep every value.
+A deliberate change of output regenerates the file (`UNIFIED_REF_WRITE=1`, on a host with a
+GPU) in the same commit, with the reason in the commit message.

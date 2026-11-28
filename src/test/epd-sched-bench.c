@@ -43,6 +43,7 @@
 #include <string.h>
 #include <time.h>
 #include "../epd-engine.h"
+#include "test-rand.h"             /* (glibc's rand() on any libc: the page, so the reference values) */
 
 /* the band pool (THREADS): part i of a run on thread i (0 = the caller; a
  * start: all on the threads) */
