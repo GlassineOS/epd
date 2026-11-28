@@ -19,6 +19,8 @@
 #define pol_engine fz_pol_engine
 #define pol_finger fz_pol_finger
 #define pol_damage fz_pol_damage
+#define pol_damage_said fz_pol_damage_said
+#define pol_true fz_pol_true
 #define pol_input fz_pol_input
 #define pol_wheel fz_pol_wheel
 #define pol_window fz_pol_window

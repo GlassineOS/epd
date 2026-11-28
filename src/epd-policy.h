@@ -32,6 +32,12 @@
  * partial of the real greys right behind. "popup=fast": the GC16 partial alone
  * (one transition, but GC16 walks even black/white pixels through its
  * greys: popups faded in; du looked better). "popup=gc16": no popup rule.
+ * With popup=du, what a popup uncovered (pol_popup_gone) gets the same quick
+ * repaint (dithered DU, then the GC16). In a run a popup is the DU only and
+ * its box waits on the dirty list for the cleanup's GC16 (on the engine the
+ * DU rides the run's lanes); a popup's or an uncovered area's box the pen
+ * inked within idle_ms waits the same way (ink first: no exact refresh under
+ * an active pen).
  * ASLEEP "sleep" (glassine-powerd suspend): banner shown, no updates until "wake"
  * A pending full refresh ("full", start, gamma change, resume) is a request flag,
  * served at the next step in any awake state.

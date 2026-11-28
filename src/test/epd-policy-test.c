@@ -2429,8 +2429,9 @@ static void scenario_popup_swap(void)
 }
 
 /* a popup closes over a "fast" app (Firefox under the quick settings):
- * what it uncovered repaints in ONE GC16 partial -- no DU run, no stale flash;
- * the app repaints in two bursts, wider than the card */
+ * what it uncovered gets the quick repaint (design Q13: the dithered DU at
+ * once, the GC16 partial right behind) per burst -- no DU run, no stale
+ * flash; the app repaints in two bursts, wider than the card */
 static void scenario_popup_close(void)
 {
     box card = { 480, 108, 1400, 1432 };
@@ -2450,7 +2451,7 @@ static void scenario_popup_close(void)
     burst(&p, &now, one((box){ 20, 126, 1392, 400 }), (box){ 0, 108, W, H }, PM_FAST, j);
     CHECK(p.state != S_RUN, "popup close: started a run");
     idle_until(&p, &now, now + 2000, j);
-    CHECK(count(j, WF_GC16, M_AREA) == 0 && count(j, WF_DU, M_PART) == 0 && count(j, WF_GC16, M_PART) == 2,
+    CHECK(count(j, WF_GC16, M_AREA) == 0 && count(j, WF_DU, M_PART) == 2 && count(j, WF_GC16, M_PART) == 2,
           "popup close: %d flashes %d DU %d partials", count(j, WF_GC16, M_AREA), count(j, WF_DU, M_PART),
           count(j, WF_GC16, M_PART));
     CHECK(p.state == S_IDLE && !p.stale.n, "popup close: ends %s, %d stale", state_name(p.state), p.stale.n);
@@ -2460,6 +2461,62 @@ static void scenario_popup_close(void)
     burst(&p, &now, one((box){ 100, 500, 1300, 900 }), (box){ 0, 108, W, H }, PM_FAST, j);
     CHECK(count(j, WF_DU, M_PART) == 1, "popup close: the app is not fast again after POPUP_MS");
     free(j);
+}
+
+/* the burst's actions of kind k (A_SEND: of waveform wf) */
+static int kinds(const actions *a, int k, int wf)
+{
+    int n = 0;
+    for (int i = 0; i < a->n; i++) n += a->a[i].kind == k && (k != A_SEND || a->a[i].wf == wf);
+    return n;
+}
+static int dirty_has(const policy *p, box b)
+{
+    for (int i = 0; i < p->dirty.n; i++) if (box_inside(b, p->dirty.b[i])) return 1;
+    return 0;
+}
+/* design 4.3 / 4.6 part 2 / Q13: a popup in a run is the DU only, its box on
+ * the dirty list (no grab, no GC16 in the burst; the cleanup's GC16 after the
+ * run); a popup over what the pen just inked, and what a popup uncovered
+ * there, the same; away from the ink the popup paints as on still content */
+static void scenario_popup_run_ink(void)
+{
+    box card = { 540, 100, 1388, 1218 };
+    for (int c = 0; c < 4; c++) {           /* 0 popup in a run, 1 popup over ink, 2 gone over ink, 3 popup beside ink */
+        static const char *nm[4] = { "popup in a run", "popup over the pen's ink", "popup gone over the pen's ink", "popup beside the pen's ink" };
+        policy p; pol_init(&p, W, H);
+        int64_t now = 1000;
+        journal *j = calloc(1, sizeof *j);
+        idle_until(&p, &now, 3000, j);
+        if (c == 2) {                       /* (the popup first, settled) */
+            pol_popup(&p, card, now);
+            now += 100;
+            burst(&p, &now, one(card), (box){ 0, 0, W, H }, PM_AUTO, j);
+            idle_until(&p, &now, now + 3000, j);
+        }
+        if (c == 0)
+            for (int i = 0; i < 4; i++) { burst(&p, &now, one((box){ 0, 100, W, 1300 }), (box){ 0, 0, W, H }, PM_FAST, j); now += 30; }
+        if (c >= 1) {                       /* the pen inks (inside the card, or beside it) */
+            box ink = c == 3 ? (box){ 100, 1300, 300, 1380 } : (box){ 700, 300, 760, 340 };
+            pol_inked(&p, ink, now);
+            now += 20;
+        }
+        CHECK(c != 0 || p.state == S_RUN, "%s: no run (the case not reached)", nm[c]);
+        j->n = 0;
+        if (c == 2) pol_popup_gone(&p, card, now); else pol_popup(&p, card, now);
+        now += 60;
+        burst(&p, &now, one(card), (box){ 0, 0, W, H }, c == 0 ? PM_FAST : PM_AUTO, j);
+        const actions *b = &j->log[j->n - 1];
+        int du = kinds(b, A_SEND, WF_DU), gr = kinds(b, A_GRAB, 0), gc = kinds(b, A_SEND, WF_GC16);
+        if (c < 3) {
+            CHECK(du >= 1 && gr == 0 && gc == 0 && dirty_has(&p, card), "%s: the burst sent %d DU, %d grabs, %d GC16 (dirty %d): not the DU only, the box held",
+                  nm[c], du, gr, gc, dirty_has(&p, card));
+            idle_until(&p, &now, now + 3000, j);
+            CHECK(count(j, WF_GC16, M_PART) + count(j, WF_GC16, M_AREA) >= 1, "%s: no GC16 after the area was quiet", nm[c]);
+        } else
+            CHECK(du == 1 && gr == 1 && gc == 1, "%s: %d DU, %d grabs, %d GC16: not the popup's paint", nm[c], du, gr, gc);
+        free(j);
+    }
 }
 
 /* a tooltip closes at a touch-down that starts a scroll (GNOME
@@ -2964,6 +3021,7 @@ int main(void)
     scenario_popup();
     scenario_popup_swap();
     scenario_popup_close();
+    scenario_popup_run_ink();
     scenario_popup_close_scroll();
     scenario_run_wait();
     scenario_busy();
