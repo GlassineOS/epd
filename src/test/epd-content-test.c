@@ -423,7 +423,7 @@ int main(int argc, char **argv)
             sub(e, card, EPD_DU, 0);
             static uint8_t du_drove[EPD_NPX];
             memset(du_drove, 0, sizeof du_drove);
-            for (int q = 0; q < 2000; q++) {    /* (the grab waits while the DU has not claimed) */
+            for (int q = 0; q < 2000 && !getenv("POPUP_NOWAIT"); q++) {    /* (the grab waits while the DU has not claimed; POPUP_NOWAIT: the mutation check) */
                 int pend = 0;
                 for (int i = 0; i < e->npend; i++) if (EPD_MODE_BASE(e->pend[i].mode) == EPD_DU) pend = 1;
                 if (!pend) break;
@@ -452,19 +452,32 @@ int main(int argc, char **argv)
             begin();
             r = (epd_rect){ 0, 100, EPD_W, 900 };
             uint64_t ss0 = e->split_starts;
-            for (int i = 0; i < 12; i++) {
+            int kg = 0;
+            fillr(r, 0x80);                     /* (a grey page first: the steps' DU parts from grey are payback, ~19 frames) */
+            sub(e, r, EPD_GC16, 0);
+            drain(e);
+            for (int i = 0; i < 40; i++) {
                 for (int y = r.y; y < r.y + r.h; y++)
                     for (int x = r.x; x < r.x + r.w; x++) G[(size_t)y * EPD_W + x] = ((x / 9 + y / 13 + i * 3) % 5) ? 0xff : 0;
-                sub(e, r, EPD_MODE_A2LEN(EPD_A2_OR_DU, 2), 0);
-                frame(e); frame(e);
-                if (e->npend && e->pend[0].kept) {     /* (its rest waits: the greys over it now) */
-                    fillr((epd_rect){ 300, 300, 300, 300 }, 0x60);
-                    sub(e, (epd_rect){ 300, 300, 300, 300 }, EPD_GC16, 0);
+                sub(e, r, EPD_MODE_A2LEN(EPD_A2_OR_DU, 8 - (i % 4) * 2), 0);   /* (the cut cycling A2/8 ... /2, as a fling) */
+                for (int f2 = 0; f2 < 1; f2++) {
+                    frame(e);
+                    int kp = -1;
+                    for (int j = 0; j < e->npend && kp < 0; j++) if (e->pend[j].kept) kp = j;
+                    if (kp >= 0) {                      /* (its rest waits: greys over part of it now) */
+                        epd_rect q = e->pend[kp].r;
+                        q.w = q.w > 300 ? 300 : q.w; q.h = q.h > 300 ? 300 : q.h;
+                        kg++;
+                        fillr(q, 0x60);
+                        sub(e, q, EPD_GC16, 0);
+                        break;
+                    }
                 }
             }
             finish(e, "kept");
-            printf("epd-content: kept: %llu split starts\n", (unsigned long long)(e->split_starts - ss0));
+            printf("epd-content: kept: %llu split starts, greys written over a kept rest %d times\n", (unsigned long long)(e->split_starts - ss0), kg);
             CHECK(e->split_starts > ss0, "kept: no update started around payback pixels (the case not reached)");
+            CHECK(kg > 0, "kept: no greys written while a kept rest waited (the case not reached)");
         }
 
         /* random */

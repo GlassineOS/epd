@@ -2425,6 +2425,18 @@ static void lane_rows(epd_stream *s, epd_rect pr, epd_rect r, int all, int y0, i
             const uint16_t *w = k->W + (size_t)y * EPD_PK_S;
             for (int x = pr.x; x < pr.x + pr.w; x++) o->finarmed += w[x] == EPD_PK_FIN;
         }
+        /* (the usual row: no grey of the plane in it, the loops of before) */
+        int grey = 0;
+        for (int x = mx0; x < mx1; x++) grey |= (uint8_t)(((gr[x] & 0xF0) + 0x10) & 0xE0);   /* (0 for 0x0_ and 0xF_ only) */
+        if (!grey) {
+            for (int x = pr.x; x < mx0; x++) tg[x] = (uint8_t)(((ld[x] ? tg[x] : Tr[x]) & 31) | EPD_PK_ARM);
+            for (int x = mx0; x < mx1; x++) tg[x] = (uint8_t)(((gr[x] & 0xF0) >> 3) | EPD_PK_ARM);
+            for (int x = mx1; x < pr.x + pr.w; x++) tg[x] = (uint8_t)(((ld[x] ? tg[x] : Tr[x]) & 31) | EPD_PK_ARM);
+            memset(ld + pr.x, 1, (size_t)pr.w);
+            if (s->stg.cok) memset(s->stg.C.ld + (size_t)y * EPD_W + pr.x, 1, (size_t)pr.w);
+            if (fresh || all) { if (y < o->dy0) o->dy0 = y; o->dy1 = y + 1; }
+            continue;
+        }
         /* per 16-px line (I6, I9): lanes show black and white only. A grey
          * of the plane is never a lane target: the pixel keeps its old one, and
          * if that is not the grey it is owed (a partial GC16, epd_owe). A
