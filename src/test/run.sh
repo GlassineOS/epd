@@ -141,6 +141,59 @@ $B/scan-commit-test
 c -DEPD_HOST -I/usr/include/libdrm -DLIVE='"'"$V/scan-commit.inc"'"' -o $B/epd-stream-test-scan ../epd-drm.c ../epd-engine.c ../epd-policy.c epd-stream-test.c -lm -lpthread
 GLASSINE_UPD_STEPS=12 $B/epd-stream-test-scan "$WBF" 1 host > "$V/stream-scan.log" 2>&1 && grep "epd-stream host: update: .*: \|epd-stream host: ok" "$V/stream-scan.log" || { tail -30 "$V/stream-scan.log"; false; }
 
+# the device configuration: fixed reference values (ref/unified-ref.txt). Recorded from one commit
+# with claim_state=packed, stagger_state=lanes, stagger_ctl 4, claim_bands 4 on a 4-thread pool,
+# the blue noise, pay=panel; later changes that delete code paths these tests compare against
+# must still produce the same values. Always on the synthetic waveform (also with WBF=FILE).
+# The runs in parallel (deterministic: no timing in them), then compared line by line; the
+# ctl 4 lines need a GPU (no GPU: those skipped). UNIFIED_REF_WRITE=1 run.sh: writes the file.
+RW=$B/ref.wbf; ${PYTHON:-python3} gen-test-wbf.py "$RW"
+RF=ref/unified-ref.txt; RD=$V/ref; mkdir -p "$RD"; rt0=$(date +%s)
+echo "ref wbf/cksum $(cksum < "$RW" | tr ' ' '-')" > "$RD/00-wbf"
+CLAIM_HASH=1 S8=1 $B/epd-claim-bench "$RW" -t 3 -n 300 > "$RD/01-claim" 2>&1 &
+rp="$!:01-claim"; n=2
+for pace in paced flood; do for pb in payback -; do for pg in - mix bw; do
+    nm="sched/$pace-$( [ $pb = - ] && echo nopay || echo payback )-$( [ $pg = - ] && echo page || echo $pg )"
+    ( GLASSINE_CLAIM_STATE=packed GLASSINE_CLAIM_BANDS=4 THREADS=4 HASH=1 $B/epd-sched-bench "$RW" $pace $pb $pg > "$RD/$(printf %02d $n)-s.log" 2>&1 &&
+        sed -n "s|^hash |ref $nm |p" "$RD/$(printf %02d $n)-s.log" ) > "$RD/$(printf %02d $n)-s" &
+    rp="$rp $!:$(printf %02d $n)-s"; n=$((n + 1))
+done; done; done
+( GLASSINE_CLAIM_STATE=packed GLASSINE_CLAIM_BANDS=4 THREADS=4 HASH=1 $B/epd-sched-bench "$RW" paced payback - --effective 2 > "$RD/14-s.log" 2>&1 &&
+    sed -n "s|^hash |ref sched/paced-payback-page-effective2 |p" "$RD/14-s.log" ) > "$RD/14-s" &
+rp="$rp $!:14-s"
+if [ $have_gl = 1 ]; then
+    c -DEPD_GPU -I/usr/include/libdrm -o $B/epd-stagger-gpu ../epd-gpu.c ../epd-engine.c ../epd-stagger.c epd-stagger-test.c -lEGL -lpthread
+    STAG_HASH=1 STAG_GPU_ONLY=1 STAG_CTL4=1 GLASSINE_CLAIM_STATE=packed GLASSINE_STAGGER_STATE=lanes \
+        $B/epd-stagger-gpu "$RW" 120 > "$RD/15-stag" 2>&1 &
+    rp="$rp $!:15-stag"
+fi
+rbad=0; rgpu=0
+for j in $rp; do
+    if wait "${j%%:*}"; then continue; else r=$?; fi
+    if [ "${j#*:}" = 15-stag ] && [ $r = 77 ]; then rm -f "$RD/15-stag"; continue; fi
+    echo "unified-ref: FAIL: ${j#*:} exited $r"; tail -20 "$RD/${j#*:}"*; rbad=1
+done
+[ -f "$RD/15-stag" ] && rgpu=1
+[ $rbad = 0 ] || false
+cat "$RD"/[0-9][0-9]-* | grep '^ref ' > "$V/ref-now"
+if [ -n "${UNIFIED_REF_WRITE:-}" ]; then
+    [ $rgpu = 1 ] || { echo "unified-ref: FAIL: UNIFIED_REF_WRITE needs a GPU (the ctl 4 lines)"; false; }
+    { sed -n '/^#/p' "$RF" 2>/dev/null; cat "$V/ref-now"; } > "$RF.new" && mv "$RF.new" "$RF"
+    echo "unified-ref: $(grep -c '^ref ' "$RF") values written to $RF"
+fi
+# (every recorded line: the same now; lines new now are differences too)
+awk -v gpu=$rgpu '
+    FNR == NR { if ($1 == "ref") { want[$2] = $3; ord[++nw] = $2 } next }
+    $1 == "ref" { got[$2] = $3; if (!($2 in want)) { printf "unified-ref: DIFFERS: %s: not recorded (now %s)\n", $2, $3; bad++ } }
+    END {
+        for (i = 1; i <= nw; i++) { k = ord[i]
+            if (!(k in got)) { if (!gpu && k ~ /^stag\//) { skip++; continue }
+                               printf "unified-ref: DIFFERS: %s: recorded %s, not computed\n", k, want[k]; bad++; continue }
+            if (got[k] != want[k]) { printf "unified-ref: DIFFERS: %s: recorded %s, now %s\n", k, want[k], got[k]; bad++ } else ok++ }
+        printf "unified-ref: %s (%d equal, %d differ%s)\n", bad ? "FAIL" : "ok", ok, bad, skip ? ", " skip " skipped: no GPU" : ""
+        exit bad != 0 }' "$RF" "$V/ref-now"
+echo "unified-ref: $(( $(date +%s) - rt0 )) s"
+
 # on the GPU (77 = no render node: skipped)
 if [ $have_gl = 0 ]; then echo "GPU tests: skipped (no EGL/gbm)"; exit 0; fi
 c -DEPD_GPU -I/usr/include/libdrm -o $B/epd-pack-test ../epd-gpu.c ../epd-engine.c ../epd-stagger.c epd-pack-test.c -lEGL -lpthread
@@ -151,6 +204,15 @@ for e in X=0 GPE_ASYNC=1 GPE_PEN=1 "GPE_PEN=1 GPE_ASYNC=1"; do
 done
 c -DEPD_GPU -I/usr/include/libdrm -o $B/epd-stagger-gpu ../epd-gpu.c ../epd-engine.c ../epd-stagger.c epd-stagger-test.c -lEGL -lpthread
 $B/epd-stagger-gpu "$WBF" 120 > "$V/stagger.log" && tail -2 "$V/stagger.log" || skip77 "$V/stagger.log"
+# the stream's stagger in the device configuration (lanes, ctl 4, the blue noise, pay=panel) on the
+# fake DRM device: its own checks (check frames 0 bad, lanes armed, no evict waited out); timed, so a
+# behaviour check, not a reference value
+c -DEPD_HOST -DEPD_GPU -I/usr/include/libdrm -o $B/epd-stream-stagger ../epd-drm.c ../epd-engine.c ../epd-gpu.c ../epd-stagger.c epd-stream-test.c -lEGL -lpthread
+r=0; GLASSINE_CLAIM_STATE=packed GLASSINE_STAGGER_STATE=lanes STAG_CTL4=1 STAG_STRIPE=0 $B/epd-stream-stagger "$WBF" 1 stagger > "$V/stream-stagger.log" 2>&1 || r=$?
+if [ $r = 77 ] || grep -q 'stagger: no GPU drive frames (skipped)' "$V/stream-stagger.log"; then echo "epd-stream stagger: skipped (no GPU drive frames)"
+elif [ $r = 0 ] && grep -q 'stagger_ctl 4: bit planes' "$V/stream-stagger.log" && grep -q 'epd-stream host: stagger (lanes): ' "$V/stream-stagger.log" &&
+    grep -q 'epd-stream host: ok' "$V/stream-stagger.log"; then grep 'epd-stream host: stagger (lanes)' "$V/stream-stagger.log"
+else tail -30 "$V/stream-stagger.log"; echo "epd-stream stagger: FAIL"; false; fi
 c -DEPD_GPU -I/usr/include/libdrm -DLIVE='"'"$V/scan-commit.inc"'"' -o $B/epd-gtarget-test epd-gtarget-test.c ../epd-ingest.c ../epd-gpu.c ../epd-engine.c ../epd-stagger.c ../epd-policy.c -lEGL -lgbm -lm -lpthread
 $B/epd-gtarget-test "$WBF" 60 > "$V/gtarget.log" && tail -2 "$V/gtarget.log" || skip77 "$V/gtarget.log"
 c -o $B/epd-ingest-test ../epd-ingest.c epd-ingest-test.c -lEGL -lgbm -lm

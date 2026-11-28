@@ -31,11 +31,15 @@
  * PROD=1 : the other side is production's
  * epd_claim_pixels with epd_claim_bands = THREADS on this pool (the band
  * ops; the kernel by GLASSINE_CLAIM_KERNEL; claims under EPD_BAND_MIN_PX one
- * band), against claim_pixels_soa. */
+ * band), against claim_pixels_soa.
+ * S8=1 CLAIM_HASH=1: per scenario a line "ref claim-s8/<scenario>/dwt <16 hex>",
+ * FNV-1a 64 of the engine's D, W, T at its end (EPD_W x EPD_H, row order): a
+ * fixed reference value of run.sh (ref/unified-ref.txt). */
 #define _GNU_SOURCE
 #include <pthread.h>
 #include <sched.h>
 #include "../epd-engine.c"
+#include "test-rand.h"             /* (glibc's rand() on any libc: the page, so the reference values) */
 
 static int nthr = 4, cpus[16], ncpu;
 static int g_prof, g_kern, g_prod, g_s8, g_s8prof;
@@ -896,6 +900,17 @@ int main(int argc, char **argv)
             const char *what = "";
             long i = pk_rect_diff(&E, (epd_rect){ 0, 0, EPD_W, EPD_H }, &what);
             if (i >= 0) { s8_whole_bad++; fprintf(stderr, "%s: the panel differs at the end (%s at %ld,%ld)\n", all[k], what, i % EPD_W, i / EPD_W); }
+            if (getenv("CLAIM_HASH")) {                 /* (the packed state at the end: D, W, T row by row) */
+                uint64_t h = 0xcbf29ce484222325ull;
+                for (int y = 0; y < EPD_H; y++) {
+                    const uint8_t *pl[3] = { (const uint8_t *)(E.pk->D + (size_t)y * EPD_PK_S), (const uint8_t *)(E.pk->W + (size_t)y * EPD_PK_S),
+                                             E.pk->T + (size_t)y * EPD_PK_S };
+                    const size_t es[3] = { 4, 2, 1 };
+                    for (int q = 0; q < 3; q++)
+                        for (size_t b = 0; b < (size_t)EPD_W * es[q]; b++) { h ^= pl[q][b]; h *= 0x100000001b3ull; }
+                }
+                printf("ref claim-s8/%s/dwt %016llx\n", all[k], (unsigned long long)h);
+            }
         }
         unsigned long nb = c->claims - c->lazy;
         if (g_prof) {

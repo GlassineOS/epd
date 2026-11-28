@@ -30,7 +30,14 @@
  * frame, average and maximum. HEAPSTATE (R4, timing/test only):
  * GLASSINE_STAG_DEFS="#define COLDLIN 1\n#define HEAPSTATE 1": the linear cold (D) and the targets (T)
  * in cached heap dma-bufs (ABGR8888, ABGR16161616; the udmabuf stand-in on the host), the
- * same checks and rows ("heapst"); T written by the CPU through its map. */
+ * same checks and rows ("heapst"); T written by the CPU through its map.
+ * STAG_HASH=1 (part 2): per scenario one line each "ref stag/<scenario>/<what>
+ * <16 hex>" (FNV-1a 64): the GPU's and the CPU reference's frame words over
+ * the scenario's frames, and at its end (ctl 4) the GPU's planes, the twin's,
+ * both acks and the engine's T, D, W (EPD_W x EPD_H, row order), the twin's
+ * evicted D; the hand-back's frames too. The timed parts after the hand-back
+ * are left out (not deterministic): the fixed reference values of run.sh
+ * (ref/unified-ref.txt). */
 #define _GNU_SOURCE                 /* (sched_setaffinity: the CPU timing pins its threads) */
 #include <sched.h>
 #include "heap-shim.h"             /* (HEAPSTATE: no heap = exit 78, before the open) */
@@ -49,6 +56,7 @@ static double now(void);
 #define EPD_BP4_TV 1                    /* (bp4_rows times its visits: bp4_tv) */
 #endif
 #include "../epd-bp4.h"
+#include "test-rand.h"             /* (glibc's rand() on any libc: the pages, so the reference values) */
 
 static epd_engine E;
 static epd_stag S;
@@ -1163,6 +1171,37 @@ static int bp3_gate(void)
 
 static long gframes, words_bad;
 static double t_gpu, t_cpu;
+/* STAG_HASH: the scenario's running hashes (FNV-1a 64) of the GPU's and the CPU's frame words */
+static int HSH;
+static uint64_t hs_g, hs_c;
+#define HS_0 0xcbf29ce484222325ull
+static uint64_t hs(uint64_t h, const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 0x100000001b3ull; }
+    return h;
+}
+/* a plane of EPD_W x EPD_H pixels, `es` bytes each, rows `stride` pixels apart */
+static uint64_t hs_plane(const void *p, size_t es, size_t stride)
+{
+    uint64_t h = HS_0;
+    for (int y = 0; y < EPD_H; y++) h = hs(h, (const uint8_t *)p + (size_t)y * stride * es, (size_t)EPD_W * es);
+    return h;
+}
+static void hs_line(const char *sc, const char *what, uint64_t h)
+{
+    char n[96];
+    size_t k = 0;
+    for (const char *c = sc; *c && k < sizeof n - 1; c++) {   /* (the name as one token: a-z0-9, the rest '-', no runs) */
+        char ch = *c >= 'A' && *c <= 'Z' ? (char)(*c - 'A' + 'a') : *c;
+        int ok = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
+        if (ok) n[k++] = ch;
+        else if (k && n[k - 1] != '-') n[k++] = '-';
+    }
+    while (k && n[k - 1] == '-') k--;
+    n[k] = 0;
+    printf("ref stag/%s/%s %016llx\n", n, what, (unsigned long long)h);
+}
 
 static int gpu_frame(epd_gpu *g, const epd_stag_par *p)
 {
@@ -1174,6 +1213,7 @@ static int gpu_frame(epd_gpu *g, const epd_stag_par *p)
     frame(p);
     t_cpu += now() - t0;
     gframes++;
+    if (HSH) { hs_g = hs(hs_g, GW_, sizeof GW_); hs_c = hs(hs_c, W, sizeof W); }
     if (memcmp(GW_, W, sizeof W)) {
         size_t i = 0;
         while (GW_[i] == W[i]) i++;
@@ -1197,6 +1237,7 @@ static void hand_back(epd_gpu *g, const char *when)
 {
     static uint32_t cw[EPD_WORDS], gw[EPD_WORDS];
     int cd[2] = { EPD_LINES, 0 }, err0 = epd_gpu_error(g), hb = 0, nf = 0;
+    hs_g = hs_c = HS_0;
     while (E.nrun || E.npend) { epd_schedule(&E); epd_advance(&E, NULL, NULL); }
     epd_gpu_state(g, &E, (epd_rect){ 0, 0, EPD_W, EPD_H });
     memcpy(cw, E.tpl, sizeof cw);               /* (the CPU's frames from the template, as epd-gpu-test) */
@@ -1224,6 +1265,7 @@ static void hand_back(epd_gpu *g, const char *when)
         epd_gpu_render(g, &E, 0);
         if (epd_gpu_finish(g, 2000)) { FAIL("hand-back %s: the GPU hung", when); break; }
         epd_gpu_read(g, 0, gw);
+        if (HSH) { hs_g = hs(hs_g, gw, sizeof gw); hs_c = hs(hs_c, cw, sizeof cw); }
         int d = 0;
         for (int l = l0; l < l1 && !d; l++)
             for (int w = w0; w < w1; w++) d |= cw[(size_t)l * EPD_LINE + w] != gw[(size_t)l * EPD_LINE + w];
@@ -1245,6 +1287,7 @@ static void hand_back(epd_gpu *g, const char *when)
     if (!nf) FAIL("hand-back %s: the update never ran", when);
     if (hb) FAIL("hand-back %s: %d of %d engine frames differ from the CPU's", when, hb, nf);
     printf("hand-back %s: %d engine frames, %s\n", when, nf, err0 || err || hb || !nf ? "BAD" : "clean");
+    if (HSH) { hs_line(when, "hand-back-gpu-words", hs_g); hs_line(when, "hand-back-cpu-words", hs_c); }
 }
 
 static void gpu_part(int frames)
@@ -1448,6 +1491,7 @@ static void gpu_part(int frames)
     for (unsigned k = 0; k < (tonly ? 0 : sizeof sc / sizeof *sc); k++) {
         if (only && !strstr(sc[k].name, only)) continue;
         long b0 = bad;
+        hs_g = hs_c = HS_0;
         y0 = 0;                                 /* (each scenario from the page top: the same alone or in the table) */
         epd_stag_par p = { .G = sc[k].G, .n = sc[k].n, .ctl = sc[k].ctl, .pay = sc[k].pay, .K = sc[k].K, .dither = sc[k].dith, .R = R,
                            .payrule = (sc[k].pr & 3) != 0, .pcap = (sc[k].pr & 3) == 2 ? 1 : 3,
@@ -1548,6 +1592,31 @@ static void gpu_part(int frames)
             if (cu || gu) FAIL("%s: %ld (cpu) / %ld (gpu) words not acked at the end", sc[k].name, cu, gu);
             ln_takeover(g, pend, sc[k].name);
         }
+        if (HSH) {                              /* (the fixed reference values: the scenario's frames, its end state) */
+            hs_line(sc[k].name, "gpu-words", hs_g);
+            hs_line(sc[k].name, "cpu-words", hs_c);
+            if (B4) {
+                size_t n4 = (size_t)4 * 8 * BP_NW;
+                uint32_t *u = malloc(n4 * 4);
+                if (!u) exit(2);
+                epd_gpu_bp4_read(g, u);
+                hs_line(sc[k].name, "gpu-planes", hs(HS_0, u, n4 * 4));
+                b4_texels(&T4, u);
+                hs_line(sc[k].name, "twin-planes", hs(HS_0, u, n4 * 4));
+                free(u);
+                epd_gpu_stag_acks(g, S2.ack, 0, EPD_H);
+                hs_line(sc[k].name, "gpu-acks", hs(HS_0, S2.ack, (size_t)BP_GW * EPD_H));
+                hs_line(sc[k].name, "twin-acks", hs(HS_0, S.ack, (size_t)BP_GW * EPD_H));
+                hs_line(sc[k].name, "twin-d", hs_plane(DSH, 4, EPD_PK_S));
+            }
+            if (LN) {
+                dsy(DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ); tsy(DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+                hs_line(sc[k].name, "t", hs_plane(E.pk->T, 1, EPD_PK_S));
+                hs_line(sc[k].name, "d", hs_plane(E.pk->D, 4, EPD_PK_S));
+                hs_line(sc[k].name, "w", hs_plane(E.pk->W, 2, EPD_PK_S));
+                tsy(DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ); dsy(DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+            }
+        }
         /* (G 16: n 15 pays need + b in one step, a budget is never kept; page flips
          * in 30 frames alone: one page, no arrival with a budget yet; flips from a
          * panel on the rails: rail to rail pays in the drive, budgets come from greys) */
@@ -1566,6 +1635,13 @@ static void gpu_part(int frames)
     if (ndaily) hand_back(g, "after the daily scenarios");   /* (the engine's frames after a daily-config run, same GPU) */
     if (gframes) printf("GPU vs CPU: %ld frames, %ld bad; GPU %.2f ms a frame (incl. readback), CPU %.2f\n", gframes, words_bad,
            t_gpu / gframes * 1e3, t_cpu / gframes * 1e3);
+    if (HSH) {                                  /* (the reference values only: the timed parts below are not deterministic) */
+        free(pg);
+        free(TG); free(LD); free(MK); free(PU);
+        epd_stag_free(&S2);
+        epd_gpu_close(g);
+        return;
+    }
     /* timing as the stream runs it: a frame, then its wait (epd_gpu_finish);
      * a full-panel target upload every 3rd frame, timed apart */
     if (LN) ln_resolve(ALL);                    /* (the hand-back's engine run: its finished words) */
@@ -2103,6 +2179,9 @@ int main(int argc, char **argv)
 {
     if (argc < 2) { fprintf(stderr, "usage: %s <eink_waveform.wbf> [frames]\n", argv[0]); return 2; }
     setvbuf(stdout, NULL, _IOLBF, 0);   /* (in order with stderr's census lines, GLASSINE_STAG_COUNT) */
+#ifdef EPD_GPU
+    HSH = getenv("STAG_HASH") != NULL;
+#endif
     setenv("GLASSINE_BP4_TIMER", "1", 0);    /* (a bench: ctl 4's pass timers on; the daemon keeps them off, epd-gpu.c) */
     epd_stag_dither_set(getenv("STAG_DPAT") && !strcmp(getenv("STAG_DPAT"), "bayer"));   /* (the dither pattern: blue, STAG_DPAT=bayer) */
     size_t n;
