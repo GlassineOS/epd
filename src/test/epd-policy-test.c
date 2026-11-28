@@ -2479,6 +2479,40 @@ static int dirty_has(const policy *p, box b)
  * the dirty list (no grab, no GC16 in the burst; the cleanup's GC16 after the
  * run); a popup over what the pen just inked, and what a popup uncovered
  * there, the same; away from the ink the popup paints as on still content */
+/* popups over a full-window game (SM64 + the quick settings, the device run of
+ * 2026-11-28): busy content keeps one run, the card's paint and what it
+ * uncovered come and go, 4 times. Every burst of the game stays a run step:
+ * no GC16 of the window and the run never ends while the game moves (a popup
+ * mapped or gone is no window change for a run: before, each made the game's
+ * bursts for RESTACK_MS window repaints = a full-window GC16 per frame) */
+static void scenario_popup_over_game(void)
+{
+    box win = { 0, 0, W, H }, card = { 700, 100, 1380, 900 };
+    policy p; pol_init(&p, W, H);
+    int64_t now = 1000;
+    journal *j = calloc(1, sizeof *j);
+    idle_until(&p, &now, 3000, j);
+    for (int i = 0; i < 40; i++) burst(&p, &now, one(win), win, PM_AUTO, j);
+    CHECK(p.state == S_RUN, "popup over a game: the game is no run (state %s; the case not reached)", state_name(p.state));
+    int bad_gc = 0, left = 0, steps = 0;
+    for (int k = 0; k < 4; k++)
+        for (int i = 0; i < 120; i++) {
+            if (i == 10) { pol_popup(&p, card, now); burst(&p, &now, one(card), card, PM_AUTO, j); }
+            if (i == 60) pol_popup_gone(&p, card, now);
+            int n0 = j->n;
+            burst(&p, &now, one(win), win, PM_AUTO, j);
+            steps++;
+            for (int q = n0; q < j->n; q++)
+                for (int m = 0; m < j->log[q].n; m++) {
+                    const action *a = &j->log[q].a[m];
+                    bad_gc += a->kind == A_SEND && a->wf == WF_GC16 && box_area(a->b) > box_area(card);
+                }
+            left += p.state != S_RUN;
+        }
+    CHECK(!bad_gc && !left, "popup over a game: %d window GC16s, %d of %d game bursts out of the run", bad_gc, left, steps);
+    free(j);
+}
+
 static void scenario_popup_run_ink(void)
 {
     box card = { 540, 100, 1388, 1218 };
@@ -3022,6 +3056,7 @@ int main(void)
     scenario_popup_swap();
     scenario_popup_close();
     scenario_popup_run_ink();
+    scenario_popup_over_game();
     scenario_popup_close_scroll();
     scenario_run_wait();
     scenario_busy();

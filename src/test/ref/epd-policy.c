@@ -1061,7 +1061,16 @@ static void gc16_cleans(policy *p, const boxlist *ch)
 /* pol_burst's facts, each spelled once */
 /* repaints after a window change (the windows of a workspace one after
  * another, what a popup uncovered): not motion, even inside a run */
-static int restacked(const policy *p, int64_t t) { return t - p->last_restack < RESTACK_MS || t - p->last_popup < RESTACK_MS; }
+/* a window change this recent: bursts are repaints, not a run. A popup mapped
+ * or gone is none for a run already going (a game under the quick settings:
+ * its frames for RESTACK_MS were full-window GC16s, each one ended the run
+ * or, waiting for its end, starved it; the card itself is R_POPUP) */
+static int restacked(const policy *p, int64_t t)
+{
+    int run = p->state == S_RUN;
+    return (t - p->last_restack < RESTACK_MS && !(run && p->last_restack == p->last_gone)) ||
+           (!run && t - p->last_popup < RESTACK_MS);
+}
 /* a GC16 still in flight where this burst changes things: content faster
  * than GC16. Elsewhere it is no motion (a button tap repainted
  * the app that lost focus with a GC16, then the settings page beside it
