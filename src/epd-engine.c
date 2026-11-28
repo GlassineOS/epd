@@ -189,16 +189,6 @@ const char *epd_claim_state_name(const epd_engine *e)
     return e->cst == 1 ? "packed" : e->cst == 2 ? "check" : "arrays";
 }
 
-/* stagger_state (epd_stagger_state; -1 = GLASSINE_STAGGER_STATE=lanes|runs
- * at epd_init, not live): lanes = D and T dma-bufs too (packed only), the
- * stagger's GPU pass imports them (epd-gpu.c stag_lanes) */
-static int stagger_state_of(void)
-{
-    int k = __atomic_load_n(&epd_stagger_state, __ATOMIC_RELAXED);
-    if (k < 0) k = KNOB_DEF(epd_stagger_state);
-    return k;
-}
-
 /* DMA_BUF_IOCTL_SYNC over [off, off + len) (epd-engine.h): the ACK's range
  * ioctl, probed at the first call (ENOTTY: none, the whole buffer from then
  * on, as epd-ingest-cpu.h's icpu_sync_ioctl latches it; GLASSINE_DMABUF_PARTIAL=0:
@@ -341,9 +331,10 @@ int epd_state_alloc(epd_engine *e)
         k->dfd = k->tfd = -1;
         size_t nw = (size_t)EPD_PK_S * EPD_H;
 #ifdef __linux__
-        /* (stagger_state=lanes, packed only: D and T dma-bufs for the
-         * stagger's pass, D with EPD_PK_DPAD scratch rows below (LEAD's)) */
-        if (e->cst == 1 && stagger_state_of()) {
+        /* (packed only: D and T dma-bufs for the stagger's pass (the
+         * lanes, epd-gpu.c stag_lanes), D with EPD_PK_DPAD scratch rows
+         * below (LEAD's)) */
+        if (e->cst == 1) {
             const char *sd = "", *st = "";
             k->dsize = ((size_t)EPD_PK_S * 4 * (EPD_H + EPD_PK_DPAD) + 4095) & ~(size_t)4095;
             k->tsize = (nw + 4095) & ~(size_t)4095;
@@ -357,7 +348,7 @@ int epd_state_alloc(epd_engine *e)
                 if (k->dfd >= 0) close(k->dfd);
                 if (k->tfd >= 0) close(k->tfd);
                 k->dfd = k->tfd = -1;
-                fprintf(stderr, "epd-engine: stagger_state=lanes: no dma-buf for D/T (malloc: the stagger keeps its runs)\n");
+                fprintf(stderr, "epd-engine: no dma-buf for D/T (malloc: no staggered steps)\n");
             }
         }
 #endif
@@ -1077,9 +1068,8 @@ static void op_prep(epd_engine *e)
         const uint8_t *T = e->pk->T;
         const int sc = e->op_ready && e->op_r;
         for (size_t q = 0; q < (size_t)EPD_PK_S * EPD_H; q++) {
-            /* (stagger_state=lanes: a lane the stagger holds (arm / evict in
-             * T) is its D, not ours: left as it is, as the runs' exit writes
-             * back the stagger's own op over a rescale) */
+            /* (a lane the stagger holds (arm / evict in T) is its D, not
+             * ours: left as it is) */
             if (T[q] & (EPD_PK_ARM | EPD_PK_EVICT)) continue;
             uint32_t d = D[q], o = (d >> 5) & 63, l = d & 31;
             uint8_t v = sc ? (uint8_t)(o * R / e->op_r) : (uint8_t)(l >= 30 ? R : R * (int)l / 30);

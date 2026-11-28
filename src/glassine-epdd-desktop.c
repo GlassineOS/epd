@@ -263,15 +263,12 @@
  * @claim_state=arrays|packed|check eink.conf only (or GLASSINE_CLAIM_STATE): the
  * engine's per-pixel state: today's six
  * arrays, the packed words D/W/T as the only state (W shared
- * with the GPU: no W upload; the daemon's default since
- * 10-29), or both compared per claim. NOT live: read when the engine opens (a reexec)
- * @stagger_state=lanes|runs eink.conf only (or GLASSINE_STAGGER_STATE): the A2
- * pass (stagger) on its own state, loaded at a run's start
- * and handed back at its end (runs), or on the engine's
- * D and T in place, cut steps armed per 16-px line and
- * evicted at the run's end (lanes, the default since 10-29,
- * /: no state crosses; needs
- * @claim_state=packed, else runs). NOT live: read when the engine opens
+ * with the GPU: no W upload; the default), or both compared
+ * per claim. NOT live: read when the engine opens (a reexec).
+ * The stagger runs on the engine's D and T in place (the
+ * lanes: cut steps armed per 16-px line and evicted at the
+ * run's end); it needs claim_state=packed with D/T dma-bufs,
+ * else the engine does the steps
  * claim_bands=N claims of >= 0.3 Mpx in N row bands (1..4; default 4; 1 = one band,
  * the old way) on the worker pool, either kernel, the same bytes
  * . Also GLASSINE_CLAIM_BANDS; live. With N > 1 the
@@ -836,7 +833,7 @@ static void upd_parse(const char *cmd)
  * eink.conf "@" line, a control line) is ignored, with one log line each */
 static void removed_knobs(const char *cmd)
 {
-    static const char *const gone[] = { "gpe=", "gtarget=", "ingest=gpu", "ingest=check", "drive_state=tex" };
+    static const char *const gone[] = { "gpe=", "gtarget=", "ingest=gpu", "ingest=check", "drive_state=tex", "stagger_state=" };
     for (size_t i = 0; i < sizeof gone / sizeof *gone; i++)
         for (const char *v = cmd; (v = strstr(v, gone[i])); v++)
             if (v == cmd || !(isalnum((unsigned char)v[-1]) || v[-1] == '_'))
@@ -2967,34 +2964,29 @@ static void brush_parse(const char *v, int kind, brush *b)
  * engine's per-pixel state is chosen when it opens, before load_profiles
  * runs, so the line is read here first; the last one wins and it overrides
  * GLASSINE_CLAIM_STATE (set again at every start, so a reexec takes the file's
- * current value). No line: the service's env, else packed (and stagger_state
- * lanes; the engine's own default stays
- * arrays/runs for the tests) */
+ * current value). No line: the service's env, else packed (the engine's
+ * default too). GLASSINE_STAGGER_STATE is gone (the lanes are the only
+ * stagger state): set, it is said once and dropped; an "@stagger_state="
+ * line is apply_cmd's (removed_knobs) */
 static void claim_state_conf(void)
 {
     FILE *f = fopen(PROF_CONF, "r");
-    char line[256], v[16] = "", g[16] = "";
-    while (f && fgets(line, sizeof line, f)) {
+    char line[256], v[16] = "";
+    while (f && fgets(line, sizeof line, f))
         if (!strncmp(line, "@claim_state=", 13)) sscanf(line + 13, "%15[a-z]", v);
-        if (!strncmp(line, "@stagger_state=", 15)) sscanf(line + 15, "%15[a-z]", g);
-    }
     if (f) fclose(f);
     /* (a reexec keeps the environment, so a removed line would keep the old
      * value: the service's own values are saved at the first start
      * (GLASSINE_*_STATE0, "" = none) and put back when the line is gone) */
-    static const char *const ev[2] = { "GLASSINE_CLAIM_STATE", "GLASSINE_STAGGER_STATE" };
-    for (int i = 0; i < 2; i++) {
-        char k0[32];
-        snprintf(k0, sizeof k0, "%s0", ev[i]);
-        if (!getenv(k0)) setenv(k0, getenv(ev[i]) ? getenv(ev[i]) : "", 1);
-        const char *o = getenv(k0);
-        if (!*(i ? g : v)) setenv(ev[i], *o ? o : i ? "lanes" : "packed", 1);   /* (the daemon's default: packed + lanes) */
+    if (!getenv("GLASSINE_CLAIM_STATE0")) setenv("GLASSINE_CLAIM_STATE0", getenv("GLASSINE_CLAIM_STATE") ? getenv("GLASSINE_CLAIM_STATE") : "", 1);
+    const char *o = getenv("GLASSINE_CLAIM_STATE0");
+    if (!*v) setenv("GLASSINE_CLAIM_STATE", *o ? o : "packed", 1);   /* (the daemon's default: packed) */
+    if (getenv("GLASSINE_STAGGER_STATE")) {
+        fprintf(stderr, "glassine-epdd-desktop: GLASSINE_STAGGER_STATE=%s: removed (its code path is gone), ignored\n", getenv("GLASSINE_STAGGER_STATE"));
+        unsetenv("GLASSINE_STAGGER_STATE");
     }
     if (!strcmp(v, "arrays") || !strcmp(v, "packed") || !strcmp(v, "check")) setenv("GLASSINE_CLAIM_STATE", v, 1);
     else if (*v) fprintf(stderr, "glassine-epdd-desktop: eink.conf: @claim_state=%s: not arrays|packed|check\n", v);
-    /* (the same for @stagger_state=lanes|runs; lanes needs claim_state=packed) */
-    if (!strcmp(g, "lanes") || !strcmp(g, "runs")) setenv("GLASSINE_STAGGER_STATE", g, 1);
-    else if (*g) fprintf(stderr, "glassine-epdd-desktop: eink.conf: @stagger_state=%s: not lanes|runs\n", g);
 }
 
 static int load_profiles(void)
@@ -5260,18 +5252,17 @@ int main(int argc, char **argv)
                 memset(&dzs, 0, sizeof dzs);
                 memset(&dzr, 0, sizeof dzr);
                 if (es.stag_entries || es.stag_frames)
-                    fprintf(stderr, "glassine-epdd-desktop: stagger: %llu runs (on avg %.1f max %.1f ms [cpu %.1f], off avg %.1f max %.1f ms [read %.1f]), "
+                    fprintf(stderr, "glassine-epdd-desktop: stagger: %llu runs (on avg %.1f max %.1f ms [cpu %.1f], off avg %.1f max %.1f ms), "
                             "%llu cut steps taken (+%llu held, %llu given back), ended %llu quiet %llu other, %llu frames avg %.2f max %.2f ms (submit avg %.2f max %.2f)\n",
                             (unsigned long long)es.stag_entries, AVG(stag_enter, stag_entries),
                             es.stag_entries ? es.stag_enter_cpu_ms_sum / es.stag_entries : 0, AVG(stag_exit, stag_exits),
-                            es.stag_exits ? es.stag_exit_read_ms_sum / es.stag_exits : 0,
                             (unsigned long long)es.stag_subs, (unsigned long long)es.stag_held, (unsigned long long)es.stag_flushed,
                             (unsigned long long)es.stag_end_quiet, (unsigned long long)es.stag_end_other, (unsigned long long)es.stag_frames, AVG(stag, stag_frames), AVG(stag_sub, stag_frames));
                 if (es.stag_warms || es.stag_first)
                     fprintf(stderr, "glassine-epdd-desktop: stagger warm: %llu warms (avg %.2f max %.2f ms, %llu finished pixels resolved), %llu runs started by their first cut (stagger_entry=%s)\n",
                             (unsigned long long)es.stag_warms, AVG(stag_warm, stag_warms), (unsigned long long)es.stag_warm_px,
                             (unsigned long long)es.stag_first, epd_stream_stag_entry ? "first" : "engine");
-                if (es.stag_lane_arms)          /* (stagger_state=lanes) */
+                if (es.stag_lane_arms)
                     fprintf(stderr, "glassine-epdd-desktop: stagger lanes: %llu arms (%llu without a D clean, %llu FIN words on armed rows, %llu on the pool), acks %.1f frames after an evict on avg, %llu waited out; syncs %.3f ms a frame (%s)\n",
                             (unsigned long long)es.stag_lane_arms, (unsigned long long)es.stag_lane_dskip, (unsigned long long)es.stag_lane_finarmed, (unsigned long long)es.stag_lane_par, es.stag_exits ? (double)es.stag_lane_ack_frames / es.stag_exits : 0,
                             (unsigned long long)es.stag_lane_ack_late, es.stag_frames ? es.stag_lane_sync_ms_sum / es.stag_frames : 0,
@@ -5282,15 +5273,10 @@ int main(int argc, char **argv)
                             AVG(stag_exit, stag_exits), (unsigned long long)es.stag_lane_xpar);
                 if (es.stag_chk_runs)
                     fprintf(stderr, "glassine-epdd-desktop: stagger check: %llu runs, %llu frames compared, %llu differ (%llu pixels), %llu hand-backs differ; "
-                            "self-check %llu frames: %llu differ from a CPU step of the GPU's own state, %llu with the state drifted; "
-                            "%llu loads, %llu did not land\n",
+                            "self-check %llu frames: %llu differ from a CPU step of the GPU's own state, %llu with the state drifted\n",
                             (unsigned long long)es.stag_chk_runs, (unsigned long long)es.stag_chk_frames, (unsigned long long)es.stag_chk_frames_bad,
                             (unsigned long long)es.stag_chk_px_bad, (unsigned long long)es.stag_chk_state_bad,
-                            (unsigned long long)es.stag_chk_self, (unsigned long long)es.stag_chk_self_bad, (unsigned long long)es.stag_chk_drift,
-                            (unsigned long long)es.stag_chk_loads, (unsigned long long)es.stag_chk_loads_bad);
-                if (es.stag_dc_px)
-                    fprintf(stderr, "glassine-epdd-desktop: stagger DC: |record| of the runs' pixels avg %.2f before, %.2f after (%llu px)\n",
-                            (double)es.stag_dc_in / es.stag_dc_px, (double)es.stag_dc_out / es.stag_dc_px, (unsigned long long)es.stag_dc_px);
+                            (unsigned long long)es.stag_chk_self, (unsigned long long)es.stag_chk_self_bad, (unsigned long long)es.stag_chk_drift);
 #ifdef EPD_GPU
                 if (epd_gpu_stag_ms[2] > 0) {
                     fprintf(stderr, "glassine-epdd-desktop: stagger GPU: %.0f passes, avg %.2f ms (+ template %.2f ms)\n",

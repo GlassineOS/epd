@@ -138,9 +138,10 @@ static int ref_env(const char *var)
 {
     const char *v = getenv(var);
     int n;
-    if (!strcmp(var, "GLASSINE_CLAIM_STATE") || !strcmp(var, "GLASSINE_CLAIM_KERNEL"))
+    if (!strcmp(var, "GLASSINE_CLAIM_KERNEL"))
         return !v ? 0 : !strcmp(v, "packed") ? 1 : !strcmp(v, "check") ? 2 : 0;
-    if (!strcmp(var, "GLASSINE_STAGGER_STATE")) return v && !strcmp(v, "lanes");
+    if (!strcmp(var, "GLASSINE_CLAIM_STATE"))   /* (cb27c8b: arrays by default; packed is the default now: unset or unknown 1) */
+        return !v ? 1 : !strcmp(v, "arrays") ? 0 : !strcmp(v, "check") ? 2 : 1;
     if (!strcmp(var, "GLASSINE_CLAIM_SKIP") || !strcmp(var, "GLASSINE_CLAIM_PREFETCH")) return v && !strcmp(v, "1");
     if (!strcmp(var, "GLASSINE_CLAIM_TAIL16") || !strcmp(var, "GLASSINE_FINISH_MASK")) return !(v && !strcmp(v, "0"));
     if (!strcmp(var, "GLASSINE_CLAIM_BANDS")) {

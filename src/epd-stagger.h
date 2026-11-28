@@ -45,9 +45,7 @@
  * frame 488 times; every waveform ends on an idle frame). k (cold bits
  * 12..15) counts the pulses of its whole-cycle steps since its last
  * idle frame; a cycle that would take it past K keeps an idle frame at
- * its end (G - 1 pulses), so a run of pulses is K + G - 1 at most. The
- * drain (ctl 2, 3) lasts G frames: every pixel ends on an idle.
- * drain: no new steps (running ones end): the hand-back to the slot engine.
+ * its end (G - 1 pulses), so a run of pulses is K + G - 1 at most.
  * A pixel whose level class is the target's and (ctl 1) whose model is at
  * that rail with no payback due has nothing to do: its hot bits say so, its
  * cold state is not read (in a scroll most pixels on a frame: the GPU's
@@ -73,7 +71,7 @@
  * real one: those are even) = a rail with b frames still to pay, black
  * 2b - 1, white 31 - 2b (b <= 7: cap <= 7); its hot class is "grey", so the
  * pixel takes the cold path on its next group frame. The hand-back gives the
- * rail (an unpaid rest is dropped, as at a drain). pay and the due bit are
+ * rail (an unpaid rest is dropped, as at an evict). pay and the due bit are
  * not used; payback frames are stale like the arrival's (the engine marks a
  * matched pixel by its step).
  *
@@ -103,7 +101,6 @@ typedef struct {
     int payrule;                    /* 1: the engine's pay-on-arrival instead (above; ctl >= 1) */
     int pcap;                       /* payrule 1: the most payback frames past the need (0..EPD_STAG_PCAP) */
     int dither;                     /* greys: 1 blue-noise dither, 0 threshold at 16 */
-    int drain;                      /* no new steps */
     int R;                          /* the model's range (the uncut A2's net drive, op_r) */
     /* the rail hammer = the arrival top-up (payrule; an optical reset, not a
      * DC payback: the DC record never decides it): a pixel
@@ -141,15 +138,6 @@ typedef struct {
      * bits, then raster order, so G 2: a checkerboard of 8 x 1 words, G 4, 8,
      * 16 the finer classes; per-pixel fine in look, a word one group) */
     int cellord;
-    /* stagger_state=lanes (0: runs, today's): the targets'
-     * bytes carry the requests (EPD_PK_ARM / EVICT / TOG, epd-engine.h), a
-     * lane not in the stagger is parked (hot EPD_STAG_PARKL): on its group's
-     * frame a parked lane with arm (no evict) takes its cold state (the
-     * engine's D) and decides as a loaded one; a lane with evict whose step is
-     * done parks, its cold level decoded (payrule's budget dropped); a word
-     * whose 8 lanes are parked and that holds an evict on its group's frame
-     * acks it (ack 1 | tog << 1, tog: its first evicted byte's) */
-    int lanes;
     /* ctl 4: the maintenance visit's period in cycles (epd-bp4.h: the
      * payback and the DC fold; 0: 4) */
     int vm;
@@ -211,16 +199,13 @@ typedef struct {
     uint32_t *cold;
     uint8_t *tgt;
     /* per pixel: 0 parked (not in this run: inert, never driven, not given
-     * back), 1 loaded, 2 loaded since the GPU last took the loads */
+     * back), 1 armed in this run */
     uint8_t *ld;
     uint32_t f;                     /* frames rendered */
     uint8_t *ack;                   /* lanes: per word (EPD_W / 8 x EPD_H) the last ack (1 | tog << 1; 1: parked since the start) */
 } epd_stag;
 /* lanes: a parked lane's hot state (level class 3: never a target's; inert) */
 #define EPD_STAG_PARKL (3u << 12)
-/* the hot state of a parked pixel: level class black, model "at the rail",
- * target black: nothing to do in any mode */
-#define EPD_STAG_PARKED (1u << 14)        /* (epd-gpu.c stag_load_cs: 0x40004000u) */
 
 int epd_stag_init(epd_stag *s);     /* 0 / -1 (no memory) */
 /* lanes: every lane parked, every word's ack 1 (the start: nothing armed) */
@@ -272,27 +257,16 @@ static inline unsigned epd_stag_hotbits(int l, int op, int dc, const epd_stag_pa
     return lv << 12 | set << 14 | due << 15;
 }
 
-/* a run starts: every pixel parked (the slot engine idle: no run in flight;
- * its state is read pixel by pixel as the run's targets reach them) */
-void epd_stag_enter(epd_stag *s);
-/* the same when only the pixels of r can be loaded (the last run's loads:
- * outside them everything is still parked since an epd_stag_enter) */
-void epd_stag_repark(epd_stag *s, epd_rect r);
-/* the pixels of r not loaded yet: the engine's state (frozen while the
- * stagger runs) — level, model (from the level if e keeps none or another
- * range than p->R), DC record, stale; no step; target = level (p: R and the
- * hot bits' pay). The number loaded */
-long epd_stag_load(epd_stag *s, const epd_engine *e, const epd_stag_par *p, epd_rect r);
-/* the loaded pixels back into the engine (every step done: drained): level =
- * target = the level reached, busy 0, model (if e keeps one), DC record,
- * stale; parked ones are left as they were */
-void epd_stag_exit(const epd_stag *s, epd_engine *e);
-/* the newest content over r (loaded first: epd_stag_load): 5-bit levels, r.w
- * per row */
-void epd_stag_target(epd_stag *s, epd_rect r, const uint8_t *levels);
 /* frame s->f's data words of panel rows [y0, y1) into words (an EPD_WORDS
  * frame: those words = template | phases; nothing else touched), the state
- * stepped; then epd_stag_advance once per frame */
+ * stepped; then epd_stag_advance once per frame. The lanes: the targets'
+ * bytes carry the requests (EPD_PK_ARM / EVICT / TOG, epd-engine.h), a lane
+ * not in the stagger is parked (hot EPD_STAG_PARKL): on its group's frame a
+ * parked lane with arm (no evict) takes its cold state (the engine's D) and
+ * decides as a loaded one; a lane with evict whose step is done parks, its
+ * cold level decoded (payrule's budget dropped); a word whose 8 lanes are
+ * parked and that holds an evict on its group's frame acks it (ack 1 | tog
+ * << 1, tog: its first evicted byte's) */
 void epd_stag_rows(epd_stag *s, const epd_stag_par *p, const uint32_t *tpl, uint32_t *words, int y0, int y1);
 static inline void epd_stag_advance(epd_stag *s) { s->f++; }
 /* lanes : the CPU's side, on the engine's D/W/T (claim_state

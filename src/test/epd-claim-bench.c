@@ -838,6 +838,7 @@ int main(int argc, char **argv)
     g_s8prof = g_s8 && getenv("S8PROF") != NULL;
     if (g_prod || g_s8) g_kern = 0;
     if (g_s8) { g_prod = 0; g_prof = 0; setenv("GLASSINE_CLAIM_STATE", "check", 1); }
+    else setenv("GLASSINE_CLAIM_STATE", "arrays", 1);  /* (the passes compared run on the arrays; packed is the engine's default) */
     epd_claim_bands = 1;                /* (PROD: per claim, the band side only) */
     memset(ones_b, 1, sizeof ones_b);
     pin(ncpu ? cpus[0] : -1);

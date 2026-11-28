@@ -6,8 +6,7 @@
  *
  * Semantics: exactly the CPU reference's (epd-stagger.c px) for ctl 0, G >= 2
  * groups, n = G - 1 drive frames, dither 0 (a target is white from level 16),
- * no payback, no drain, runs (lanes: their steady state, every lane armed, no
- * evict). Then a pixel's step always starts on its group's frame and is done
+ * no payback, every lane armed, no evict (the lanes' steady state). Then a pixel's step always starts on its group's frame and is done
  * by the next one (age G > n), so its state is three bits:
  * LW level white (the step's direction too: a step drives toward its level)
  * LG level grey (not a rail yet: the first group frame always steps it)
@@ -61,7 +60,7 @@ static inline void bp_free(bp_state *s) { free(s->lw); free(s->lg); free(s->a); 
  * (epd_stag_grank), and the same every 64 rows */
 static inline int bp_layout_ok(const epd_stag_par *p)
 {
-    if (p->G < 2 || p->G > EPD_STAG_GMAX || p->n != p->G - 1 || p->ctl || p->dither || p->drain || p->lanes > 1) return 0;
+    if (p->G < 2 || p->G > EPD_STAG_GMAX || p->n != p->G - 1 || p->ctl || p->dither) return 0;
     if (p->stripe <= 0) return 1;                               /* the blue noise */
     if (p->cellw) return p->cellh == 1;                         /* cells 8 x 1 (word Bayer), 16 x 1 ... */
     return !p->blocks;                                          /* column stripes */
@@ -116,7 +115,7 @@ static void bp_rows(bp_state *s, const bp_masks *m, uint32_t f, const uint32_t *
     }
 }
 
-/* the CPU reference's state (runs: hot, cold) as bit planes: the differing
+/* the CPU reference's state (hot, cold) as bit planes: the differing
  * pixels (*first: the first one, y * EPD_W + x) */
 static long bp_cmp_ref(const bp_state *s, const epd_stag *ref, size_t *first)
 {

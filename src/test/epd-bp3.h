@@ -6,7 +6,7 @@
  * epd-stagger-test.c after epd-bitplane.h (its layout, masks, wire spread).
  *
  * Semantics: exactly epd-stagger.c px at ctl 3, payrule 1, G 2, dither 0, no
- * drain, every lane armed (runs), R <= 15, pcap <= 3, K <= 9 — except the DC
+ * evict, every lane armed, R <= 15, pcap <= 3, K <= 9 — except the DC
  * record saturates at +-127 (the gate clamps the reference the same way and
  * counts the pixels it had to clamp).
  * Per pixel (bit j of word k = pixel 32 k + j, MSB first, as epd-bitplane.h):
@@ -65,7 +65,7 @@ static inline long bp3_diff(const bp3_state *x, const bp3_state *y)     /* (plan
 }
 static inline int bp3_par_ok(const epd_stag_par *p)
 {
-    if (p->G != 2 || p->ctl != 3 || !p->payrule || p->dither || p->drain || p->lanes > 1) return 0;
+    if (p->G != 2 || p->ctl != 3 || !p->payrule || p->dither) return 0;
     if (p->R < 1 || p->R > 15 || p->pcap < 0 || p->pcap > 3 || p->K < 2 || p->K > 9) return 0;
     if (p->stripe <= 0) return 1;
     if (p->cellw) return p->cellh == 1;
@@ -206,7 +206,7 @@ static void bp3_rows(bp3_state *s, const bp_masks *m, const epd_stag_par *p, uin
     }
 }
 
-/* the reference's state (runs: hot, cold; the record already clamped to
+/* the reference's state (hot, cold; the record already clamped to
  * +-127) against the planes: the differing pixels (*first: the first) */
 static long bp3_cmp_ref(const bp3_state *s, const epd_stag *ref, size_t *first)
 {
@@ -229,7 +229,7 @@ static long bp3_cmp_ref(const bp3_state *s, const epd_stag *ref, size_t *first)
     return d;
 }
 
-/* the planes from a reference state (runs: hot, cold; the record clamped) */
+/* the planes from a reference state (hot, cold; the record clamped) */
 static inline void bp3_from_ref(bp3_state *s, const epd_stag *ref)
 {
     for (int y = 0; y < EPD_H; y++)

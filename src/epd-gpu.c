@@ -157,32 +157,25 @@ struct epd_gpu {
     } t[EPD_GPU_TARGETS];
     int nt;
     /* staggered cut steps (epd_gpu_stag_*): hot state H (RGBA32UI EPD_W/8 x
-     * EPD_H, 8 x 16 bit), cold C (R32UI 8 planes of CPLANE x EPD_H, one per
-     * octant: cplane), targets T (RG32UI EPD_W/8 x EPD_H, 8 x 8 bit), per G and
+     * EPD_H, 8 x 16 bit), cold C and targets T (the lanes: the engine's D and
+     * T, below), per G and
      * frame the group's pixels and the dither thresholds (GM RG32UI 8 x 64 rows
      * per (G, frame)), the octant of a word's pixels (OC R32UI 8 x 64), the
      * frame's data words (WD R32UI EPD_W/8 x EPD_H, the template pass only);
      * one program per mode (pcs) */
     struct {
         int on, wy, swy;                        /* wy: workgroup rows (GLASSINE_STAG_WY, 1 2 4 8); swy: the stripe engine's (GLASSINE_STAG_SWY) */
-        int coldlin;                            /* (timing/test only: GLASSINE_STAG_DEFS has COLDLIN: C linear, EPD_W x EPD_H) */
-        int heapstate, hfd[2], tpitch;          /* (timing/test only, R4: GLASSINE_STAG_DEFS has HEAPSTATE (+ COLDLIN):
-                                                 * C and T in cached heap dma-bufs, D ABGR8888 and T ABGR16161616; stag_heap) */
-        uint8_t *tmap;
-        size_t tlen;
-        /* lanes (stagger_state=lanes, ; epd_stagger_state at the
-         * open, claim_state packed with D/T dma-bufs): C = the engine's D
-         * (ABGR8888 EPD_W x (EPD_H + lr), pitch EPD_PK_S * 4), T = its T folded
-         * (ABGR16161616 960 x EPD_H / 4: 4 rows of 240 texels a texel row,
-         * pitch EPD_PK_S * 4), A the acks (ABGR8888 GW x (EPD_H + lr), pitch
-         * apitch, mapped: amap); heapstate and coldlin set with it. ldfd, ltfd:
-         * dups of the engine's fds */
-        int lanes, ldfd, ltfd, afd, apitch;
+        /* the lanes (claim_state packed with D/T dma-bufs): C = the engine's
+         * D (ABGR8888 EPD_W x (EPD_H + lr), pitch EPD_PK_S * 4), T = its T
+         * folded (ABGR16161616 960 x EPD_H / 4: 4 rows of 240 texels a texel
+         * row, pitch EPD_PK_S * 4), A the acks (ABGR8888 GW x (EPD_H + lr),
+         * pitch apitch, mapped: amap). ldfd, ltfd: dups of the engine's fds */
+        int ldfd, ltfd, afd, apitch;
         uint8_t *amap;
         size_t alen;
         GLuint A;
         EGLImageKHR limg[3];
-        GLuint H, C, T, WD, OC, GM, fbh, fbc, pcs[128 * 512], pemit;
+        GLuint H, C, T, WD, OC, GM, fbh, pcs[128 * 512], pemit;
         GLuint CR;                              /* the cells' table (RG32UI 64 x 64: epd_stag_cells), of shape crk (ord << 16 | w << 8 | h) */
         int crk;
         /* the tile skip (epd_gpu_stag_tskip): AT (R32UI, a texel a workgroup
@@ -198,20 +191,12 @@ struct epd_gpu {
         int mall;                       /* (the params changed: every tile stamped; not a change of content) */
         struct { int x0, x1, y0, y1; uint32_t id; } rbx[16];
         int nrbx;
-        /* the cold state linear (R32UI EPD_W x EPD_H): LCU the loads' (bit 12
-         * = take it; only ever uploaded), LC the exit's readback (only image
-         * stores: the A509 lost uploads into a texture its last store pass
-         * wrote); their programs: load (+ clear), store */
-        GLuint LCU, LC, fbl, fblu, pload, pstore;   /* (fblu: on LCU, stagger=check's probe) */
-        GLint l_box, l_rcp, l_clr, s_box;
-        /* LEAD (epd_gpu_stag_lead): lr scratch rows below H, C, WD, AT, LC
-         * (0: none, LEAD off at open), the load / store / mark programs with
-         * LEAD defined (lp: load, store, mark) and their uniforms */
+        /* LEAD (epd_gpu_stag_lead): lr scratch rows below H, C, WD, AT
+         * (0: none, LEAD off at open), the mark program with LEAD defined
+         * (lp) and its uniforms */
         int lr, lwarn;
-        GLuint lp[3];
-        GLint ll_box, ll_rcp, ll_clr, ls_box, lm_box, lm_fid;
-        uint32_t *cbuf;                         /* staging (loads) */
-        GLenum lerr;                            /* the last load upload's GL error (stagger=check) */
+        GLuint lp;
+        GLint lm_box, lm_fid;
         GLint e_pw, e_box;
         int direct;                             /* frames written straight into the target (GLASSINE_STAG_DIRECT, default 1) */
         /* timer queries (epd_gpu_stag_timer): the pass, the template pass */
@@ -227,28 +212,6 @@ struct epd_gpu {
             GLuint S, Q, GM, fbS, ppk, pp, pv, pl, pd[2], pu[2], tq[4];
             GLint u_box, u_vr, u_vpar, u_l[2], u_d[2][6], u_u[2][3];   /* (pu: R, pass, g0) */
         } b4;
-        /* px (GLASSINE_STAG_PX=1): one pixel per fragment, the state
-         * linear and in place: PH R16UI (epd_stag.hot), PC R32UI (.cold), EPD_W x
-         * EPD_H, both render targets of fbpx and read at the fragment's own
-         * pixel; RK R32UI 64 x 64: the blue-noise rank | 2 dq << 16; the frame's
-         * words packed into WD (fbwd), then the template pass. ppx: the step
-         * programs (key without direct, nj, tile skip) */
-        int px;
-        GLuint PH, PC, RK, fbpx, fbwd, pxld, pxpk, ppx[64 * 512];
-        /* pp (GLASSINE_STAG_PXPP): ping-pong, no feedback loop (a texture read while
-         * it is the target is undefined; on the A509 beside another process's
-         * GPU work an 8 x 8 block came out wrong): two pairs, PH/PC
-         * (fbpx) and PH2/PC2 (fbpx2); a step reads one, writes the other, every
-         * drawn pixel (a skip copies). pm: bit g = group g's pixels live in pair
-         * 2 (stripes: per group; no stripes: 0 or all ones), for G pmG, stripe
-         * pmW; the pack reads per word the live one; a read first resolves (the
-         * pair-2 stripes copied to pair 1: pm 0). Load and enter write both
-         * pairs (fbld, 4 targets) */
-        int pp, pmG, pmW;
-        uint32_t pm;
-        GLuint PH2, PC2, fbpx2, fbld, pxcp;
-        GLint xk_pm, xk_stw, xk_gG;
-        GLint xl_box, xl_rcp, xl_clr, xk_f6;
     } sg;
 };
 
@@ -937,19 +900,17 @@ static GLuint fbo_of(epd_gpu *g, GLuint tx)
  * (epd-bluenoise.h) every word has the same number of them (8 / G), so the
  * loops over them cost the same in every lane. Such a pixel reads its target
  * byte; only one with something to do (its hot bits: a change, the model short
- * of the rail, payback due) reads and writes its cold state, 4 bytes in the
- * plane of its octant (cplane). One program per mode (ctl, pay on, dither,
- * drain, direct: compile-time; a uniform branch per pixel cost the A509 ~3x).
+ * of the rail, payback due) reads and writes its cold state, its 4 bytes of
+ * the engine's D (the lanes: arm and evict by the target's request bits).
+ * One program per mode (ctl, pay on, dither, direct: compile-time; a uniform
+ * branch per pixel cost the A509 ~3x).
  * The frame goes straight into the target (image stores, the template ORed
  * in) once the target was drawn whole; else the words go to WD and the
  * template pass (STAG) ORs them in. Same integer steps as epd-stagger.c px.
  * A509 GPU time, a scrolled full page : A2/2 ~12 ms, A2/4 ~8.4,
  * A2/8 ~6.7, a still page ~4.3. Unit 16 and up are not there for a compute
  * stage (GLES 3.1 has 16): GM sits on 3, a unit the main shaders leave free. */
-enum { GS_H = 10, GS_C, GS_T, GS_WD, GS_OC, GS_LC, GS_GM = 3, GS_AT = 2 };
-#define CPLANE_SH 8
-#define CPLANE (1 << CPLANE_SH)                /* the cold planes' stride: >= GW, a power of two */
-_Static_assert(GW <= CPLANE, "a cold plane holds a row of words");
+enum { GS_H = 10, GS_C, GS_T, GS_WD, GS_OC, GS_GM = 3, GS_AT = 2 };
 /* the tile skip (-1: GLASSINE_STAG_TSKIP, default 1; 0 off): a workgroup tile idle for
  * its G frames since its last work, its targets and state unchanged since
  * G frames, and the pass's params the same, writes its no-drive output and
@@ -986,22 +947,16 @@ double epd_gpu_stag_ms[3];
     "#else\n" \
     "#define ST(I, p, v) imageStore(I, p, v)\n" \
     "#endif\n"
-/* (HEAPSTATE, timing/test only (R4): C and T are unorm views of heap
- * dma-bufs; a texel back to its bytes, exact for every value (heap-import-probe) */
+/* (C and T are unorm views of the engine's D and T dma-bufs; a texel back to
+ * its bytes, exact for every value (heap-import-probe)) */
 #define STAG_HEAP \
-    "#ifdef HEAPSTATE\n" \
     "uint heap_u32(highp vec4 v) { uvec4 u = uvec4(v * 255.0 + 0.5); return u.x | u.y << 8 | u.z << 16 | u.w << 24; }\n" \
-    "uvec2 heap_u64(highp vec4 v) { uvec4 u = uvec4(v * 65535.0 + 0.5); return uvec2(u.x | u.y << 16, u.z | u.w << 16); }\n" \
-    "#endif\n"
+    "uvec2 heap_u64(highp vec4 v) { uvec4 u = uvec4(v * 65535.0 + 0.5); return uvec2(u.x | u.y << 16, u.z | u.w << 16); }\n"
 static const char *stag_cs =
     "#version 310 es\n"
     "precision highp int; precision highp uimage2D; precision highp usampler2D; precision highp image2D;\n"
     "layout(local_size_x = WX, local_size_y = WY) in;\n"
-    "#ifdef HEAPSTATE\n"
     "uniform usampler2D HS, OC, GM;\nuniform highp sampler2D CS, TT;\n"
-    "#else\n"
-    "uniform usampler2D HS, CS, TT, OC, GM;\n"
-    "#endif\n"
     "uniform int f6, n, pay, R, gb, f62, jlo, jhi, gG, gK, pcap, fm;\n"
     "#ifdef G1C\n"             /* (G 1 = n 1 at compile time: A2/1's steps folded) */
     "#define gG 1\n#define n 1\n#define jlo 0\n#define jhi 7\n"
@@ -1021,15 +976,9 @@ static const char *stag_cs =
     "layout(rgba8, binding = 3) writeonly uniform image2D F;\n"
     "#endif\n"
     "layout(rgba32ui, binding = 0) writeonly uniform uimage2D H;\n"
-    "#ifdef HEAPSTATE\n"
     "layout(rgba8, binding = 1) writeonly uniform highp image2D C;\n"
-    "#else\n"
-    "layout(r32ui, binding = 1) writeonly uniform uimage2D C;\n"
-    "#endif\n"
     "layout(r32ui, binding = 2) writeonly uniform uimage2D O;\n"
-    "#ifdef LANES\n"
     "layout(rgba8, binding = 5) writeonly uniform highp image2D A;\n"
-    "#endif\n"
     "#if TSKIP\n"
     "layout(r32ui, binding = 4) writeonly uniform highp uimage2D AT;\n"
     "uniform highp usampler2D ATS;\n"
@@ -1236,28 +1185,11 @@ static const char *stag_cs =
      * pass is latency-bound, not bandwidth-bound: each dependent round of
      * fetches cost ~1 ms a full panel); NOHOIST: where they are used */
     "#ifndef NOHOIST\n"
-    "#ifndef LANES\n"
-    "#ifdef HEAPSTATE\n"
-    "  uvec2 t2_ = heap_u64(texelFetch(TT, c, 0));\n"
-    "#else\n"
-    "  uvec2 t2_ = texelFetch(TT, c, 0).rg;\n"
-    "#endif\n"
-    "#endif\n"
     "  uvec4 oc4_ = texelFetch(OC, ivec2(c.x & 7, c.y & 63), 0);\n"
-    /* COLDLIN (timing/test only): the cold state linear, a
-     * pixel a texel (x = word * 8 + pixel), all 8 of a word read (one line):
-     * the one-state design's D. Not with SBIT; the default unchanged */
-    "#ifdef COLDLIN\n"
+    /* the cold state = the engine's D: a pixel a texel (x = word * 8 +
+     * pixel), all 8 of a word read (one line) */
     "  uint cv_[8];\n"
-    "#ifdef HEAPSTATE\n"
     "  for (int k = 0; k < 8; k++) cv_[k] = heap_u32(texelFetch(CS, ivec2(c.x * 8 + k, c.y), 0));\n"
-    "#else\n"
-    "  for (int k = 0; k < 8; k++) cv_[k] = texelFetch(CS, ivec2(c.x * 8 + k, c.y), 0).r;\n"
-    "#endif\n"
-    "#else\n"
-    "  uint cv_[NJ];\n"
-    "  for (int k = 0; k < NJ; k++) cv_[k] = texelFetch(CS, ivec2(min(jlo + k, 7) << " STR(CPLANE_SH) " | c.x, c.y), 0).r;\n"
-    "#endif\n"
     "#endif\n"
 
     /* two pixels a uint: age = f6 - start (mod 64), driving = ph && age < n,
@@ -1281,14 +1213,12 @@ static const char *stag_cs =
     "  sm &= gm.x;\n"
     "#ifdef NOSM\n  sm = 0u;\n#endif\n"
     "  if (sm != 0u) {\n"
-    /* LANES (stagger_state=lanes, ; epd-stagger.c px_lane): T
-     * is the engine's (folded: 4 rows a texel row), its bytes target 5 |
-     * tog | arm | evict; a parked lane (level class 3) of the group's frame
-     * with arm (no evict) takes D's state (its hot bits as stag_load_cs makes
-     * them) and decides with the rest; a lane done with evict parks, its
+    /* the lanes (epd-stagger.c px_lane): T is the engine's (folded: 4
+     * rows a texel row), its bytes target 5 | tog | arm | evict; a parked
+     * lane (level class 3) of the group's frame with arm (no evict) takes D's
+     * state (its hot bits as epd_stag_hotbits makes them) and decides with the rest; a lane done with evict parks, its
      * final D (payrule's budget dropped); parked lanes decide nothing; a word
      * all parked with an evict acks (A: 1 | tog << 1) */
-    "#ifdef LANES\n"
     "    uvec2 t2r = heap_u64(texelFetch(TT, ivec2((c.y & 3) * 240 + c.x, c.y >> 2), 0));\n"
     "    uint arm8 = 0u, ev8 = 0u, pkm = 0u;\n"
     "    for (int j = 0; j < 4; j++) {\n"
@@ -1328,23 +1258,7 @@ static const char *stag_cs =
     "      ST(A, c, vec4(float(1u | ((tb0 >> 5) & 1u) << 1) / 255.0, 0.0, 0.0, 0.0));\n"
     "    }\n"
     "    sm &= ~pkm;\n"
-    "#endif\n"
-    "#if DRAIN\n"
-    "    for (uint m = sm; m != 0u; m &= m - 1u) { uint i = uint(findLSB(m)); q[i >> 1] &= ~(3u << ((i & 1u) << 4)); }\n"
-    "#else\n"
-    "#ifdef LANES\n"
     "    uvec2 t2 = t2r & uvec2(0x1F1F1F1Fu);\n"
-    "#else\n"
-    "#ifdef NOHOIST\n"
-    "#ifdef HEAPSTATE\n"
-    "    uvec2 t2 = heap_u64(texelFetch(TT, c, 0));\n"
-    "#else\n"
-    "    uvec2 t2 = texelFetch(TT, c, 0).rg;\n"
-    "#endif\n"
-    "#else\n"
-    "    uvec2 t2 = t2_;\n"
-    "#endif\n"
-    "#endif\n"
     "    uint cm = 0u, tw = 0u;\n"
     "#ifndef SMLOOP\n"
     /* all 8 pixels at once: tc (target white) per byte, t >= the threshold
@@ -1417,68 +1331,23 @@ static const char *stag_cs =
      * a GPU load, deterministic; not a cache-invalidate race: an idle batch
      * between the passes did not help) */
     "#ifdef NOHOIST\n"
-    "#ifndef COLDLIN\n"
-    "      uint po = texelFetch(OC, ivec2(c.x & 7, c.y & 63), 0).g;\n"
-    "#endif\n"
     /* NJ 8 (G 1): the 8 reads in registers, shifted through the loop (no
      * indexed array) */
     "#if NJ == 8\n"
     "#ifdef XNOCVF\n"
     "#define CVF(j) (uint(c.x) * uint(j + 1) & 0x7FFu)\n"
-    "#elif defined(HEAPSTATE)\n"
-    "#define CVF(j) heap_u32(texelFetch(CS, ivec2(c.x * 8 + (j), c.y), 0))\n"
-    "#elif defined(COLDLIN)\n"
-    "#define CVF(j) texelFetch(CS, ivec2(c.x * 8 + (j), c.y), 0).r\n"
     "#else\n"
-    "#define CVF(j) texelFetch(CS, ivec2((j) << " STR(CPLANE_SH) " | c.x, c.y), 0).r\n"
+    "#define CVF(j) heap_u32(texelFetch(CS, ivec2(c.x * 8 + (j), c.y), 0))\n"
     "#endif\n"
     "      uint c0 = CVF(0), c1 = CVF(1), c2 = CVF(2), c3 = CVF(3), c4 = CVF(4), c5 = CVF(5), c6 = CVF(6), c7 = CVF(7);\n"
-    "#elif defined(COLDLIN)\n"
+    "#else\n"
     "      uint cvs[8];\n"
-    "#ifdef HEAPSTATE\n"
     "      for (int k = 0; k < 8; k++) cvs[k] = heap_u32(texelFetch(CS, ivec2(c.x * 8 + k, c.y), 0));\n"
-    "#else\n"
-    "      for (int k = 0; k < 8; k++) cvs[k] = texelFetch(CS, ivec2(c.x * 8 + k, c.y), 0).r;\n"
     "#endif\n"
     "#else\n"
-    "      uint cvs[NJ];\n"
-    "      for (int k = 0; k < NJ; k++) {\n"
-    "        int j = min(jlo + k, 7);\n"
-    "        cvs[k] = texelFetch(CS, ivec2(j << " STR(CPLANE_SH) " | c.x, c.y), 0).r;\n"
-    "      }\n"
-    "#endif\n"
-    "#elif defined(COLDLIN)\n"
     "      uint cvs[8] = cv_;\n"
-    "#else\n"
-    "      uint po = oc4_.y;\n"
-    "      uint cvs[NJ] = cv_;\n"
     "#endif\n"
-    /* SBIT (stripes, NJ 8, NOHOIST; opt-in, GLASSINE_STAG_DEFS): by the set bits
-     * of cm, not by octant: a wave pays its busiest lane's pixels, not 8
-     * steps; ip: OC .g inverted (a pixel's octant), the 8 cold reads
-     * (already in registers) indexed (A509 idle, SWY 64, ctl 1
-     * static 6.73 -> 6.23 ms, window 5.59 -> 5.26, ctl 3 static 5.47 -> 5.10,
-     * scroll equal; its load gate is owed) */
-    "#if defined(SBIT) && STRIPE && NJ == 8 && defined(NOHOIST) && !defined(COLDLIN)\n"
-    "      uint cva[8] = uint[8](c0, c1, c2, c3, c4, c5, c6, c7), ip = 0u;\n"
-    "      for (int jj = 0; jj < 8; jj++) ip |= uint(jj) << (3u * ((po >> (3u * uint(jj))) & 7u));\n"
-    "      for (uint mb = cm; mb != 0u; mb &= mb - 1u) {\n"
-    "        uint i = uint(findLSB(mb));\n"
-    "        int j = int((ip >> (3u * i)) & 7u);\n"
-    "#ifdef XNOIDX\n"           /* (X*: timing: no dynamic index in the loop, wrong results; Fable round 5) */
-    "        uint cvk = c0;\n"
-    "#else\n"
-    "        uint cvk = cva[j];\n"
-    "#endif\n"
-    "#define CVK cvk\n"
-    "#else\n"
-    "#ifdef COLDLIN\n"           /* (by pixel: k = the pixel; the group's pixels are cm's) */
     "      for (int k = 0; k < 8; k++) {\n"
-    "#else\n"
-    "      for (int k = 0; k < NJ; k++) {\n"
-    "        int j = jlo + k;\n"
-    "        if (j > jhi) break;\n"
-    "#endif\n"
     "#if NJ == 8 && defined(NOHOIST)\n"   /* (every turn, before the continue: octant k's in c0) */
     "        uint cvk = c0;\n"
     "        c0 = c1; c1 = c2; c2 = c3; c3 = c4; c4 = c5; c5 = c6; c6 = c7;\n"
@@ -1486,13 +1355,8 @@ static const char *stag_cs =
     "#else\n"
     "#define CVK cvs[k]\n"
     "#endif\n"
-    "#ifdef COLDLIN\n"
     "        uint i = uint(k);\n"
-    "#else\n"
-    "        uint i = (po >> (3u * uint(j))) & 7u;\n"
-    "#endif\n"
     "        if (((cm >> i) & 1u) == 0u) continue;\n"
-    "#endif\n"
     "#ifdef XNOIDX\n"
     "#define QI 0\n"
     "#else\n"
@@ -1509,21 +1373,12 @@ static const char *stag_cs =
     "        w |= stp(i, h, cv, (tw >> i) & 1u);\n"
     "#endif\n"
     "        q[QI] = (q[QI] & ~(65535u << sh)) | h << sh;\n"
-    "#ifdef COLDLIN\n"
-    "#ifdef HEAPSTATE\n"
     "        ST(C, ivec2(c.x * 8 + int(i), c.y), unpackUnorm4x8(cv));\n"
-    "#else\n"
-    "        ST(C, ivec2(c.x * 8 + int(i), c.y), uvec4(cv));\n"
-    "#endif\n"
-    "#else\n"
-    "        ST(C, ivec2(j << " STR(CPLANE_SH) " | c.x, c.y), uvec4(cv));\n"
-    "#endif\n"
     "#if TSKIP\n"
     "        busy = busy || cv != CVK;\n"
     "#endif\n"
     "      }\n"
     "    }\n"
-    "#endif\n"
     "    uvec4 q2 = uvec4(q[0], q[1], q[2], q[3]);\n"
     "    if (q2 != q0) ST(H, c, q2);\n"
     "#if TSKIP\n"
@@ -1569,18 +1424,18 @@ static int stag_count_on(void)
     return on;
 }
 
-/* the program of mode k = ctl | pay on << 1 | dither << 2 | drain << 3 | direct << 4,
+/* the program of mode k = ctl | pay on << 1 | dither << 2 | direct << 4,
  * + 32 x nj (the octants a group spans: the cold reads of a word; 8 as 0), + 256 x
  * (ctl - 1) for ctl 2 and 3, + 1024 for payrule 1 (ctl >= 1; pay then off)
  * + 2048 LEAD (epd_gpu_stag_lead), + 4096 blocks (with stripes), + 8192 tile skip,
  * + 16384 htop, + 32768 stripes; with stripes (nj 8, 0 in the key) + 32 cells,
- * + 64 cells in rank order (CELLR); lanes without stripes, G >= 2: nj 7 (lpx) */
+ * + 64 cells in rank order (CELLR); without stripes, G >= 2: nj 7 (lpx) */
 static GLuint stag_prog(epd_gpu *g, int k)
 {
     if (g->sg.pcs[k]) return g->sg.pcs[k];
     int nj = k >> 15 & 1 ? 8 : k >> 5 & 7 ? k >> 5 & 7 : 8;   /* (8, G 1: 0 in the key; stripes: 8, the bits the cells') */
     const char *defs = getenv("GLASSINE_STAG_DEFS");     /* (timing experiments) */
-    if (stag_count_on()) defs = g->sg.lanes ? "#define COUNT 1" : g->sg.heapstate ? "#define COUNT 1\n#define COLDLIN 1\n#define HEAPSTATE 1" : g->sg.coldlin ? "#define COUNT 1\n#define COLDLIN 1" : "#define COUNT 1";   /* (the work census, epd_gpu_stag_frame; COLDLIN: C's layout) */
+    if (stag_count_on()) defs = "#define COUNT 1";   /* (the work census, epd_gpu_stag_frame) */
     size_t sn = strlen(stag_cs) + (defs ? strlen(defs) : 0) + 512;    /* (the defines above it) */
     char *src = malloc(sn);
     if (!src) return 0;
@@ -1588,16 +1443,15 @@ static GLuint stag_prog(epd_gpu *g, int k)
      * in (G1C), the octants fetched where used (NOHOIST) (A509,
      * dither scroll 75 -> 21.5 ms) */
     int stw = k >> 15 & 1;
-    /* lanes, per-pixel groups (blue noise, G >= 2; nj 7 in the key, a value
-     * the octants never take): the cold is linear, so no octants; the 8 reads
+    /* per-pixel groups (blue noise, G >= 2; nj 7 in the key, a value the
+     * octants never take): the cold is linear, so no octants; the 8 reads
      * where used, in registers (NOHOIST, NJ 8), G and n stay uniforms */
-    int lpx = g->sg.lanes && !stw && nj == 7;
+    int lpx = !stw && nj == 7;
     if (lpx) nj = 8;
-    snprintf(src, sn, "#version 310 es\n%s%s%s%s%s%s#define STRIPE %d\n#define WX %d\n#define WY %d\n#define CTL %d\n#define PAY %d\n#define DITH %d\n#define DRAIN %d\n#define DIRECT %d\n#define NJ %d\n#define PRULE %d\n#define TSKIP %d\n#define HTOP %d\n%s\n%s",
-             g->sg.lanes ? "#define COLDLIN 1\n#define HEAPSTATE 1\n#define LANES 1\n" : "",
+    snprintf(src, sn, "#version 310 es\n%s%s%s%s%s#define STRIPE %d\n#define WX %d\n#define WY %d\n#define CTL %d\n#define PAY %d\n#define DITH %d\n#define DIRECT %d\n#define NJ %d\n#define PRULE %d\n#define TSKIP %d\n#define HTOP %d\n%s\n%s",
              k >> 11 & 1 ? "#define LEAD 1\n" : "", stw && k >> 12 & 1 ? "#define BLOCKS 1\n" : "",
              stw && k >> 5 & 1 ? "#define CELLS 1\n" : "", stw && k >> 6 & 1 ? "#define CELLR 1\n" : "",
-             stw || lpx ? "#define NOHOIST 1\n" : nj == 8 ? "#define G1C 1\n#define NOHOIST 1\n" : "", stw, stw ? 8 : 32, stw ? g->sg.swy : g->sg.wy, (k & 1) + (k >> 8 & 3), k >> 1 & 1, k >> 2 & 1, k >> 3 & 1, k >> 4 & 1, nj, k >> 10 & 1, k >> 13 & 1, k >> 14 & 1, defs ? defs : "", stag_cs + strlen("#version 310 es\n"));
+             stw || lpx ? "#define NOHOIST 1\n" : nj == 8 ? "#define G1C 1\n#define NOHOIST 1\n" : "", stw, stw ? 8 : 32, stw ? g->sg.swy : g->sg.wy, (k & 1) + (k >> 8 & 3), k >> 1 & 1, k >> 2 & 1, k >> 4 & 1, nj, k >> 10 & 1, k >> 13 & 1, k >> 14 & 1, defs ? defs : "", stag_cs + strlen("#version 310 es\n"));
     GLuint c = shader(g, GL_COMPUTE_SHADER, src);
     free(src);
     if (!c) return 0;
@@ -1613,11 +1467,6 @@ static GLuint stag_prog(epd_gpu *g, int k)
     return g->sg.pcs[k] = p;
 }
 
-/* load: the pixels of the box (words x0 x1, rows y0 y1) whose LC value has
- * bit 12 (loaded on the CPU since the last load) into their cold plane and
- * hot half, the hot bits made from the cold state (epd_stag_hotbits; rcp =
- * R, ctl, pay); clr: the box parked (enter). store: the box's cold state
- * into LC, linear (the exit's readback) */
 /* the tile skip's mark pass: the tiles of a changed rect (tiles x0..x1, y0..y1,
  * exclusive) get the coming frame's id, as if they had work */
 static const char *stag_mark_cs =
@@ -1637,109 +1486,6 @@ static const char *stag_mark_cs =
     "  if (t.x < box.y && t.y < box.w) ST(AT, t, uvec4(fid));\n"
     "}\n";
 
-static const char *stag_load_cs =
-    "#version 310 es\n"
-    "precision highp int; precision highp uimage2D; precision highp usampler2D;\n"
-    "layout(local_size_x = 32, local_size_y = 8) in;\n"
-    "uniform usampler2D HS, LS, OC;\n"
-    "uniform ivec4 box;\n"
-    "uniform ivec3 rcp;\n"
-    "uniform int clr;\n"
-    "layout(rgba32ui, binding = 0) writeonly uniform uimage2D H;\n"
-    "#ifdef HEAPSTATE\n"
-    "layout(rgba8, binding = 1) writeonly uniform highp image2D C;\n"
-    "#else\n"
-    "layout(r32ui, binding = 1) writeonly uniform uimage2D C;\n"
-    "#endif\n"
-    STAG_ST
-    "void main() {\n"
-    "#ifdef LEAD\n"               /* (the leading row: the box's first words, clamped into it: every lane works) */
-    "  bool lead = gl_WorkGroupID.y == 0u;\n"
-    "  ivec2 c = lead ? min(ivec2(gl_GlobalInvocationID.xy) + box.xz, box.yw - 1) : ivec2(gl_GlobalInvocationID.xy) - ivec2(0, 8) + box.xz;\n"
-    "#else\n"
-    "  ivec2 c = ivec2(gl_GlobalInvocationID.xy) + box.xz;\n"
-    "#endif\n"
-    "  if (c.x >= box.y || c.y >= box.w) return;\n"
-    "  uint oq = texelFetch(OC, ivec2(c.x & 7, c.y & 63), 0).r;\n"
-    "  if (clr != 0) {\n"
-    "    uint pk = 0x40004000u;   /* EPD_STAG_PARKED, two pixels */\n"
-    "    ST(H, c, uvec4(pk));\n"
-    "#ifdef COLDLIN\n"
-    "#ifdef HEAPSTATE\n"
-    "    for (uint i = 0u; i < 8u; i++) ST(C, ivec2(c.x * 8 + int(i), c.y), vec4(0.0));\n"
-    "#else\n"
-    "    for (uint i = 0u; i < 8u; i++) ST(C, ivec2(c.x * 8 + int(i), c.y), uvec4(0u));\n"
-    "#endif\n"
-    "#else\n"
-    "    for (uint i = 0u; i < 8u; i++) ST(C, ivec2(int(((oq >> (4u * i)) & 15u) << " STR(CPLANE_SH) ") | c.x, c.y), uvec4(0u));\n"
-    "#endif\n"
-    "    return;\n"
-    "  }\n"
-    "  uvec4 q0 = texelFetch(HS, c, 0);\n"
-    "  uint q[4] = uint[4](q0.x, q0.y, q0.z, q0.w);\n"
-    "  bool ch = false;\n"
-    "  for (uint i = 0u; i < 8u; i++) {\n"
-    "    uint v = texelFetch(LS, ivec2(c.x * 8 + int(i), c.y), 0).r;\n"
-    "    if ((v & 4096u) == 0u) continue;\n"
-    "    v &= ~4096u;\n"
-    "#ifdef COLDLIN\n"
-    "#ifdef HEAPSTATE\n"
-    "    ST(C, ivec2(c.x * 8 + int(i), c.y), unpackUnorm4x8(v));\n"
-    "#else\n"
-    "    ST(C, ivec2(c.x * 8 + int(i), c.y), uvec4(v));\n"
-    "#endif\n"
-    "#else\n"
-    "    ST(C, ivec2(int(((oq >> (4u * i)) & 15u) << " STR(CPLANE_SH) ") | c.x, c.y), uvec4(v));\n"
-    "#endif\n"
-    "    int l = int(v & 31u), op = int((v >> 5) & 63u), dc = int(v) >> 16;\n"
-    "    uint lv = l == 0 ? 0u : l == 30 ? 1u : 2u;\n"
-    "    uint set = (lv == 0u ? op == 0 : lv == 1u ? op == rcp.x : false) ? 1u : 0u;\n"
-    "    int owe = lv == 1u ? -dc : dc;\n"
-    "    uint due = lv < 2u && rcp.y != 0 && rcp.z > 0 && owe >= rcp.z ? 1u : 0u;\n"
-    "    uint sh = (i & 1u) << 4;\n"
-    "    q[i >> 1u] = (q[i >> 1u] & ~(65535u << sh)) | (lv << 12 | set << 14 | due << 15) << sh;\n"
-    "    ch = true;\n"
-    "  }\n"
-    "#ifdef LEAD\n"
-    "  ch = ch || lead;\n"     /* (a leading lane with nothing fresh stores too) */
-    "#endif\n"
-    "  if (ch) ST(H, c, uvec4(q[0], q[1], q[2], q[3]));\n"
-    "}\n";
-static const char *stag_store_cs =
-    "#version 310 es\n"
-    "precision highp int; precision highp uimage2D; precision highp usampler2D;\n"
-    "layout(local_size_x = 32, local_size_y = 8) in;\n"
-    "#ifdef HEAPSTATE\n"
-    "uniform usampler2D OC;\nuniform highp sampler2D CS;\n"
-    "#else\n"
-    "uniform usampler2D CS, OC;\n"
-    "#endif\n"
-    "uniform ivec4 box;\n"
-    "layout(r32ui, binding = 0) writeonly uniform uimage2D L;\n"
-    STAG_ST
-    STAG_HEAP
-    "void main() {\n"
-    "#ifdef LEAD\n"               /* (as the load's) */
-    "  bool lead = gl_WorkGroupID.y == 0u;\n"
-    "  ivec2 c = lead ? min(ivec2(gl_GlobalInvocationID.xy) + box.xz, box.yw - 1) : ivec2(gl_GlobalInvocationID.xy) - ivec2(0, 8) + box.xz;\n"
-    "#else\n"
-    "  ivec2 c = ivec2(gl_GlobalInvocationID.xy) + box.xz;\n"
-    "#endif\n"
-    "  if (c.x >= box.y || c.y >= box.w) return;\n"
-    "  uint oq = texelFetch(OC, ivec2(c.x & 7, c.y & 63), 0).r;\n"
-    "  for (uint i = 0u; i < 8u; i++)\n"
-    "#ifdef COLDLIN\n"
-    "#ifdef HEAPSTATE\n"
-    "    ST(L, ivec2(c.x * 8 + int(i), c.y), uvec4(heap_u32(texelFetch(CS, ivec2(c.x * 8 + int(i), c.y), 0))));\n"
-    "#else\n"
-    "    ST(L, ivec2(c.x * 8 + int(i), c.y), uvec4(texelFetch(CS, ivec2(c.x * 8 + int(i), c.y), 0).r));\n"
-    "#endif\n"
-    "#else\n"
-    "    ST(L, ivec2(c.x * 8 + int(i), c.y),\n"
-    "               uvec4(texelFetch(CS, ivec2(int(((oq >> (4u * i)) & 15u) << " STR(CPLANE_SH) ") | c.x, c.y), 0).r));\n"
-    "#endif\n"
-    "}\n";
-
 static GLuint cs_prog(epd_gpu *g, const char *src, const char *what)
 {
     GLuint c = shader(g, GL_COMPUTE_SHADER, src);
@@ -1754,263 +1500,7 @@ static GLuint cs_prog(epd_gpu *g, const char *src, const char *what)
 }
 
 
-/* px (GLASSINE_STAG_PX): the step as a fragment pass, one pixel a
- * fragment, the state read at the fragment's own pixel and written in place
- * (A509, an R32UI target read so 200 frames, beside GPU load,
- * bit for bit). The same decisions as stag_cs, per pixel: a pixel of the
- * frame's group, its phase done, skips (phase cleared) as there or steps
- * (stp, the same text); the rest discard */
-static const char *stag_px_fs =
-    "layout(location = 0) out uint oh;\n"
-    "layout(location = 1) out uint oc;\n"
-    "void main() {\n"
-    "  ivec2 p = ivec2(gl_FragCoord.xy);\n"
-    /* (every fetch up front, before any branch: the A509 gave wrong state for
-     * one 8 x 8 block beside another process's GPU work with fetches after the
-     * discards, as the word pass did) */
-    "  uint h = texelFetch(PHS, p, 0).r, cv = texelFetch(PCS, p, 0).r;\n"
-    "  uint rk = texelFetch(RK, p & 63, 0).r;\n"
-    "  uvec2 t2 = texelFetch(TT, ivec2(p.x >> 3, p.y), 0).rg;\n"
-    "#if PP\n"
-    "#define SKIP { oh = h; oc = cv; return; }\n"
-    "#else\n"
-    "#define SKIP discard;\n"
-    "#endif\n"
-    "  uint grk = stw > 0 ? (bitfieldReverse(uint(p.x / stw) & 31u) >> 27) << 7 : rk & 65535u;\n"   /* (epd_stag_srank) */
-    "  if (int((grk * uint(gG)) >> 12) != fm) SKIP\n"
-
-    "  uint ph = h & 3u, k = (h >> 2) & 15u, age = (uint(f6) - (h >> 6)) & 63u;\n"
-    "#if CTL >= 2\n"
-    "  if (ph != 0u && age < k) SKIP\n"
-    "#else\n"
-    "  if (ph != 0u && age <= k) SKIP\n"
-    "#endif\n"
-
-    "#if DRAIN\n"
-    "  h &= ~3u;\n"
-    "#else\n"
-    "  uint t = (((p.x & 7) < 4 ? t2.x : t2.y) >> (8u * uint(p.x & 3))) & 255u;\n"
-    "  uint lv = (h >> 12) & 3u, set = (h >> 14) & 1u, due = (h >> 15) & 1u, tc;\n"
-    "  bool ok;\n"
-    "  tc = t >= (DITH != 0 ? rk >> 16 : 16u) ? 1u : 0u;\n"
-    "  ok = lv == tc;\n"
-    "#if CTL\n"
-    "  ok = ok && set != 0u;\n"
-    "#if PAY\n"
-    "  ok = ok && due == 0u;\n"
-    "#endif\n"
-    "#endif\n"
-    "  if (ok) h &= ~3u;\n"
-    "  else stp(0u, h, cv, tc);\n"
-    "#endif\n"
-    /* (each output written once, at the end: no early return) */
-    "  oh = h; oc = cv;\n"
-    "}\n";
-
-/* px: the load (as stag_load_cs: the pixels of LS with bit 12, their hot bits
- * made from the cold state) and the enter's clear (clr: parked, 0) over the
- * scissor box; the pack: the frame's drive bits per word into WD (a pixel
- * drives while its phase runs, age < n: the step pass's result) */
-static const char *stag_px_load_fs =
-    "#version 310 es\n"
-    "precision highp int; precision highp usampler2D;\n"
-    "uniform usampler2D LS;\n"
-    "uniform ivec3 rcp;\n"
-    "uniform int clr;\n"
-    "layout(location = 0) out uint oh;\n"
-    "layout(location = 1) out uint oc;\n"
-    "layout(location = 2) out uint oh2;\n"     /* (pp: the other pair, fbld) */
-    "layout(location = 3) out uint oc2;\n"
-    "void main() {\n"
-    "  uint v = clr != 0 ? 4096u : texelFetch(LS, ivec2(gl_FragCoord.xy), 0).r;\n"
-    "  if ((v & 4096u) == 0u) discard;\n"
-    "  v &= ~4096u;\n"
-    "  int l = int(v & 31u), op = int((v >> 5) & 63u), dc = int(v) >> 16;\n"
-    "  uint lv = l == 0 ? 0u : l == 30 ? 1u : 2u;\n"
-    "  uint set = (lv == 0u ? op == 0 : lv == 1u ? op == rcp.x : false) ? 1u : 0u;\n"
-    "  int owe = lv == 1u ? -dc : dc;\n"
-    "  uint due = lv < 2u && rcp.y != 0 && rcp.z > 0 && owe >= rcp.z ? 1u : 0u;\n"
-    "  oh = clr != 0 ? 16384u : lv << 12 | set << 14 | due << 15;\n"   /* (clr: EPD_STAG_PARKED, 0) */
-    "  oc = v;\n"
-    "  oh2 = oh; oc2 = oc;\n"
-    "}\n";
-static const char *stag_px_copy_fs =
-    "#version 310 es\n"
-    "precision highp int; precision highp usampler2D;\n"
-    "uniform usampler2D PHS2, PCS2;\n"
-    "layout(location = 0) out uint oh;\n"
-    "layout(location = 1) out uint oc;\n"
-    "void main() {\n"
-    "  ivec2 p = ivec2(gl_FragCoord.xy);\n"
-    "  oh = texelFetch(PHS2, p, 0).r; oc = texelFetch(PCS2, p, 0).r;\n"
-    "}\n";
-static const char *stag_px_pack_fs =
-    "#version 310 es\n"
-    "precision highp int; precision highp usampler2D;\n"
-    "uniform usampler2D PHS, PHS2;\n"
-    "uniform int f6, stw, gG;\n"
-    "uniform uint pm;\n"
-    "layout(location = 0) out uint ow;\n"
-    "void main() {\n"
-    "  ivec2 c = ivec2(gl_FragCoord.xy);\n"
-    "  uint gi = stw > 0 ? (((bitfieldReverse(uint(c.x * 8 / stw) & 31u) >> 27) << 7) * uint(gG)) >> 12 : 0u;\n"
-    "  bool b = ((pm >> gi) & 1u) != 0u;\n"      /* (pp: the word's group lives in pair 2) */
-    "  uint w = 0u;\n"
-    "  for (int i = 0; i < 8; i++) {\n"
-    "    ivec2 q = ivec2(c.x * 8 + i, c.y);\n"
-    "    uint h = b ? texelFetch(PHS2, q, 0).r : texelFetch(PHS, q, 0).r, ph = h & 3u;\n"
-    "    if (ph != 0u && ((uint(f6) - (h >> 6)) & 63u) < ((h >> 2) & 15u)) w |= ph << uint(14 - 2 * i);\n"
-    "  }\n"
-    "  ow = w;\n"
-    "}\n";
-
-static GLuint fs_prog(epd_gpu *g, const char *src, const char *what)
-{
-    static const char vs31[] =          /* (vs as GLSL ES 3.10: a program's stages share the version) */
-        "#version 310 es\n"
-        "void main() {\n"
-        "  vec2 p = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0;\n"
-        "  gl_Position = vec4(p, 0.0, 1.0);\n"
-        "}\n";
-    GLuint v = shader(g, GL_VERTEX_SHADER, vs31), f = shader(g, GL_FRAGMENT_SHADER, src);
-    if (!v || !f) return 0;
-    GLuint p = g->glCreateProgram();
-    g->glAttachShader(p, v);
-    g->glAttachShader(p, f);
-    g->glLinkProgram(p);
-    GLint ok = 0;
-    g->glGetProgramiv(p, GL_LINK_STATUS, &ok);
-    if (!ok) { fprintf(stderr, "epd-gpu: staggered steps' %s pass: link failed\n", what); return 0; }
-    return p;
-}
-
-/* the px step program of mode k (stag_prog's key; direct, nj, tile skip ignored):
- * stag_cs's tables and stp, then stag_px_fs */
-enum { GS_PH = GS_H, GS_PC = GS_C, GS_RK = GS_OC, GS_PH2 = 8, GS_PC2 = 9 };
-static GLuint stag_px_prog(epd_gpu *g, int k)
-{
-    if (g->sg.ppx[k]) return g->sg.ppx[k];
-    const char *a = strstr(stag_cs, "#if HTOP\n"), *b = strstr(stag_cs, "#if DIRECT\n");
-    const char *c = strstr(stag_cs, "#ifdef XTRIV\n"), *d = strstr(stag_cs, "void main() {");
-    if (!a || !b || !c || !d || b < a || d < c) return 0;
-    const char *defs = getenv("GLASSINE_STAG_DEFS");
-    size_t sn = (size_t)(b - a) + (size_t)(d - c) + strlen(stag_px_fs) + (defs ? strlen(defs) : 0) + 640;
-    char *src = malloc(sn);
-    if (!src) return 0;
-    snprintf(src, sn, "#version 310 es\nprecision highp int; precision highp usampler2D;\n"
-             "#define PP %d\n#define CTL %d\n#define PAY %d\n#define DITH %d\n#define DRAIN %d\n#define DIRECT 0\n#define NJ %d\n#define PRULE %d\n#define TSKIP 0\n#define STRIPE 0\n#define HTOP %d\n%s\n"
-             "uniform usampler2D PHS, PCS, TT, RK;\nuniform int f6, n, pay, R, gG, gK, pcap, fm, stw;\n%.*s%.*s%s",
-             g->sg.pp, (k & 1) + (k >> 8 & 3), k >> 1 & 1, k >> 2 & 1, k >> 3 & 1, k >> 5 & 1 ? 4 : 8, k >> 10 & 1, k >> 14 & 1, defs ? defs : "",
-             (int)(b - a), a, (int)(d - c), c, stag_px_fs);
-    GLuint p = fs_prog(g, src, "px step");
-    free(src);
-    if (!p) return 0;
-    g->glUseProgram(p);
-    static const struct { const char *n; int u; } m[] = { { "PHS", GS_PH }, { "PCS", GS_PC }, { "TT", GS_T }, { "RK", GS_RK } };
-    for (unsigned i = 0; i < sizeof m / sizeof *m; i++) g->glUniform1i(g->glGetUniformLocation(p, m[i].n), m[i].u);
-    return g->sg.ppx[k] = p;
-}
-
-static int stag_px_open(epd_gpu *g)
-{
-    g->glActiveTexture(GL_TEXTURE0 + GS_PH);
-    g->sg.PH = tex(g, GL_R16UI, EPD_W, EPD_H);
-    g->sg.PC = tex(g, GL_R32UI, EPD_W, EPD_H);
-    {
-        uint32_t rk[64 * 64];
-        epd_stag_dither_need();
-        for (int y = 0; y < 64; y++)
-            for (int x = 0; x < 64; x++) rk[y * 64 + x] = (uint32_t)epd_bn_rank[y][x] | (uint32_t)(2 * epd_stag_dqt[y][x]) << 16;
-        g->sg.RK = tex(g, GL_R32UI, 64, 64);
-        g->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 64, 64, GL_RED_INTEGER, GL_UNSIGNED_INT, rk);
-    }
-    g->glGenFramebuffers(1, &g->sg.fbpx);
-    g->glBindFramebuffer(GL_FRAMEBUFFER, g->sg.fbpx);
-    g->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g->sg.PH, 0);
-    g->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, g->sg.PC, 0);
-    static const GLenum db[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 };
-    g->glDrawBuffers(2, db);
-    if (g->glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) { fprintf(stderr, "epd-gpu: px framebuffer incomplete\n"); return -1; }
-    if (g->sg.pp) {
-        g->glActiveTexture(GL_TEXTURE0 + GS_PH2);
-        g->sg.PH2 = tex(g, GL_R16UI, EPD_W, EPD_H);
-        g->sg.PC2 = tex(g, GL_R32UI, EPD_W, EPD_H);
-        g->glGenFramebuffers(1, &g->sg.fbpx2);
-        g->glBindFramebuffer(GL_FRAMEBUFFER, g->sg.fbpx2);
-        g->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g->sg.PH2, 0);
-        g->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, g->sg.PC2, 0);
-        g->glDrawBuffers(2, db);
-        GLenum s2 = g->glCheckFramebufferStatus(GL_FRAMEBUFFER);
-        g->glGenFramebuffers(1, &g->sg.fbld);
-        g->glBindFramebuffer(GL_FRAMEBUFFER, g->sg.fbld);
-        g->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g->sg.PH, 0);
-        g->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, g->sg.PC, 0);
-        g->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_TEXTURE_2D, g->sg.PH2, 0);
-        g->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT3, GL_TEXTURE_2D, g->sg.PC2, 0);
-        static const GLenum d4[4] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3 };
-        g->glDrawBuffers(4, d4);
-        if (s2 != GL_FRAMEBUFFER_COMPLETE || g->glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-            fprintf(stderr, "epd-gpu: px ping-pong framebuffers incomplete\n");
-            return -1;
-        }
-    }
-    if (!(g->sg.fbwd = fbo_of(g, g->sg.WD))) return -1;
-    if (!(g->sg.pxld = fs_prog(g, stag_px_load_fs, "px load")) || !(g->sg.pxpk = fs_prog(g, stag_px_pack_fs, "px pack"))) return -1;
-    g->glUseProgram(g->sg.pxld);
-    g->glUniform1i(g->glGetUniformLocation(g->sg.pxld, "LS"), GS_LC);
-    g->sg.xl_rcp = g->glGetUniformLocation(g->sg.pxld, "rcp");
-    g->sg.xl_clr = g->glGetUniformLocation(g->sg.pxld, "clr");
-    g->glUseProgram(g->sg.pxpk);
-    g->glUniform1i(g->glGetUniformLocation(g->sg.pxpk, "PHS"), GS_PH);
-    g->sg.xk_f6 = g->glGetUniformLocation(g->sg.pxpk, "f6");
-    g->glUniform1i(g->glGetUniformLocation(g->sg.pxpk, "PHS2"), GS_PH2);
-    g->sg.xk_pm = g->glGetUniformLocation(g->sg.pxpk, "pm");
-    g->sg.xk_stw = g->glGetUniformLocation(g->sg.pxpk, "stw");
-    g->sg.xk_gG = g->glGetUniformLocation(g->sg.pxpk, "gG");
-    if (g->sg.pp) {
-        if (!(g->sg.pxcp = fs_prog(g, stag_px_copy_fs, "px copy"))) return -1;
-        g->glUseProgram(g->sg.pxcp);
-        g->glUniform1i(g->glGetUniformLocation(g->sg.pxcp, "PHS2"), GS_PH2);
-        g->glUniform1i(g->glGetUniformLocation(g->sg.pxcp, "PCS2"), GS_PC2);
-    }
-    if (!stag_px_prog(g, 1 | 4 | 1024 | 2 << 8)) return -1;     /* (ctl 3 payrule dither: checks the source) */
-    g->glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    return 0;
-}
-
-/* px: a pass of prog into fbpx over pixels [x0, x1) x rows [y0, y1) */
-static void stag_px_drawto(epd_gpu *g, GLuint fb, int x0, int x1, int y0, int y1)
-{
-    g->glBindFramebuffer(GL_FRAMEBUFFER, fb);
-    g->glViewport(0, 0, EPD_W, EPD_H);
-    g->glScissor(x0, y0, x1 - x0, y1 - y0);
-    g->glDrawArrays(GL_TRIANGLES, 0, 3);
-}
-
-/* px: the enter's and load's pass (pp: into both pairs) */
-static void stag_px_draw(epd_gpu *g, int x0, int x1, int y0, int y1)
-{
-    stag_px_drawto(g, g->sg.pp ? g->sg.fbld : g->sg.fbpx, x0, x1, y0, y1);
-}
-
-/* px pp: the pixels living in pair 2 copied to pair 1 (pm 0 after) */
-static void stag_px_resolve(epd_gpu *g)
-{
-    if (!g->sg.pp || !g->sg.pm) return;
-    g->glUseProgram(g->sg.pxcp);
-    bind(g, GS_PH2, g->sg.PH2);
-    bind(g, GS_PC2, g->sg.PC2);
-    if (g->sg.pmW <= 0)
-        stag_px_drawto(g, g->sg.fbpx, 0, EPD_W, 0, EPD_H);
-    else
-        for (int x = 0; x < EPD_W; x += g->sg.pmW)
-            if (g->sg.pm >> (epd_stag_srank(x / g->sg.pmW) * g->sg.pmG >> 12) & 1)
-                stag_px_drawto(g, g->sg.fbpx, x, x + g->sg.pmW > EPD_W ? EPD_W : x + g->sg.pmW, 0, EPD_H);
-    g->glFlush();
-    g->sg.pm = 0;
-}
-
-/* the tables by pixel position: OC, GM (and the px engine's RK); their
+/* the tables by pixel position: OC, GM; their
  * dither thresholds from epd_stag_dqt (the engine's pattern), rebuilt when it
  * changes (epd_stag_dgen) */
 static int stag_dtabs(epd_gpu *g)
@@ -2052,18 +1542,10 @@ static int stag_dtabs(epd_gpu *g)
     else g->glBindTexture(GL_TEXTURE_2D, g->sg.GM);
     g->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 8, NGM, GL_RG_INTEGER, GL_UNSIGNED_INT, gm);
     free(gm);
-    if (g->sg.RK) {
-        uint32_t rk[64 * 64];
-        for (int y = 0; y < 64; y++)
-            for (int x = 0; x < 64; x++) rk[y * 64 + x] = (uint32_t)epd_bn_rank[y][x] | (uint32_t)(2 * epd_stag_dqt[y][x]) << 16;
-        g->glBindTexture(GL_TEXTURE_2D, g->sg.RK);
-        g->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 64, 64, GL_RED_INTEGER, GL_UNSIGNED_INT, rk);
-    }
     g->sg.dgen = epd_stag_dgen;
     return 0;
 }
 
-static int stag_heap(epd_gpu *g);
 static int stag_lanes(epd_gpu *g);
 static void stag_lanes_park(epd_gpu *g);
 int epd_gpu_stag_open(epd_gpu *g)
@@ -2109,94 +1591,31 @@ int epd_gpu_stag_open(epd_gpu *g)
         g->sg.AT = tex(g, GL_R32UI, (GW + 7) / 8, EPD_H + g->sg.lr);
         for (int y = 0; y < EPD_H; y++) g->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y, (GW + 7) / 8, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, z);
     }
-    {                                   /* (lanes: the engine's D and T) */
+    {                                   /* the lanes: the engine's D and T (claim_state packed with D/T dma-bufs) */
         const epd_engine *e = g->eng;
-        int px = getenv("GLASSINE_STAG_PX") && atoi(getenv("GLASSINE_STAG_PX")) > 0;
-        g->sg.lanes = epd_stagger_state == 1 && e && e->cst == 1 && e->pk && e->pk->dfd >= 0 && !px;
-        if (epd_stagger_state == 1 && !g->sg.lanes)
-            fprintf(stderr, "epd-gpu: staggered steps: stagger_state=lanes needs claim_state=packed with D/T dma-bufs and the compute path: runs\n");
-    }
-    if (g->sg.lanes)
-        g->sg.coldlin = g->sg.heapstate = 1;
-    else {                              /* (COLDLIN, a timing/test define in GLASSINE_STAG_DEFS: the cold state linear) */
-        const char *dv = getenv("GLASSINE_STAG_DEFS");
-        g->sg.coldlin = dv && strstr(dv, "COLDLIN") != NULL;
-        if (g->sg.coldlin) fprintf(stderr, "epd-gpu: staggered steps: COLDLIN (cold state linear; timing/test only)\n");
-        g->sg.heapstate = dv && strstr(dv, "HEAPSTATE") != NULL;
-        if (g->sg.heapstate && (!g->sg.coldlin || (getenv("GLASSINE_STAG_PX") && atoi(getenv("GLASSINE_STAG_PX")) > 0))) {
-            fprintf(stderr, "epd-gpu: staggered steps: HEAPSTATE needs COLDLIN and the compute path\n");
-            return -2;
+        if (!(e && e->cst == 1 && e->pk && e->pk->dfd >= 0)) {
+            fprintf(stderr, "epd-gpu: staggered steps need the lanes: claim_state=packed with D/T dma-bufs\n");
+            return -3;
         }
     }
-    if (g->sg.lanes) {
-        if (stag_lanes(g)) return -2;
-    } else if (g->sg.heapstate) {       /* (HEAPSTATE: C and T in heap dma-bufs) */
-        if (stag_heap(g)) return -2;
-    } else if (g->sg.coldlin)           /* (linear: x = word * 8 + pixel; written only by the passes, never uploaded) */
-        g->sg.C = tex(g, GL_R32UI, EPD_W, EPD_H + g->sg.lr);
-    else
-        g->sg.C = tex(g, GL_R32UI, 8 * CPLANE, EPD_H + g->sg.lr);  /* planes: x = octant * CPLANE + word (cplane) */
-    if (!g->sg.heapstate) g->sg.T = tex(g, GL_RG32UI, GW, EPD_H);
+    if (stag_lanes(g)) return -2;
     g->sg.WD = tex(g, GL_R32UI, GW, EPD_H + g->sg.lr);
     if (stag_dtabs(g)) return -2;
-    g->glActiveTexture(GL_TEXTURE0 + GS_LC);
-    g->sg.LC = tex(g, GL_R32UI, EPD_W, EPD_H + g->sg.lr);
-    g->sg.LCU = tex(g, GL_R32UI, EPD_W, EPD_H);
-    if (!(g->sg.cbuf = malloc((size_t)EPD_W * EPD_H * 4))) return -2;
-    if (!(g->sg.fbh = fbo_of(g, g->sg.H)) || !(g->sg.fbc = fbo_of(g, g->sg.C)) || !(g->sg.fbl = fbo_of(g, g->sg.LC))) return -2;
-    if (g->sg.coldlin) {                /* (the load and store passes on the linear layout: the define after #version) */
-        const char *pre = g->sg.heapstate ? "#version 310 es\n#define COLDLIN 1\n#define HEAPSTATE 1\n" : "#version 310 es\n#define COLDLIN 1\n";
-        size_t vn = strlen("#version 310 es\n"), ln = strlen(stag_load_cs) + strlen(pre), sn = strlen(stag_store_cs) + strlen(pre);
-        char *ls = malloc(ln + 1), *ss = malloc(sn + 1);
-        if (!ls || !ss) { free(ls); free(ss); return -2; }
-        snprintf(ls, ln + 1, "%s%s", pre, stag_load_cs + vn);
-        snprintf(ss, sn + 1, "%s%s", pre, stag_store_cs + vn);
-        g->sg.pload = cs_prog(g, ls, "load");
-        g->sg.pstore = cs_prog(g, ss, "store");
-        free(ls);
-        free(ss);
-        if (!g->sg.pload || !g->sg.pstore) return -2;
-    } else if (!(g->sg.pload = cs_prog(g, stag_load_cs, "load")) || !(g->sg.pstore = cs_prog(g, stag_store_cs, "store"))) return -2;
+    if (!(g->sg.fbh = fbo_of(g, g->sg.H))) return -2;
     if (!(g->sg.pmark = cs_prog(g, stag_mark_cs, "mark"))) return -2;
     g->sg.m_box = g->glGetUniformLocation(g->sg.pmark, "box");
     g->sg.m_fid = g->glGetUniformLocation(g->sg.pmark, "fid");
-    g->glUseProgram(g->sg.pload);
-    g->glUniform1i(g->glGetUniformLocation(g->sg.pload, "HS"), GS_H);
-    g->glUniform1i(g->glGetUniformLocation(g->sg.pload, "LS"), GS_LC);
-    g->glUniform1i(g->glGetUniformLocation(g->sg.pload, "OC"), GS_OC);
-    g->sg.l_box = g->glGetUniformLocation(g->sg.pload, "box");
-    g->sg.l_rcp = g->glGetUniformLocation(g->sg.pload, "rcp");
-    g->sg.l_clr = g->glGetUniformLocation(g->sg.pload, "clr");
-    g->glUseProgram(g->sg.pstore);
-    g->glUniform1i(g->glGetUniformLocation(g->sg.pstore, "CS"), GS_C);
-    g->glUniform1i(g->glGetUniformLocation(g->sg.pstore, "OC"), GS_OC);
-    g->sg.s_box = g->glGetUniformLocation(g->sg.pstore, "box");
-    if (g->sg.lr) {                     /* LEAD: the load, store and mark passes with it defined */
-        const char *pre = g->sg.heapstate ? "#version 310 es\n#define COLDLIN 1\n#define HEAPSTATE 1\n#define LEAD 1\n" :
-                          g->sg.coldlin ? "#version 310 es\n#define COLDLIN 1\n#define LEAD 1\n" : "#version 310 es\n#define LEAD 1\n";
-        const char *srcs[3] = { stag_load_cs, stag_store_cs, stag_mark_cs }, *what[3] = { "load (LEAD)", "store (LEAD)", "mark (LEAD)" };
-        for (int i = 0; i < 3; i++) {
-            size_t vn = strlen("#version 310 es\n"), n = strlen(pre) + strlen(srcs[i]) + 1;
-            char *s = malloc(n);
-            if (!s) return -2;
-            snprintf(s, n, "%s%s", pre, srcs[i] + vn);
-            g->sg.lp[i] = cs_prog(g, s, what[i]);
-            free(s);
-            if (!g->sg.lp[i]) return -2;
-        }
-        g->glUseProgram(g->sg.lp[0]);
-        g->glUniform1i(g->glGetUniformLocation(g->sg.lp[0], "HS"), GS_H);
-        g->glUniform1i(g->glGetUniformLocation(g->sg.lp[0], "LS"), GS_LC);
-        g->glUniform1i(g->glGetUniformLocation(g->sg.lp[0], "OC"), GS_OC);
-        g->sg.ll_box = g->glGetUniformLocation(g->sg.lp[0], "box");
-        g->sg.ll_rcp = g->glGetUniformLocation(g->sg.lp[0], "rcp");
-        g->sg.ll_clr = g->glGetUniformLocation(g->sg.lp[0], "clr");
-        g->glUseProgram(g->sg.lp[1]);
-        g->glUniform1i(g->glGetUniformLocation(g->sg.lp[1], "CS"), GS_C);
-        g->glUniform1i(g->glGetUniformLocation(g->sg.lp[1], "OC"), GS_OC);
-        g->sg.ls_box = g->glGetUniformLocation(g->sg.lp[1], "box");
-        g->sg.lm_box = g->glGetUniformLocation(g->sg.lp[2], "box");
-        g->sg.lm_fid = g->glGetUniformLocation(g->sg.lp[2], "fid");
+    if (g->sg.lr) {                     /* LEAD: the mark pass with it defined */
+        const char *pre = "#version 310 es\n#define LEAD 1\n";
+        size_t vn = strlen("#version 310 es\n"), n = strlen(pre) + strlen(stag_mark_cs) + 1;
+        char *src = malloc(n);
+        if (!src) return -2;
+        snprintf(src, n, "%s%s", pre, stag_mark_cs + vn);
+        g->sg.lp = cs_prog(g, src, "mark (LEAD)");
+        free(src);
+        if (!g->sg.lp) return -2;
+        g->sg.lm_box = g->glGetUniformLocation(g->sg.lp, "box");
+        g->sg.lm_fid = g->glGetUniformLocation(g->sg.lp, "fid");
     }
     g->glBindFramebuffer(GL_FRAMEBUFFER, 0);
     if (!stag_prog(g, 4 << 5)) return -2;      /* (G 2: the scroll's; checks the source) */
@@ -2235,24 +1654,12 @@ int epd_gpu_stag_open(epd_gpu *g)
         g->sg.e_pw = g->glGetUniformLocation(p, "pw");
         g->sg.e_box = g->glGetUniformLocation(p, "box");
     }
-    {
-        const char *v = getenv("GLASSINE_STAG_PX");
-        g->sg.px = v && atoi(v) > 0;
-        v = getenv("GLASSINE_STAG_PXPP");
-        g->sg.pp = g->sg.px && v && atoi(v) > 0;
-        if (g->sg.px && stag_px_open(g) < 0) return -2;
-    }
-    if (g->sg.lanes) stag_lanes_park(g);
+    stag_lanes_park(g);
     g->glUseProgram(g->prog);
     if (g->glGetError() != GL_NO_ERROR) { fprintf(stderr, "epd-gpu: staggered steps: GL error in setup\n"); return -2; }
     g->sg.on = 1;
     return 0;
 }
-
-/* (pixel (x, y)'s cold state sits in column (rank >> 9) * CPLANE + x / 8 of
- * C: a word's pixels in the plane of their octant, word-stratified blue noise
- * = one pixel of each per word, so a pixel on its group's frame reads and
- * writes its own 4 bytes; the load and store passes map it) */
 
 /* a compute pass of prog over the words [x0, x1) x rows [y0, y1) */
 /* a rect of words x0..x1, rows y0..y1 changed (targets or state): the tile
@@ -2272,28 +1679,19 @@ static void stag_note(epd_gpu *g, int x0, int x1, int y0, int y1)
     g->sg.rbx[g->sg.nrbx++] = (typeof(g->sg.rbx[0])){ x0, x1, y0, y1, g->sg.fid };
 }
 
-/* LEAD this pass (epd_gpu_stag_lead, with the scratch rows; not px, whose
- * passes are draws): taken once per call, the program and its dispatch agree */
+/* LEAD this pass (epd_gpu_stag_lead, with the scratch rows): taken once per
+ * call, the program and its dispatch agree */
 static int stag_lead(epd_gpu *g)
 {
     if (epd_gpu_stag_lead > 0 && !g->sg.lr && !g->sg.lwarn) {
         g->sg.lwarn = 1;
         fprintf(stderr, "epd-gpu: staggered steps: LEAD on after the open: no scratch rows, off until the next open\n");
     }
-    return epd_gpu_stag_lead > 0 && g->sg.lr && !g->sg.px;
+    return epd_gpu_stag_lead > 0 && g->sg.lr;
 }
 
-/* lead: one leading workgroup row (the program's LEAD form) */
-static void stag_box(epd_gpu *g, GLint loc, int lead, int x0, int x1, int y0, int y1)
-{
-    stag_note(g, x0, x1, y0, y1);
-    g->glUniform4i(loc, x0, x1, y0, y1);
-    g->glDispatchCompute((GLuint)(x1 - x0 + 31) / 32, (GLuint)(y1 - y0 + 7) / 8 + (lead != 0), 1);
-    g->glMemoryBarrier(GL_ALL_BARRIER_BITS);
-}
-
-/* HEAPSTATE (timing/test only, R4): a cached dma-buf (the system heap; else
- * a memfd through /dev/udmabuf: the host's stand-in) */
+/* a cached dma-buf (the system heap; else a memfd through /dev/udmabuf: the
+ * host's stand-in): the lanes' acks A */
 static int stag_heap_buf(size_t len)
 {
     int h = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
@@ -2305,65 +1703,20 @@ static int stag_heap_buf(size_t len)
     }
     if (getenv("HS_SRC") && !strcmp(getenv("HS_SRC"), "heap")) return -1;   /* (the test scripts: the dma-heap only) */
     struct { uint32_t memfd, flags; uint64_t offset, size; } uc = { 0 };
-    int u = open("/dev/udmabuf", O_RDWR | O_CLOEXEC), m = (int)syscall(SYS_memfd_create, "epd-heapstate", 2u /* MFD_ALLOW_SEALING */), fd = -1;
+    int u = open("/dev/udmabuf", O_RDWR | O_CLOEXEC), m = (int)syscall(SYS_memfd_create, "epd-stag-acks", 2u /* MFD_ALLOW_SEALING */), fd = -1;
     if (u >= 0 && m >= 0 && ftruncate(m, (off_t)len) == 0 && fcntl(m, 1033 /* F_ADD_SEALS */, 2 /* F_SEAL_SHRINK */) == 0) {
         uc.memfd = (uint32_t)m; uc.flags = 1; uc.size = len;
         fd = ioctl(u, _IOW('u', 0x42, typeof(uc)) /* UDMABUF_CREATE */, &uc);
-        if (fd >= 0) fprintf(stderr, "epd-gpu: staggered steps: HEAPSTATE on a udmabuf (no dma-heap: the host's stand-in)\n");
+        if (fd >= 0) fprintf(stderr, "epd-gpu: staggered steps: the acks on a udmabuf (no dma-heap: the host's stand-in)\n");
     }
     if (m >= 0) close(m);
     if (u >= 0) close(u);
     return fd;
 }
 
-/* HEAPSTATE: C = D (ABGR8888 EPD_W x (EPD_H + lr), a pixel a texel: sampled and image-stored
- * through one immutable-storage texture), T (ABGR16161616 GW x EPD_H: 8 targets a texel,
- * the RG32UI bytes; written by the CPU through its map); pitches 256-B aligned */
-static int stag_heap(epd_gpu *g)
-{
-    typedef void (*stor_fn)(GLenum, GLeglImageOES, const GLint *);
-    stor_fn ts = (stor_fn)eglGetProcAddress("glEGLImageTargetTexStorageEXT");
-    const char *ex = (const char *)g->glGetString(GL_EXTENSIONS);
-    if (!ts || !ex || !strstr(ex, "GL_EXT_EGL_image_storage") || !g->eglCreateImageKHR) {
-        fprintf(stderr, "epd-gpu: HEAPSTATE: no GL_EXT_EGL_image_storage / dma-buf import\n");
-        return -1;
-    }
-    int dp = (EPD_W * 4 + 255) & ~255, dh = EPD_H + g->sg.lr;
-    g->sg.tpitch = (GW * 8 + 255) & ~255;
-    g->sg.tlen = ((size_t)g->sg.tpitch * EPD_H + 4095) & ~(size_t)4095;
-    g->sg.hfd[0] = stag_heap_buf(((size_t)dp * (size_t)dh + 4095) & ~(size_t)4095);
-    g->sg.hfd[1] = stag_heap_buf(g->sg.tlen);
-    if (g->sg.hfd[0] < 0 || g->sg.hfd[1] < 0) { fprintf(stderr, "epd-gpu: HEAPSTATE: no heap\n"); return -1; }
-    void *tm = mmap(NULL, g->sg.tlen, PROT_READ | PROT_WRITE, MAP_SHARED, g->sg.hfd[1], 0);
-    if (tm == MAP_FAILED) { fprintf(stderr, "epd-gpu: HEAPSTATE: no map of T\n"); return -1; }
-    g->sg.tmap = tm;
-    const EGLint ad[] = { EGL_WIDTH, EPD_W, EGL_HEIGHT, dh, EGL_LINUX_DRM_FOURCC_EXT, 0x34324241 /* ABGR8888 */,
-                          EGL_DMA_BUF_PLANE0_FD_EXT, g->sg.hfd[0], EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0, EGL_DMA_BUF_PLANE0_PITCH_EXT, dp, EGL_NONE };
-    const EGLint at[] = { EGL_WIDTH, GW, EGL_HEIGHT, EPD_H, EGL_LINUX_DRM_FOURCC_EXT, 0x38344241 /* ABGR16161616 */,
-                          EGL_DMA_BUF_PLANE0_FD_EXT, g->sg.hfd[1], EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0, EGL_DMA_BUF_PLANE0_PITCH_EXT, g->sg.tpitch, EGL_NONE };
-    EGLImageKHR di = g->eglCreateImageKHR(g->dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, ad);
-    EGLImageKHR ti = g->eglCreateImageKHR(g->dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, at);
-    if (di == EGL_NO_IMAGE_KHR || ti == EGL_NO_IMAGE_KHR) { fprintf(stderr, "epd-gpu: HEAPSTATE: import refused (0x%x)\n", eglGetError()); return -1; }
-    while (g->glGetError() != GL_NO_ERROR) {}
-    g->glGenTextures(1, &g->sg.C);
-    g->glBindTexture(GL_TEXTURE_2D, g->sg.C);
-    ts(GL_TEXTURE_2D, (GLeglImageOES)di, NULL);
-    g->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    g->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    g->glGenTextures(1, &g->sg.T);
-    g->glBindTexture(GL_TEXTURE_2D, g->sg.T);
-    g->glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, (GLeglImageOES)ti);
-    g->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    g->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    g->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
-    if (g->glGetError() != GL_NO_ERROR) { fprintf(stderr, "epd-gpu: HEAPSTATE: texture setup failed\n"); return -1; }
-    fprintf(stderr, "epd-gpu: staggered steps: HEAPSTATE (C = heap D ABGR8888 pitch %d, T = heap ABGR16161616 pitch %d; timing/test only)\n", dp, g->sg.tpitch);
-    return 0;
-}
-
-/* lanes : the engine's D (C: sampled as CS, stored as image 1)
- * and T (folded) imported, the acks A allocated; storage-EXT textures as
- * stag_heap's. -1: lanes impossible (the open fails: the caller runs runs) */
+/* the lanes: the engine's D (C: sampled as CS, stored as image 1) and T
+ * (folded) imported, the acks A allocated; storage-EXT textures. -1: lanes
+ * impossible (the open fails: the engine does the steps) */
 static int stag_lanes(epd_gpu *g)
 {
     typedef void (*stor_fn)(GLenum, GLeglImageOES, const GLint *);
@@ -2438,13 +1791,12 @@ static void stag_lanes_park(epd_gpu *g)
     g->sg.b4.park = 1;                  /* (ctl 4: its planes too) */
 }
 
-int epd_gpu_stag_lanes(const epd_gpu *g) { return g->sg.on && g->sg.lanes; }
 
-void epd_gpu_stag_lanes_park(epd_gpu *g) { if (g->sg.lanes) stag_lanes_park(g); }
+void epd_gpu_stag_lanes_park(epd_gpu *g) { if (g->sg.on) stag_lanes_park(g); }
 
 int epd_gpu_stag_acks(epd_gpu *g, uint8_t *ack, int y0, int y1)
 {
-    if (!g->sg.lanes) return -1;
+    if (!g->sg.on) return -1;
     if (y0 < 0) y0 = 0;
     if (y1 > EPD_H) y1 = EPD_H;
     if (y1 <= y0) return 0;
@@ -2459,134 +1811,7 @@ int epd_gpu_stag_acks(epd_gpu *g, uint8_t *ack, int y0, int y1)
 }
 
 
-/* the targets of rows [y, y + h), texels [x0, x1), into T */
-static void stag_tup(epd_gpu *g, const epd_stag *s, int x0, int x1, int y, int h)
-{
-    const uint8_t *src = s->tgt + (size_t)y * EPD_W + (size_t)x0 * 8;
-    stag_note(g, x0, x1, y, y + h);
-    if (g->sg.heapstate) {              /* (HEAPSTATE: the rows into the heap T; the frame that read it finished first) */
-        struct dma_buf_sync sy = { DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE };
-        g->glFinish();
-        ioctl(g->sg.hfd[1], DMA_BUF_IOCTL_SYNC, &sy);
-        for (int r = 0; r < h; r++)
-            memcpy(g->sg.tmap + (size_t)(y + r) * (size_t)g->sg.tpitch + (size_t)x0 * 8, src + (size_t)r * EPD_W, (size_t)(x1 - x0) * 8);
-        sy.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
-        ioctl(g->sg.hfd[1], DMA_BUF_IOCTL_SYNC, &sy);
-        return;
-    }
-    bind(g, GS_T, g->sg.T);
-    g->glPixelStorei(GL_UNPACK_ROW_LENGTH, GW);
-    g->glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y, x1 - x0, h, GL_RG_INTEGER, GL_UNSIGNED_INT, src);
-    g->glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-}
-
-void epd_gpu_stag_enter(epd_gpu *g, const epd_stag *s)
-{
-    if (g->sg.lanes) { g->sg.mall = 1; return; }   /* (lanes: H stays parked between runs, nothing to load) */
-    if (g->sg.px) {
-        g->glUseProgram(g->sg.pxld);
-        g->glUniform1i(g->sg.xl_clr, 1);
-        stag_px_draw(g, 0, EPD_W, 0, EPD_H);
-        g->sg.pm = 0;                   /* (pp: both pairs written) */
-        /* (the next pass into fbpx reads what this one wrote: a draw into the
-         * same framebuffer joins this batch (freedreno) and reads its textures
-         * stale; the flush ends it. Host radeonsi too: 3k words a frame differed) */
-        g->glFlush();
-        stag_note(g, 0, GW, 0, EPD_H);
-        stag_tup(g, s, 0, GW, 0, EPD_H);
-        g->glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        g->glUseProgram(g->prog);
-        return;
-    }
-    g->glMemoryBarrier(GL_ALL_BARRIER_BITS);    /* (a frame pass / store of the last run) */
-    bind(g, GS_OC, g->sg.OC);
-    int ld = stag_lead(g);
-    g->glUseProgram(ld ? g->sg.lp[0] : g->sg.pload);
-    g->glUniform1i(ld ? g->sg.ll_clr : g->sg.l_clr, 1);
-    g->glBindImageTexture(0, g->sg.H, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32UI);
-    g->glBindImageTexture(1, g->sg.C, 0, GL_FALSE, 0, GL_WRITE_ONLY, g->sg.heapstate ? GL_RGBA8 : GL_R32UI);
-    stag_box(g, ld ? g->sg.ll_box : g->sg.l_box, ld, 0, GW, 0, EPD_H);
-    stag_tup(g, s, 0, GW, 0, EPD_H);
-    g->glUseProgram(g->prog);
-}
-
-void epd_gpu_stag_load(epd_gpu *g, epd_stag *s, const epd_stag_par *p, epd_rect r)
-{
-    if (r.x < 0) { r.w += r.x; r.x = 0; }
-    if (r.y < 0) { r.h += r.y; r.y = 0; }
-    if (r.x + r.w > EPD_W) r.w = EPD_W - r.x;
-    if (r.y + r.h > EPD_H) r.h = EPD_H - r.y;
-    if (r.w <= 0 || r.h <= 0 || g->sg.lanes) return;   /* (lanes: the arm bits in T) */
-    int x0 = r.x / 8, x1 = (r.x + r.w + 7) / 8, w = (x1 - x0) * 8;   /* whole words */
-    int y0 = -1, y1 = 0;
-    for (int y = r.y; y < r.y + r.h; y++) {     /* the rows with fresh pixels, staged */
-        size_t o = (size_t)y * EPD_W + (size_t)x0 * 8;
-        uint32_t *d = g->sg.cbuf + (size_t)(y - r.y) * w;
-        if (!memchr(s->ld + o, 2, (size_t)w)) { memset(d, 0, (size_t)w * 4); continue; }
-        for (int i = 0; i < w; i++) {
-            int f = s->ld[o + i] == 2;
-            d[i] = f ? s->cold[o + i] | 4096u : 0;
-            if (f) s->ld[o + i] = 1;
-        }
-        if (y0 < 0) y0 = y;
-        y1 = y + 1;
-    }
-    if (y0 < 0) return;
-    /* (an upload into LCU while the GPU still uses it goes through freedreno's
-     * staging blit: the A509's 2D engine writes nothing there, so the entry's
-     * loads were lost and a glFinish before the upload was the
-     * stopgap; our Mesa patch 0003 takes the 3D path on the A509) */
-    while (g->glGetError() != GL_NO_ERROR) {}
-    bind(g, GS_LC, g->sg.LCU);
-    g->glTexSubImage2D(GL_TEXTURE_2D, 0, x0 * 8, y0, w, y1 - y0, GL_RED_INTEGER, GL_UNSIGNED_INT,
-                       g->sg.cbuf + (size_t)(y0 - r.y) * w);
-    g->sg.lerr = g->glGetError();
-    if (g->sg.px) {
-        g->glUseProgram(g->sg.pxld);
-        g->glUniform1i(g->sg.xl_clr, 0);
-        g->glUniform3i(g->sg.xl_rcp, p->R, p->ctl, p->payrule ? 0 : p->pay);
-        stag_px_draw(g, x0 * 8, x1 * 8, y0, y1);
-        g->glFlush();                   /* (as the enter's) */
-        stag_note(g, x0, x1, y0, y1);
-        g->glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        g->glUseProgram(g->prog);
-        return;
-    }
-    bind(g, GS_H, g->sg.H);
-    bind(g, GS_OC, g->sg.OC);
-    int ld = stag_lead(g);
-    g->glUseProgram(ld ? g->sg.lp[0] : g->sg.pload);
-    g->glUniform1i(ld ? g->sg.ll_clr : g->sg.l_clr, 0);
-    g->glUniform3i(ld ? g->sg.ll_rcp : g->sg.l_rcp, p->R, p->ctl, p->payrule ? 0 : p->pay);
-    g->glBindImageTexture(0, g->sg.H, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32UI);
-    g->glBindImageTexture(1, g->sg.C, 0, GL_FALSE, 0, GL_WRITE_ONLY, g->sg.heapstate ? GL_RGBA8 : GL_R32UI);
-    stag_box(g, ld ? g->sg.ll_box : g->sg.l_box, ld, x0, x1, y0, y1);
-    g->glUseProgram(g->prog);
-}
-
-int epd_gpu_stag_load_err(epd_gpu *g) { return (int)g->sg.lerr; }
-
-long epd_gpu_stag_load_probe(epd_gpu *g, epd_rect r, const uint8_t *ld)
-{
-    if (r.x < 0) { r.w += r.x; r.x = 0; }
-    if (r.y < 0) { r.h += r.y; r.y = 0; }
-    if (r.x + r.w > EPD_W) r.w = EPD_W - r.x;
-    if (r.y + r.h > EPD_H) r.h = EPD_H - r.y;
-    if (r.w <= 0 || r.h <= 0) return 0;
-    int x0 = r.x / 8, x1 = (r.x + r.w + 7) / 8, w = (x1 - x0) * 8;
-    if (!g->sg.fblu && !(g->sg.fblu = fbo_of(g, g->sg.LCU))) return -1;
-    g->glMemoryBarrier(GL_ALL_BARRIER_BITS);
-    g->glBindFramebuffer(GL_FRAMEBUFFER, g->sg.fblu);
-    g->glReadPixels(x0 * 8, r.y, w, r.h, GL_RED_INTEGER, GL_UNSIGNED_INT, g->sg.cbuf);
-    g->glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    long n = 0;
-    for (int y = 0; y < r.h; y++)
-        for (int i = 0; i < w; i++)
-            n += ld[(size_t)(r.y + y) * EPD_W + (size_t)x0 * 8 + i] == 2 && (g->sg.cbuf[(size_t)y * w + i] & 4096u);
-    return n;
-}
-
-void epd_gpu_stag_target(epd_gpu *g, const epd_stag *s, epd_rect r)
+void epd_gpu_stag_target(epd_gpu *g, epd_rect r)
 {
     if (r.x < 0) { r.w += r.x; r.x = 0; }
     if (r.y < 0) { r.h += r.y; r.y = 0; }
@@ -2594,8 +1819,7 @@ void epd_gpu_stag_target(epd_gpu *g, const epd_stag *s, epd_rect r)
     if (r.y + r.h > EPD_H) r.h = EPD_H - r.y;
     if (r.w <= 0 || r.h <= 0) return;
     int x0 = r.x / 8, x1 = (r.x + r.w + 7) / 8;  /* whole texels */
-    if (g->sg.lanes) { stag_note(g, x0, x1, r.y, r.y + r.h); return; }   /* (lanes: T is the engine's, written by the CPU) */
-    stag_tup(g, s, x0, x1, r.y, r.h);
+    stag_note(g, x0, x1, r.y, r.y + r.h);    /* (T is the engine's, written by the CPU) */
 }
 
 /* ---- stagger_ctl 4: ctl 3 on bit planes (epd-bp4.h; and
@@ -2973,7 +2197,7 @@ static int b4_open(epd_gpu *g)
 {
     if (g->sg.b4.on) return g->sg.b4.on > 0 ? 0 : -1;
     g->sg.b4.on = -1;
-    if (!g->sg.lanes) return -1;
+    if (!g->sg.on) return -1;
 #ifndef BP4_WX_DEF                               /* (59 x 4: the exact grid, BP_NK x EPD_H; see the lanes below) */
 #define BP4_WX_DEF 59
 #define BP4_WY_DEF 4
@@ -3208,11 +2432,11 @@ void epd_gpu_stag_set_direct(epd_gpu *g, int on) { g->sg.direct = on != 0; }
 void epd_gpu_stag_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, int target)
 {
     struct target *tg = &g->t[target];
-    int direct = !g->sg.px && g->sg.direct && tg->itex && tg->drawn;
+    int direct = g->sg.direct && tg->itex && tg->drawn;
     int b4 = 0, tm = epd_gpu_stag_timer && g->sg.tq[0];
     epd_stag_par p3;
     if (p->ctl == 4) {                  /* (stagger_ctl 4: the bit planes; not available: ctl 3) */
-        if (g->sg.lanes && !g->sg.px && !b4_open(g)) {
+        if (!b4_open(g)) {
             /* (no GPU timer queries in ctl 4 unless a bench asks, GLASSINE_BP4_TIMER=1: with the
              * lane pass they hung the A509, 4 hangcheck recovers per 10 min soak, with one
              * query over both passes and with one per pass; 0 with the timer off;
@@ -3233,7 +2457,7 @@ void epd_gpu_stag_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, int targe
         if ((hi >> 9) - (lo >> 9) + 1 > nj) nj = (hi >> 9) - (lo >> 9) + 1;
     }
     if (nj > 5 && nj != 8) return;
-    int stw = !g->sg.px && p->stripe > 0 && p->G > 1;  /* (64 px stripes: a word's pixels all in its stripe's group) */
+    int stw = p->stripe > 0 && p->G > 1;  /* (64 px stripes: a word's pixels all in its stripe's group) */
     const uint16_t *ctab = stw && p->cellw ? epd_stag_cells(p->cellw, p->cellh, p->cellord) : NULL;  /* (cells, their tables) */
     int cel = ctab != NULL;
     int blk = stw && p->blocks && !cel; /* (the stripes cut into 64 x 64 blocks, epd_stag_brank) */
@@ -3247,9 +2471,9 @@ void epd_gpu_stag_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, int targe
         g->sg.mall = 1;
     }
     if (stw) nj = 8;
-    else if (g->sg.lanes && p->G > 1 && epd_gpu_stag_lpx()) nj = 7;  /* (lanes' per-pixel shape, stag_prog) */
+    else if (p->G > 1 && epd_gpu_stag_lpx()) nj = 7;  /* (the per-pixel shape, stag_prog) */
     int pr = p->ctl && p->payrule;
-    int key = (p->ctl != 0) | (p->ctl && p->pay > 0 && !pr) << 1 | (p->dither != 0) << 2 | (p->drain != 0) << 3 | direct << 4 | (nj & 7) << 5 |
+    int key = (p->ctl != 0) | (p->ctl && p->pay > 0 && !pr) << 1 | (p->dither != 0) << 2 | direct << 4 | (nj & 7) << 5 |
               (p->ctl >= 2 ? p->ctl - 1 : 0) << 8 | pr << 10 | (pr && p->htop > 0) << 14 | stw << 15 | blk << 12 | cel << 5 | crm << 6;
     if (epd_gpu_stag_tskip < 0) {
         const char *v = getenv("GLASSINE_STAG_TSKIP");
@@ -3265,7 +2489,7 @@ void epd_gpu_stag_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, int targe
      * has no idle tile and the test costs it (A509: +1.1 ms a scroll frame,
      * measured); a switch changes the key, so the params' signature notes
      * the whole panel (stale stamps never count) */
-    int tsk = epd_gpu_stag_tskip && !p->drain && !g->sg.px && (int)(g->sg.fid - g->sg.tbig) >= 0;
+    int tsk = epd_gpu_stag_tskip && (int)(g->sg.fid - g->sg.tbig) >= 0;
     key |= tsk << 13;
     int ld = stag_lead(g);              /* (LEAD: the mark and the frame pass, a leading workgroup row each) */
     key |= ld << 11;
@@ -3283,7 +2507,7 @@ void epd_gpu_stag_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, int targe
     g->sg.mall = 0;
     if (tsk && g->sg.nrbx) {            /* the changes since the last frame: their tiles stamped */
         int wx = stw ? 8 : 32, wy = stw ? g->sg.swy : g->sg.wy;   /* (a workgroup's tile; a switch: a new key, the whole panel) */
-        g->glUseProgram(ld ? g->sg.lp[2] : g->sg.pmark);
+        g->glUseProgram(ld ? g->sg.lp : g->sg.pmark);
         g->glBindImageTexture(4, g->sg.AT, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32UI);
         g->glUniform1ui(ld ? g->sg.lm_fid : g->sg.m_fid, g->sg.fid);
         for (int i = 0; i < g->sg.nrbx; i++) {
@@ -3296,64 +2520,6 @@ void epd_gpu_stag_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, int targe
         g->glMemoryBarrier(GL_ALL_BARRIER_BITS);
     }
     g->sg.nrbx = 0;
-    if (g->sg.px) {
-        int kx = (key & ~(1 << 4 | 7 << 5 | 1 << 12 | 1 << 13 | 1 << 15)) | (nj != 8) << 5;   /* (G 1 or not) */
-        static int bwarn;
-        if ((p->blocks || p->cellw) && p->stripe > 0 && !bwarn++)
-            fprintf(stderr, "epd-gpu: stagger: px draws %s as column stripes (not the CPU reference's groups)\n", p->cellw ? "cells" : "blocks");
-        GLuint ps = stag_px_prog(g, kx);
-        if (!ps) return;
-        prof(g, -1);
-        g->glUseProgram(ps);
-        U1I(ps, "f6", (int)(f & 63));
-        U1I(ps, "fm", (int)(f % (unsigned)p->G));
-        U1I(ps, "n", p->n);
-        U1I(ps, "pay", p->pay);
-        U1I(ps, "gG", p->G);
-        U1I(ps, "gK", p->K);
-        U1I(ps, "R", p->R);
-        if (pr) U1I(ps, "pcap", p->pcap);
-        if (pr && p->htop > 0) U1I(ps, "htop", p->htop);
-        int sw = p->stripe > 0 && p->G > 1 ? p->stripe : 0, fm = (int)(f % (unsigned)p->G), src = 0;
-        U1I(ps, "stw", sw);
-        if (g->sg.pp) {                 /* (the group's live pair; a changed grouping first resolved) */
-            if (sw ? g->sg.pm && (g->sg.pmG != p->G || g->sg.pmW != sw) : g->sg.pm != 0 && g->sg.pm != ~0u) {
-                stag_px_resolve(g);
-                g->glUseProgram(ps);
-            }
-            g->sg.pmG = p->G;
-            g->sg.pmW = sw;
-            src = (int)(sw ? g->sg.pm >> fm & 1 : g->sg.pm & 1);
-        }
-        GLuint dst = g->sg.pp && !src ? g->sg.fbpx2 : g->sg.fbpx;
-        bind(g, GS_PH, src ? g->sg.PH2 : g->sg.PH);
-        bind(g, GS_PC, src ? g->sg.PC2 : g->sg.PC);
-        bind(g, GS_T, g->sg.T);
-        bind(g, GS_RK, g->sg.RK);
-        if (tm) g->sg.begin_q(0x88BF /* GL_TIME_ELAPSED_EXT */, g->sg.tq[0]);
-        if (sw) {                       /* only the group's stripes drawn: the others cost nothing */
-            for (int x = 0; x < EPD_W; x += sw)
-                if ((epd_stag_srank(x / sw) * p->G >> 12) == fm)
-                    stag_px_drawto(g, dst, x, x + sw > EPD_W ? EPD_W : x + sw, 0, EPD_H);
-        } else
-            stag_px_drawto(g, dst, 0, EPD_W, 0, EPD_H);
-        if (g->sg.pp) g->sg.pm = sw ? g->sg.pm ^ 1u << fm : src ? 0 : ~0u;
-        bind(g, GS_PH, g->sg.PH);       /* (the pack: both pairs) */
-        bind(g, GS_PH2, g->sg.pp ? g->sg.PH2 : g->sg.PH);
-        g->glUseProgram(g->sg.pxpk);
-        g->glUniform1i(g->sg.xk_f6, (int)(f & 63));
-        g->glUniform1ui(g->sg.xk_pm, g->sg.pm);
-        g->glUniform1i(g->sg.xk_stw, sw);
-        g->glUniform1i(g->sg.xk_gG, p->G);
-        g->glBindFramebuffer(GL_FRAMEBUFFER, g->sg.fbwd);
-        g->glViewport(0, 0, GW, EPD_H);
-        g->glScissor(0, 0, GW, EPD_H);
-        g->glDrawArrays(GL_TRIANGLES, 0, 3);
-        if (tm) g->sg.end_q(0x88BF);
-        g->sg.fid++;
-        prof(g, EPD_GPU_PROF_CLAIM);
-        goto emit;
-    }
     GLuint cs = stag_prog(g, key);
     if (!cs) return;
     prof(g, -1);
@@ -3399,9 +2565,9 @@ void epd_gpu_stag_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, int targe
     }
     bind(g, GS_GM, cel ? g->sg.CR : g->sg.GM);
     g->glBindImageTexture(0, g->sg.H, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32UI);
-    g->glBindImageTexture(1, g->sg.C, 0, GL_FALSE, 0, GL_WRITE_ONLY, g->sg.heapstate ? GL_RGBA8 : GL_R32UI);
+    g->glBindImageTexture(1, g->sg.C, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
     g->glBindImageTexture(2, g->sg.WD, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32UI);
-    if (g->sg.lanes) g->glBindImageTexture(5, g->sg.A, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
+    g->glBindImageTexture(5, g->sg.A, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
     if (direct) {
         bind(g, 0, g->tpl);
         U1I(cs, "pw", tg->pw);
@@ -3513,33 +2679,6 @@ emit:;
  * anyway, the finish costs the queue's tail only) */
 void epd_gpu_stag_read(epd_gpu *g, epd_stag *s, epd_rect r, int hot)
 {
-    if (g->sg.px) {                     /* (linear: straight readbacks; R16UI as RGBA_INTEGER, the one read format GLES promises) */
-        stag_px_resolve(g);
-        g->glFinish();
-        g->glBindFramebuffer(GL_FRAMEBUFFER, g->sg.fbpx);
-        if (hot) {
-            g->glReadBuffer(GL_COLOR_ATTACHMENT0);
-            const int rows = EPD_H / 4;         /* (cbuf: EPD_W x EPD_H x 4 bytes = EPD_H / 4 rows of RGBA32UI) */
-            for (int y = 0; y < EPD_H; y += rows) {
-                int h = y + rows > EPD_H ? EPD_H - y : rows;
-                g->glReadPixels(0, y, EPD_W, h, GL_RGBA_INTEGER, GL_UNSIGNED_INT, g->sg.cbuf);
-                for (size_t i = 0; i < (size_t)EPD_W * h; i++) s->hot[(size_t)y * EPD_W + i] = (uint16_t)g->sg.cbuf[4 * i];
-            }
-        }
-        if (r.x < 0) { r.w += r.x; r.x = 0; }
-        if (r.y < 0) { r.h += r.y; r.y = 0; }
-        if (r.x + r.w > EPD_W) r.w = EPD_W - r.x;
-        if (r.y + r.h > EPD_H) r.h = EPD_H - r.y;
-        if (r.w > 0 && r.h > 0) {
-            g->glReadBuffer(GL_COLOR_ATTACHMENT1);
-            g->glPixelStorei(GL_PACK_ROW_LENGTH, EPD_W);
-            g->glReadPixels(r.x, r.y, r.w, r.h, GL_RED_INTEGER, GL_UNSIGNED_INT, s->cold + (size_t)r.y * EPD_W + r.x);
-            g->glPixelStorei(GL_PACK_ROW_LENGTH, 0);
-        }
-        g->glReadBuffer(GL_COLOR_ATTACHMENT0);
-        g->glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        return;
-    }
     g->glMemoryBarrier(GL_ALL_BARRIER_BITS);
     g->glFinish();
     if (hot) {
@@ -3550,34 +2689,14 @@ void epd_gpu_stag_read(epd_gpu *g, epd_stag *s, epd_rect r, int hot)
     if (r.y < 0) { r.h += r.y; r.y = 0; }
     if (r.x + r.w > EPD_W) r.w = EPD_W - r.x;
     if (r.y + r.h > EPD_H) r.h = EPD_H - r.y;
-    if (g->sg.lanes) {                  /* (lanes: the cold state is the engine's D, read through its map) */
-        if (r.w > 0 && r.h > 0) {
-            const uint32_t *D = g->eng->pk->D;
-            size_t off = (size_t)r.y * EPD_PK_S * 4, len = (size_t)r.h * EPD_PK_S * 4;
-            epd_dmabuf_sync(g->sg.ldfd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ, off, len);
-            for (int y = r.y; y < r.y + r.h; y++)
-                memcpy(s->cold + (size_t)y * EPD_W + r.x, D + (size_t)y * EPD_PK_S + r.x, (size_t)r.w * 4);
-            epd_dmabuf_sync(g->sg.ldfd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ, off, len);
-        }
-        if (hot && s->ack) epd_gpu_stag_acks(g, s->ack, 0, EPD_H);
-        g->glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        return;
+    if (r.w > 0 && r.h > 0) {           /* (the cold state is the engine's D, read through its map) */
+        const uint32_t *D = g->eng->pk->D;
+        size_t off = (size_t)r.y * EPD_PK_S * 4, len = (size_t)r.h * EPD_PK_S * 4;
+        epd_dmabuf_sync(g->sg.ldfd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ, off, len);
+        for (int y = r.y; y < r.y + r.h; y++)
+            memcpy(s->cold + (size_t)y * EPD_W + r.x, D + (size_t)y * EPD_PK_S + r.x, (size_t)r.w * 4);
+        epd_dmabuf_sync(g->sg.ldfd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ, off, len);
     }
-    if (r.w > 0 && r.h > 0) {
-        int x0 = r.x / 8, x1 = (r.x + r.w + 7) / 8;
-        bind(g, GS_C, g->sg.C);
-        bind(g, GS_OC, g->sg.OC);
-        int ld = stag_lead(g);
-        g->glUseProgram(ld ? g->sg.lp[1] : g->sg.pstore);
-        g->glBindImageTexture(0, g->sg.LC, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32UI);
-        stag_box(g, ld ? g->sg.ls_box : g->sg.s_box, ld, x0, x1, r.y, r.y + r.h);
-        g->glFinish();
-        g->glUseProgram(g->prog);
-        g->glBindFramebuffer(GL_FRAMEBUFFER, g->sg.fbl);
-        g->glPixelStorei(GL_PACK_ROW_LENGTH, EPD_W);
-        g->glReadPixels(x0 * 8, r.y, (x1 - x0) * 8, r.h, GL_RED_INTEGER, GL_UNSIGNED_INT,
-                        s->cold + (size_t)r.y * EPD_W + (size_t)x0 * 8);
-        g->glPixelStorei(GL_PACK_ROW_LENGTH, 0);
-    }
+    if (hot && s->ack) epd_gpu_stag_acks(g, s->ack, 0, EPD_H);
     g->glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }

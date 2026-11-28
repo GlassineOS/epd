@@ -4,7 +4,7 @@
  * the two-tier ctl 3 on bit planes (variant m<M>is of test/epd-tier.h:
  * payback in the maintenance visit, the hammer floor at the arrival, the K
  * idle as a shared mask, op exact in 4 bits, dc saturating at +-127), the
- * representation of the GPU-owned lanes under stagger_state=lanes. This is
+ * representation of the GPU-owned lanes (the stagger's only state). This is
  * the CPU twin: the reference the GPU pass (epd-gpu.c, ctl 4) is gated and
  * checked against, and the CPU fallback. G 2 only (fm = f & 1).
  *

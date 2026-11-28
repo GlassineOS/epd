@@ -39,8 +39,8 @@
  * pieces = merges from grey, a superseding DU, the erase)
  * Built with -DEPD_HOST -DEPD_GPU (the fake device's buffers are udmabufs the
  * GPU imports) the scene `stagger` runs the stagger with stagger=check on the
- * host GPU : a cut A2/3 scroll, a GC16 popup, more scroll;
- * GLASSINE_CLAIM_STATE=packed GLASSINE_STAGGER_STATE=lanes for the lanes
+ * host GPU : a cut A2/3 scroll, a GC16 popup, more scroll (the lanes:
+ * claim_state=packed with D/T dma-bufs)
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -592,10 +592,8 @@ static int host_suite(const char *wbf)
 /* scene `stagger` (-DEPD_GPU): GPU drive frames, the stagger
  * with stagger=check: a scroll of cut A2/3 steps 30 ms apart, a GC16 popup in
  * the middle (a non-cut update: the run ends), more scroll, a white GC16.
- * Both stagger_state=runs and =lanes (GLASSINE_CLAIM_STATE=packed
- * GLASSINE_STAGGER_STATE=lanes): runs started and ended, no check difference
- * (frames, state, self, loads), no evict waited out (lanes), every pixel
- * white at the end */
+ * Runs started and ended, arms taken, no check difference (frames, state,
+ * self), no evict waited out, every pixel white at the end */
 static void scroll(epd_stream *s, int n, int ph)
 {
     for (int i = 0; i < n; i++) {
@@ -642,23 +640,22 @@ static int stagger_suite(const char *wbf)
     epd_stream_dc_map(s, dc, lv, NULL, &r);
     long nw = 0;
     for (size_t i = 0; i < sizeof lv; i++) nw += lv[i] != 30;
-    const char *ls = getenv("GLASSINE_STAGGER_STATE");
-    fprintf(stderr, "epd-stream host: stagger (%s): %llu runs (%llu exits), %llu steps, %llu frames; check %llu frames (%llu bad, %llu px), "
-            "state bad %llu, self %llu (%llu bad), loads %llu (%llu bad); lanes: %llu arms, acks after %llu frames in all, %llu late, syncs %.2f ms; "
+    fprintf(stderr, "epd-stream host: stagger (lanes): %llu runs (%llu exits), %llu steps, %llu frames; check %llu frames (%llu bad, %llu px), "
+            "state bad %llu, self %llu (%llu bad); lanes: %llu arms, acks after %llu frames in all, %llu late, syncs %.2f ms; "
             "ends quiet %llu other %llu; pool: %llu arms, %llu run-end passes; %ld pixels not white, %.1f s\n",
-            ls ? ls : "runs", (unsigned long long)st.stag_entries, (unsigned long long)st.stag_exits, (unsigned long long)st.stag_subs,
+            (unsigned long long)st.stag_entries, (unsigned long long)st.stag_exits, (unsigned long long)st.stag_subs,
             (unsigned long long)st.stag_frames, (unsigned long long)st.stag_chk_frames, (unsigned long long)st.stag_chk_frames_bad,
             (unsigned long long)st.stag_chk_px_bad, (unsigned long long)st.stag_chk_state_bad, (unsigned long long)st.stag_chk_self,
-            (unsigned long long)st.stag_chk_self_bad, (unsigned long long)st.stag_chk_loads, (unsigned long long)st.stag_chk_loads_bad,
+            (unsigned long long)st.stag_chk_self_bad,
             (unsigned long long)st.stag_lane_arms, (unsigned long long)st.stag_lane_ack_frames, (unsigned long long)st.stag_lane_ack_late,
             st.stag_lane_sync_ms_sum, (unsigned long long)st.stag_end_quiet, (unsigned long long)st.stag_end_other,
             (unsigned long long)st.stag_lane_par, (unsigned long long)st.stag_lane_xpar, nw, hnow() - t0);
     CHECK(st.stag_entries >= 2 && st.stag_exits == st.stag_entries, "stagger: %llu runs, %llu exits", (unsigned long long)st.stag_entries,
           (unsigned long long)st.stag_exits);
-    CHECK(st.stag_chk_frames > 0 && !st.stag_chk_frames_bad && !st.stag_chk_state_bad && !st.stag_chk_self_bad && !st.stag_chk_loads_bad,
+    CHECK(st.stag_chk_frames > 0 && !st.stag_chk_frames_bad && !st.stag_chk_state_bad && !st.stag_chk_self_bad,
           "stagger: check differences");
     CHECK(!st.stag_lane_ack_late, "stagger: %llu evicts waited out", (unsigned long long)st.stag_lane_ack_late);
-    CHECK(!ls || strcmp(ls, "lanes") || st.stag_lane_arms > 0, "stagger: lanes asked for, no arms");
+    CHECK(st.stag_lane_arms > 0, "stagger: no arms");
     CHECK(nw == 0, "stagger: %ld pixels not white", nw);
     epd_stream_close(s);
     fprintf(stderr, "epd-stream host: %s (%d failures)\n", fails ? "FAIL" : "ok", fails);

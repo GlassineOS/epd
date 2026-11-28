@@ -130,10 +130,15 @@ static uint64_t run(const uint8_t *wbf, size_t wn, int frames, unsigned long *ns
         h = fnv(h, words, sizeof words);
         epd_advance(&E, NULL, NULL);
     }
-    h = fnv(h, E.level, EPD_NPX);
-    h = fnv(h, E.target, EPD_NPX);
-    h = fnv(h, E.busy, EPD_NPX);
-    h = fnv(h, E.dc, EPD_NPX * sizeof *E.dc);
+    {                                   /* (the state's fields, either claim_state) */
+        static uint8_t lv[EPD_NPX], tg[EPD_NPX], bz[EPD_NPX];
+        static int16_t dc[EPD_NPX];
+        epd_state_get(&E, lv, tg, bz, NULL, dc, NULL);
+        h = fnv(h, lv, EPD_NPX);
+        h = fnv(h, tg, EPD_NPX);
+        h = fnv(h, bz, EPD_NPX);
+        h = fnv(h, dc, sizeof dc);
+    }
     h = fnv(h, &E.superseded, sizeof E.superseded);
     h = fnv(h, &E.merged, sizeof E.merged);
     h = fnv(h, &E.absorbed, sizeof E.absorbed);
