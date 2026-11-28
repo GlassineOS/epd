@@ -63,6 +63,9 @@ else echo "epd-stream-stub: skipped (no X11 / EGL to link the daemon)"; fi
 # parser, the old battery reader, pen and touch names, the sample conf
 c -o $B/epd-adapter-test epd-adapter-test.c
 $B/epd-adapter-test ../../conf/epd.conf.onyx-noteair
+# glassine-epdd (the recovery's daemon): its submits hand the grey in panel coordinates
+c -D_GNU_SOURCE -o $B/epdd-submit-test epdd-submit-test.c
+$B/epdd-submit-test
 
 # the group of the FIFO, the profile directory, eink.conf and the socket: named once
 c -o $B/epd-group-test epd-group-test.c
