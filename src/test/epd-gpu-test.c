@@ -14,7 +14,7 @@
  * Scenarios: a full-screen GC16 flash (the heaviest frame), random updates of
  * every mode (partial/full, DU with frame cuts, GL16, A2-or-DU, overlapping
  * and waiting, many running at once), a pen stroke (small A2-or-DU pieces,
- * several per frame). Exit 0 = every frame identical. */
+ * several per frame). Exit 0 = every frame identical, 77 = no GPU (skipped). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -158,7 +158,7 @@ int main(int argc, char **argv)
     fclose(f);
     if (epd_init(&E, wbf, n, 24)) { fprintf(stderr, "bad waveform file\n"); return 2; }
     epd_set_content(&E, grey, EPD_W);
-    if (!(G = epd_gpu_open(&E))) return 1;
+    if (!(G = epd_gpu_open(&E))) { printf("epd-gpu: skipped (no GPU drive frames)\n"); return 77; }
     printf("drive_state %s, claim_state %s\n", epd_gpu_drive_state_of(G), epd_claim_state_name(&E));     /* (packed imports the engine's W) */
     printf("renderer: %s\n", epd_gpu_renderer(G));
     if (argc > 3 && !strcmp(argv[3], "dumb") && dumb_open()) return 1;
