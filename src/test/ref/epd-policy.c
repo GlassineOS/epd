@@ -1316,8 +1316,9 @@ int pol_burst(policy *p, const burst_in *in, actions *out)
                            run ? "a run" : "the pen");
         return p->popup_fast == 2 || run ? (p->popup_dither ? C_DITHER : C_THRESH) : C_ALL;
     }
-    /* what a popup uncovered: a quick repaint (the user's decision, design
-     * Q13): popup=du as a popup's paint, the dithered DU of what is under
+    /* what a popup uncovered: a quick repaint (the user's decision: Q13 in
+     * section 8 of the unified finish design, the reasons in its evidence
+     * notes): popup=du as a popup's paint, the dithered DU of what is under
      * it at once and the exact GC16 right behind (on still content), or
      * when the area is quiet (the pen inked there within the rest time: the
      * box on the dirty list). Code note against it: before, this was one
