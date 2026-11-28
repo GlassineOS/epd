@@ -389,6 +389,11 @@ void epd_win_fail(const char *file, int line)
     fprintf(stderr, "epd: I8: a write to D, W or T while a frame is in flight (%s:%d)\n", file, line);
     abort();
 }
+void epd_job_fail(const char *file, int line)
+{
+    fprintf(stderr, "epd: I3/I5: the drive_overlap claim job writes D/T over a line the GPU owns (%s:%d)\n", file, line);
+    abort();
+}
 #endif
 
 /* W's rows [y0, y1) about to be written by the CPU: START|WRITE over them
@@ -3583,6 +3588,12 @@ static void job_part_pk(struct epd_cjob *J, int i)
     epd_pk *k = e->pk;
     const epd_rect r = J->pl.r;
     const int ya = (int)((long)r.h * i / J->n), yb = (int)((long)r.h * (i + 1) / J->n);
+#ifdef EPD_HOST
+    /* (outside the window by design, I8 does not cover it: every line of
+     * the part's rows must be the CPU's, I3/I5) */
+    if (e->job_parked && yb > ya && !e->job_parked(e->job_parked_ctx, (epd_rect){ r.x, r.y + ya, r.w, yb - ya }))
+        epd_job_fail(__FILE__, __LINE__);
+#endif
     uint16_t *ws = k->Wsh;
     for (int y = ya; y < yb; y++)
         memcpy(ws + (size_t)y * r.w, k->W + (size_t)(r.y + y) * EPD_PK_S + r.x, (size_t)r.w * 2);

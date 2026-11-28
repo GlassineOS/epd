@@ -2356,6 +2356,15 @@ static int rect_in(epd_rect a, epd_rect b)     /* a inside b */
     return a.x >= b.x && a.y >= b.y && a.x + a.w <= b.x + b.w && a.y + a.h <= b.y + b.h;
 }
 
+#ifdef EPD_HOST
+/* (host builds) every line of r the CPU's: the drive_overlap job's guard */
+static int job_parked(void *ctx, epd_rect r)
+{
+    const epd_stream *s = ctx;
+    epd_rect pr = epd_stag_lane_pad(r);
+    return !s->stg.L.l || (!epd_line_any(&s->stg.L, pr, EPD_LN_ARMED, 0) && !epd_line_any(&s->stg.L, pr, EPD_LN_EVICTING, 0));
+}
+#endif
 /* under the lock: the held cut steps to the engine (an update per held rect,
  * the newest step's mode), disarmed */
 static void stag_hold_flush(epd_stream *s)
@@ -3996,6 +4005,10 @@ epd_stream *epd_stream_open(const char *wbf_path, int celsius, int hv)
     const char *ov = getenv("GLASSINE_DRIVE_OVERLAP");     /* (as the ctl's drive_overlap=on; tests) */
     if (ov) epd_stream_drive_overlap = !strcmp(ov, "on") || atoi(ov) > 0;
     s->bops = (epd_band_ops){ band_run, band_start, band_wait, band_done, s };
+#if defined(EPD_HOST) && defined(EPD_GPU)
+    s->e.job_parked = job_parked;       /* (the drive_overlap job: only over the CPU's lines) */
+    s->e.job_parked_ctx = s;
+#endif
     epd_set_band_ops(&s->e, &s->bops);  /* (used only with claim_bands > 1 or drive_overlap) */
     pthread_mutex_init(&s->mu, NULL);
     pthread_cond_init(&s->wake, NULL);

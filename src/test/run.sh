@@ -244,6 +244,11 @@ elif [ $r = 0 ] && grep -q 'stagger_ctl 4: bit planes' "$sl" && grep -q 'epd-str
     GLASSINE_CLAIM_STATE=packed STAG_CTL4=1 STAG_STRIPE=0 STAG_DIRECT=1 $B/epd-stream-stagger "$WBF" 1 stagger > "$V/stream-stagger-direct.log" 2>&1 &&
         grep -q 'epd-stream host: ok' "$V/stream-stagger-direct.log" && grep 'epd-stream host: stagger (lanes' "$V/stream-stagger-direct.log" ||
         { tail -30 "$V/stream-stagger-direct.log"; echo "epd-stream stagger (direct): FAIL"; false; }
+    # drive_overlap on: its claim job writes D/T outside the window (I8 does not cover it); the
+    # job's guard (host builds) aborts if a part's rows hold a line the GPU owns (I3/I5)
+    GLASSINE_DRIVE_OVERLAP=on GLASSINE_CLAIM_STATE=packed STAG_CTL4=1 STAG_STRIPE=0 $B/epd-stream-stagger "$WBF" 1 stagger > "$V/stream-stagger-ov.log" 2>&1 &&
+        grep -q 'epd-stream host: ok' "$V/stream-stagger-ov.log" && grep 'epd-stream host: stagger (lanes' "$V/stream-stagger-ov.log" | sed 's/^/drive_overlap: /' ||
+        { tail -30 "$V/stream-stagger-ov.log"; echo "epd-stream stagger (drive_overlap): FAIL"; false; }
 else tail -30 "$sl"; echo "epd-stream stagger: FAIL"; false; fi
 c -o $B/epd-ingest-test ../epd-ingest.c epd-ingest-test.c -lEGL -lgbm -lm
 $B/epd-ingest-test || [ $? = 77 ]

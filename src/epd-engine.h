@@ -207,6 +207,13 @@ typedef struct {
      * claim) */
     int cst;
     struct epd_pk *pk;                      /* packed and check: D/W/T (NULL: arrays) */
+    /* (host builds, EPD_HOST) the drive_overlap job's guard: parked(ctx, r)
+     * = every line of r is the CPU's (PARKED in the stream's line map). The
+     * job writes D/T in place while frames run, outside the window (I8); what
+     * keeps it safe is I3/I5 (it never claims a line the GPU owns), checked
+     * per part. NULL: no check */
+    int (*job_parked)(void *ctx, epd_rect r);
+    void *job_parked_ctx;
 } epd_engine;
 
 /* A claim (an update starting, epd_schedule) in three parts: the plan (run
@@ -401,6 +408,7 @@ typedef struct epd_pk {
 } epd_pk;
 #ifdef EPD_HOST
 void epd_win_fail(const char *file, int line);      /* (aborts) */
+void epd_job_fail(const char *file, int line);      /* (aborts: the drive_overlap job over a line the GPU owns) */
 #define EPD_WIN(pk) do { const epd_pk *wk_ = (pk); \
         if (wk_ && __atomic_load_n(&wk_->flight, __ATOMIC_ACQUIRE)) epd_win_fail(__FILE__, __LINE__); } while (0)
 #else
