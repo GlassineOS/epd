@@ -8,7 +8,8 @@
  * Part 1 (CPU): one step per pixel (its frames, its group's start frame, the
  * idle frame after, the model and the DC record), the blue-noise dither of a
  * grey, the controller (keeps driving until the model is at the rail, pays
- * the DC record back), drain (no new steps) and the hand-back to the engine.
+ * the DC record back), the evict (no new steps) and the hand-back to the
+ * engine (the takeover; the lanes driven on the CPU alone: stag-cpu.h).
  * Part 2 (GPU, skipped with exit 77 where there is none): scenarios of moving
  * content (a scrolled text page, flings, page flips) with the period, the
  * step and the controller changed under way; every frame's words compared,
@@ -24,13 +25,8 @@
  * STAG_ONLY="daily:" runs those alone (the default-path load gate,
  * STAG_ONLY=daily adds "daily-bn:", the same at stripe 0 = the blue
  * noise, and "daily-blk:", the same with the stripes as blocks (stagger_stripe=blocks),
- * for 's layout question). The "" lines (STAG_TONLY=daily, STAG_STRIPE=0 for blue noise,
- * STAG_STRIPE=blocks for the blocks, and
- * GLASSINE_STAG_DEFS="#define COLDLIN 1" for the linear cold layout): pass ms per
- * frame, average and maximum. HEAPSTATE (R4, timing/test only):
- * GLASSINE_STAG_DEFS="#define COLDLIN 1\n#define HEAPSTATE 1": the linear cold (D) and the targets (T)
- * in cached heap dma-bufs (ABGR8888, ABGR16161616; the udmabuf stand-in on the host), the
- * same checks and rows ("heapst"); T written by the CPU through its map.
+ * for 's layout question). The "P2" lines (STAG_TONLY=daily, STAG_STRIPE=0 for blue noise,
+ * STAG_STRIPE=blocks for the blocks): pass ms per frame, average and maximum.
  * STAG_HASH=1 (part 2): per scenario one line each "ref stag/<scenario>/<what>
  * <16 hex>" (FNV-1a 64): the GPU's and the CPU reference's frame words over
  * the scenario's frames, and at its end (ctl 4) the GPU's planes, the twin's,
@@ -40,15 +36,16 @@
  * (ref/unified-ref.txt). */
 #define _GNU_SOURCE                 /* (sched_setaffinity: the CPU timing pins its threads) */
 #include <sched.h>
-#include "heap-shim.h"             /* (HEAPSTATE: no heap = exit 78, before the open) */
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <string.h>
 #include <time.h>
+#include <linux/dma-buf.h>         /* (the D/T syncs) */
 #include "../epd-engine.h"
 #include "../epd-stagger.h"
+#include "stag-cpu.h"              /* (the lanes on the CPU alone: part 1) */
 #include "../epd-bluenoise.h"
 #ifdef EPD_GPU
 #include "../epd-gpu.h"
@@ -146,12 +143,12 @@ static void one_step(void)
     epd_assume(&E, 30);
     epd_state_fill(&E, EPD_F_DC, 0);
     epd_stag_par p = { .G = 4, .n = 3, .R = R };
-    epd_stag_enter(&S);
+    sc_park(&S);
     S.f = 5;
     epd_rect r = { 100, 200, 64, 64 };
     uint8_t *lv = calloc((size_t)r.w * r.h, 1);           /* black */
-    if (epd_stag_load(&S, &E, &p, r) != (long)r.w * r.h) FAIL("one step: load did not take the rect");
-    epd_stag_target(&S, r, lv);
+    if (sc_load(&S, &E, &p, r) != (long)r.w * r.h) FAIL("one step: load did not take the rect");
+    sc_target(&S, r, lv);
     free(lv);
     int first[64 * 64], cnt[64 * 64], last[64 * 64], other = 0, wrong = 0;
     for (int i = 0; i < 64 * 64; i++) first[i] = -1, cnt[i] = 0, last[i] = -1;
@@ -187,15 +184,18 @@ static void one_step(void)
     /* the next step only after the idle frame: a new target right away */
     uint8_t w30[64 * 64];
     memset(w30, 30, sizeof w30);
-    if (epd_stag_load(&S, &E, &p, r)) FAIL("one step: loaded twice");
-    epd_stag_target(&S, r, w30);
+    if (sc_load(&S, &E, &p, r)) FAIL("one step: loaded twice");
+    sc_target(&S, r, w30);
     int seen = 0;
     for (int k = 0; k < 8; k++) { frame(&p); seen += phase_at(W, r.x + 10, r.y + 10) == 2; }
     if (seen != 3) FAIL("one step: back to white drove %d frames (3)", seen);
-    /* exit */
+    /* the hand-back: evicted (parked when its step is done), taken over */
     size_t po = (size_t)(r.y + 100) * EPD_W + r.x;            /* parked (outside r) */
-    epd_px_put(&E, po, EPD_F_LEVEL | EPD_F_TARGET | EPD_F_DC, 17, 17, 0, 0, 4, 0);   /* (either claim_state) */
-    epd_stag_exit(&S, &E);
+    epd_px_put(&E, po, EPD_F_LEVEL | EPD_F_TARGET | EPD_F_DC, 17, 17, 0, 0, 4, 0);
+    sc_evict(&S, r);
+    for (int k = 0; k < 2 * p.G + 8 && sc_parked(&S, r); k++) frame(&p);
+    if (sc_parked(&S, r)) FAIL("evict: %ld lanes not parked", sc_parked(&S, r));
+    sc_takeover(&S, &E);
     if (epd_px_level(&E, o) != 30 || epd_px_target(&E, o) != 30 || epd_px_busy(&E, o) || epd_px_dc(&E, o) != 0)
         FAIL("exit: level %d target %d busy %d dc %d", epd_px_level(&E, o), epd_px_target(&E, o), epd_px_busy(&E, o), epd_px_dc(&E, o));
     if (epd_px_level(&E, po) != 17 || epd_px_target(&E, po) != 17 || epd_px_dc(&E, po) != 4)
@@ -208,13 +208,13 @@ static void dither(void)
 {
     epd_assume(&E, 30);
     epd_stag_par p = { .G = 2, .n = 1, .dither = 1, .R = 9 };
-    epd_stag_enter(&S);
+    sc_park(&S);
     epd_rect r = { 0, 0, 512, 512 };
     uint8_t *lv = malloc((size_t)r.w * r.h);
     for (int lev = 0; lev <= 30; lev += 6) {
         memset(lv, lev, (size_t)r.w * r.h);
-        epd_stag_load(&S, &E, &p, r);
-        epd_stag_target(&S, r, lv);
+        sc_load(&S, &E, &p, r);
+        sc_target(&S, r, lv);
         for (int k = 0; k < 4; k++) frame(&p);
         long white = 0;
         for (int y = 0; y < r.h; y++)
@@ -232,12 +232,12 @@ static void controller(void)
     epd_assume(&E, 30);
     epd_state_fill(&E, EPD_F_DC, 0);
     epd_stag_par p = { .G = 4, .n = 3, .ctl = 1, .R = R };
-    epd_stag_enter(&S);
+    sc_park(&S);
     epd_rect r = { 300, 300, 16, 16 };
     uint8_t lv[16 * 16];
     memset(lv, 0, sizeof lv);
-    epd_stag_load(&S, &E, &p, r);
-    epd_stag_target(&S, r, lv);
+    sc_load(&S, &E, &p, r);
+    sc_target(&S, r, lv);
     size_t o = (size_t)(r.y + 3) * EPD_W + r.x + 3;
     int drive = 0;
     for (int k = 0; k < 30; k++) { frame(&p); drive += phase_at(W, r.x + 3, r.y + 3) == 1; }
@@ -254,14 +254,14 @@ static void controller(void)
     if (drive != 5 || EPD_STAG_DC(S.cold[o]) != 0 || EPD_STAG_LEVEL(S.cold[o]) != 0)
         FAIL("controller: paid back %d frames (5), dc %d level %d", drive, EPD_STAG_DC(S.cold[o]), EPD_STAG_LEVEL(S.cold[o]));
     else printf("controller: DC +5 at black paid back to 0 (pay 2: steps of 3 + 2), level unchanged\n");
-    /* drain: a new target starts nothing */
-    p.drain = 1;
+    /* evict: a new target starts nothing (the lane parks on its group's frame) */
     memset(lv, 30, sizeof lv);
-    epd_stag_target(&S, r, lv);
+    sc_target(&S, r, lv);
+    sc_evict(&S, r);
     drive = 0;
     for (int k = 0; k < 20; k++) { frame(&p); drive += phase_at(W, r.x + 3, r.y + 3) != 0; }
-    if (drive) FAIL("drain: %d drive frames", drive);
-    else printf("drain: no new steps\n");
+    if (drive || sc_parked(&S, r)) FAIL("evict: %d drive frames, %ld lanes not parked", drive, sc_parked(&S, r));
+    else printf("evict: no new steps, every lane parked\n");
 }
 
 /* ctl 2: payback through the idle slots (A2/2: every frame instead of every
@@ -276,10 +276,10 @@ static void controller2(void)
     int pays[3];
     for (int ctl = 1; ctl <= 2; ctl++) {
         epd_stag_par p = { .G = 2, .n = 1, .ctl = ctl, .pay = 2, .R = R };
-        epd_stag_enter(&S);
+        sc_park(&S);
         memset(lv, 0, sizeof lv);
-        epd_stag_load(&S, &E, &p, r);
-        epd_stag_target(&S, r, lv);
+        sc_load(&S, &E, &p, r);
+        sc_target(&S, r, lv);
         for (int y = r.y; y < r.y + r.h; y++)          /* at black, the record at +40 */
             for (int x = r.x; x < r.x + r.w; x++) {
                 size_t o = (size_t)y * EPD_W + x;
@@ -295,7 +295,7 @@ static void controller2(void)
         pays[ctl] = drive;
         /* now white: the black payback stops, white starts after an idle frame */
         memset(lv, 30, sizeof lv);
-        epd_stag_target(&S, r, lv);
+        sc_target(&S, r, lv);
         int bad_rev = 0, whites = 0;
         for (int k = 0; k < 24; k++) {
             frame(&p);
@@ -341,10 +341,10 @@ static void controller3(void)
     size_t o = (size_t)py * EPD_W + px;
     for (int ctl = 1; ctl <= 3; ctl += 2) {
         epd_stag_par p = { .G = 2, .n = 1, .ctl = ctl, .pay = 2, .K = K, .R = R };
-        epd_stag_enter(&S);
+        sc_park(&S);
         memset(lv, 0, sizeof lv);
-        epd_stag_load(&S, &E, &p, r);
-        epd_stag_target(&S, r, lv);
+        sc_load(&S, &E, &p, r);
+        sc_target(&S, r, lv);
         int ph[64];
         for (int k = 0; k < 40 && !at[ctl]; k++) {
             frame(&p);
@@ -375,13 +375,13 @@ static void controller3(void)
     int got[4] = { 0 };
     for (int ctl = 1; ctl <= 3; ctl += 2) {
         epd_stag_par p = { .G = 2, .n = 1, .ctl = ctl, .K = K, .R = R };
-        epd_stag_enter(&S);
+        sc_park(&S);
         memset(lv, 30, sizeof lv);
-        epd_stag_load(&S, &E, &p, r);
-        epd_stag_target(&S, r, lv);
+        sc_load(&S, &E, &p, r);
+        sc_target(&S, r, lv);
         int ph[48], rev = 0, d;
         for (int k = 0; k < 48; k++) {
-            if (k % 4 == 0) { memset(lv, k % 8 ? 30 : 0, sizeof lv); epd_stag_target(&S, r, lv); }
+            if (k % 4 == 0) { memset(lv, k % 8 ? 30 : 0, sizeof lv); sc_target(&S, r, lv); }
             frame(&p);
             ph[k] = phase_at(W, px, py);
             if (k && ph[k] && ph[k - 1] && ph[k] != ph[k - 1]) rev++;
@@ -395,11 +395,11 @@ static void controller3(void)
     {                                           /* A2/1 (G 1, n 1, ctl 3): a decision every frame */
         epd_stag_par p = { .G = 1, .n = 1, .ctl = 3, .K = K, .R = R };
         int ph[48], d, a1 = 0;
-        epd_stag_enter(&S);
+        sc_park(&S);
         memset(lv, 30, sizeof lv);
-        epd_stag_load(&S, &E, &p, r);
+        sc_load(&S, &E, &p, r);
         memset(lv, 0, sizeof lv);
-        epd_stag_target(&S, r, lv);
+        sc_target(&S, r, lv);
         for (int k = 0; k < 40 && !a1; k++) {
             frame(&p);
             ph[k] = phase_at(W, px, py);
@@ -409,13 +409,13 @@ static void controller3(void)
         if (a1 != R + (R - 1) / K || d != R) FAIL("A2/1: white -> black after %d frames, %d pulses (%d, an idle every K)", a1, d, R);
         else printf("A2/1: white -> black after %d frames (A2/2 ctl 3: %d, ctl 1: %d)\n", a1, at[3], at[1]);
         for (int per = 1; per <= 2; per++) {    /* a target flipping every frame / every 2nd */
-            epd_stag_enter(&S);
+            sc_park(&S);
             memset(lv, 30, sizeof lv);
-            epd_stag_load(&S, &E, &p, r);
-            epd_stag_target(&S, r, lv);
+            sc_load(&S, &E, &p, r);
+            sc_target(&S, r, lv);
             int fl = 0, late = 0;
             for (int k = 0; k < 48; k++) {
-                if (k % per == 0) { memset(lv, (k / per) % 2 ? 30 : 0, sizeof lv); epd_stag_target(&S, r, lv); }
+                if (k % per == 0) { memset(lv, (k / per) % 2 ? 30 : 0, sizeof lv); sc_target(&S, r, lv); }
                 frame(&p);
                 ph[k] = phase_at(W, px, py);
                 int want = (k / per) % 2 ? 2 : 1;   /* (1 black, 2 white) */
@@ -435,14 +435,13 @@ static void controller3(void)
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 static uint32_t GW_[EPD_WORDS];
 static epd_stag S2;
-/* lanes (stagger_state=lanes, ; GLASSINE_CLAIM_STATE=packed
- * GLASSINE_STAGGER_STATE=lanes): the pass on E's D and T; the CPU reference runs
- * px_lane on S, its targets and parked cold state mirrored from T and D */
-static int LN;
-static uint8_t *TG, *LD, *MK, *PU;  /* the targets staged (EPD_W apart, both modes); lanes: armed marks, the arm mask; a box's content held */
+/* the lanes (the stagger's only state; claim_state packed, the default): the
+ * pass on E's D and T; the CPU reference runs px_lane on S, its targets and
+ * parked cold state mirrored from T and D */
+static uint8_t *TG, *LD, *MK, *PU;  /* the targets staged (EPD_W apart); armed marks, the arm mask; a box's content held */
 static const epd_rect ALL = { 0, 0, EPD_W, EPD_H };
-static void dsy(unsigned fl) { if (LN) epd_dmabuf_sync(E.pk->dfd, fl, 0, 0); }
-static void tsy(unsigned fl) { if (LN) epd_dmabuf_sync(E.pk->tfd, fl, 0, 0); }
+static void dsy(unsigned fl) { epd_dmabuf_sync(E.pk->dfd, fl, 0, 0); }
+static void tsy(unsigned fl) { epd_dmabuf_sync(E.pk->tfd, fl, 0, 0); }
 #define SY_B (DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW)
 #define SY_E (DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW)
 
@@ -465,7 +464,7 @@ static int state_cmp(epd_gpu *g, const char *when)
                     printf("  diff (%zu, %zu): hot gpu %04x cpu %04x cold gpu %08x cpu %08x\n", i % EPD_W, i / EPD_W, S2.hot[i], S.hot[i], S2.cold[i], S.cold[i]);
         return 1;
     }
-    if (LN) {                                   /* (lanes: the acks too) */
+    {                                           /* (the acks too) */
         size_t na = (size_t)(EPD_W / 8) * EPD_H, da = 0, fa = na;
         for (size_t i = 0; i < na; i++) if (S2.ack[i] != S.ack[i]) { da++; if (fa == na) fa = i; }
         if (da) {
@@ -480,7 +479,6 @@ static int state_cmp(epd_gpu *g, const char *when)
  * noted for the GPU (epd_gpu_stag_target) and mirrored into S ---- */
 static void ln_mirror(epd_rect r)
 {
-    if (!LN) return;
     dsy(DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
     epd_stag_lane_mirror(&S, &E, r);
     dsy(DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
@@ -494,7 +492,6 @@ static void ln_mirror(epd_rect r)
 /* the engine's finished words in r resolved (a run's start; after a paint) */
 static void ln_resolve(epd_rect r)
 {
-    if (!LN) return;
     dsy(SY_B);
     long n = epd_stag_lane_resolve(&E, r);
     dsy(SY_E);
@@ -502,30 +499,18 @@ static void ln_resolve(epd_rect r)
     ln_mirror(r);
 }
 
-/* the targets of r (TG): runs: S's and the GPU's; lanes: armed (where MK is
- * set, if mk; padded to the 16-px lines), LD marked */
+/* the targets of r (TG) armed (where MK is set, if mk; padded to the 16-px
+ * lines), LD marked */
 static epd_rect tg_set(epd_gpu *g, epd_rect r, int mk)
 {
-    if (!LN) {
-        for (int y = r.y; y < r.y + r.h; y++) memcpy(S.tgt + (size_t)y * EPD_W + r.x, TG + (size_t)y * EPD_W + r.x, (size_t)r.w);
-        epd_gpu_stag_target(g, &S, r);
-        return r;
-    }
     tsy(SY_B);
     epd_rect pr = epd_stag_lane_arm(&E, r, TG, mk ? MK : NULL);
     tsy(SY_E);
     for (int y = pr.y; y < pr.y + pr.h; y++)
         for (int x = pr.x; x < pr.x + pr.w; x++) { size_t o = (size_t)y * EPD_W + x; if (!mk || MK[o]) LD[o] = 1; }
-    epd_gpu_stag_target(g, &S, pr);
+    epd_gpu_stag_target(g, pr);
     ln_mirror(pr);
     return pr;
-}
-
-/* new content over r: runs: loaded first (S and the GPU) */
-static void tg_in(epd_gpu *g, const epd_stag_par *p, epd_rect r, int mk)
-{
-    if (!LN) { epd_stag_load(&S, &E, p, r); epd_gpu_stag_load(g, &S, p, r); }
-    tg_set(g, r, mk);
 }
 
 /* lanes: r evicted (each word's tog the other of its last ack, the GPU's): the padded rect */
@@ -535,7 +520,7 @@ static epd_rect ln_evict(epd_gpu *g, epd_rect r)
     tsy(SY_B);
     epd_rect pr = epd_stag_lane_evict(&E, r, S2.ack);
     tsy(SY_E);
-    epd_gpu_stag_target(g, &S, pr);
+    epd_gpu_stag_target(g, pr);
     ln_mirror(pr);
     return pr;
 }
@@ -570,7 +555,7 @@ static void ln_takeover(epd_gpu *g, epd_rect pr, const char *when)
     tsy(SY_E);
     dsy(DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
     if (np) FAIL("%s: takeover: %ld pixels not parked or with a budget left", when, np);
-    epd_gpu_stag_target(g, &S, pr);
+    epd_gpu_stag_target(g, pr);
     ln_mirror(pr);
 }
 
@@ -619,7 +604,7 @@ static void s5_paint(int s5, epd_rect bx, epd_rect pb, const uint8_t *pg, int *y
  * evicted, frames until the GPU's acks, taken over */
 static void ln_settle_gpu(epd_gpu *g, int R)
 {
-    epd_stag_par p = { .G = 2, .n = 1, .ctl = 3, .K = 8, .R = R, .payrule = 1, .pcap = 3, .stripe = 64, .lanes = 1 };
+    epd_stag_par p = { .G = 2, .n = 1, .ctl = 3, .K = 8, .R = R, .payrule = 1, .pcap = 3, .stripe = 64 };
     epd_rect pr = ln_evict(g, ALL);
     long u = 1;
     int f = 0;
@@ -633,7 +618,7 @@ static void ln_settle_gpu(epd_gpu *g, int R)
     tsy(SY_B);
     epd_stag_lane_takeover(&E, pr, LD);
     tsy(SY_E);
-    epd_gpu_stag_target(g, &S, pr);
+    epd_gpu_stag_target(g, pr);
     epd_stag_lanes_park(&S);
     memcpy(S.ack, S2.ack, (size_t)(EPD_W / 8) * EPD_H);
     ln_mirror(ALL);
@@ -724,9 +709,9 @@ static void quality(int G, int pay, int speed, int frames, int pause, int seed)
         epd_assume(&E, 30);
         srand(5);                               /* records left by the engine's paints (GC16 +-21 a paint): +-seed */
         for (size_t o = 0; o < (size_t)EPD_W * EPD_H; o++) epd_px_put(&E, o, EPD_F_DC, 0, 0, 0, 0, (int16_t)(seed ? rand() % (2 * seed + 1) - seed : 0), 0);
-        epd_stag_enter(&S);
+        sc_park(&S);
         epd_rect r = { 0, 0, EPD_W, EPD_H };
-        epd_stag_load(&S, &E, &p, r);
+        sc_load(&S, &E, &p, r);
         int y0 = 0;
         double behind_s = 0, behind_p = 0, dsum = 0, dscroll = 0, dhalf = 0;
         int dmax = 0;
@@ -773,9 +758,9 @@ static void cold_diag(void)
     uint8_t *pg = page(ph);
     epd_stag_par p = { .G = 2, .n = 1, .ctl = 1, .K = 8, .dither = 1, .R = R, .payrule = 1, .pcap = EPD_STAG_PCAP };
     epd_assume(&E, 30);
-    epd_stag_enter(&S);
+    sc_park(&S);
     epd_rect all = { 0, 0, EPD_W, EPD_H };
-    epd_stag_load(&S, &E, &p, all);
+    sc_load(&S, &E, &p, all);
     int y0 = 0;
     for (int f = 0; f < 24 + 120; f++) {
         if (f < 24 && f % 2 == 0) {
@@ -850,7 +835,7 @@ static long bp_wdiff(const uint32_t *a, const uint32_t *b, size_t *first)
     return n;
 }
 #define BP_SHMAX 8
-/* the gate: today's CPU reference (epd_stag_rows, runs, ctl 0) == the
+/* the gate: today's CPU reference (epd_stag_rows, every lane armed, ctl 0) == the
  * bit-plane CPU reference == the bit-plane pass on the GPU (each shape),
  * every frame's data words, the state every 8th frame, for each layout and
  * G: a scroll (48 frames, new content every 2nd), still (24), a window (48:
@@ -889,7 +874,7 @@ static int bp_gate(void)
             bp_masks m;
             if (bp_masks_make(&m, &p)) return 2;
             /* the start: an engine state with greys everywhere (as part 2's), no step in flight */
-            epd_stag_enter(&S);
+            sc_park(&S);
             memset(b.lw, 0, BP_NW * 4); memset(b.lg, 0, BP_NW * 4); memset(b.a, 0, BP_NW * 4);
             for (int y = 0; y < EPD_H; y++)
                 for (int x = 0; x < EPD_W; x++) {
@@ -985,7 +970,7 @@ static int bp_gate(void)
 }
 
 /* ---- ctl 3 on bit planes (test/epd-bp3.h): the gate, CPU only
- * for now. Today's CPU reference (epd_stag_rows, runs, ctl 3, payrule 1,
+ * for now. Today's CPU reference (epd_stag_rows, every lane armed, ctl 3, payrule 1,
  * pcap 3, htop 2, K 8, G 2, dither 0; its record clamped to +-127 after every
  * frame, counted) == the bit-plane twin, every frame's words, the state every
  * 8th frame. Per layout, R (STAG_BP3_RS, default "9 14") and start (a small
@@ -1059,7 +1044,7 @@ static int bp3_gate(void)
             if (bp_layout(&p, lt) || !bp3_par_ok(&p)) { printf("BP3 gate: layout %s R %d: not one the planes take\n", lt, R); return 2; }
             bp_masks m;
             if (bp_masks_make(&m, &p)) return 2;
-            epd_stag_enter(&S);
+            sc_park(&S);
             for (int y = 0; y < EPD_H; y++)
                 for (int x = 0; x < EPD_W; x++) {
                     size_t i = (size_t)y * EPD_W + x;
@@ -1294,14 +1279,9 @@ static void gpu_part(int frames)
 {
     epd_gpu *g = epd_gpu_open(&E);
     if (!g) { printf("no GPU: part 2 skipped\n"); exit(bad ? 1 : 77); }
-    if (getenv("GLASSINE_STAG_DEFS") && strstr(getenv("GLASSINE_STAG_DEFS"), "HEAPSTATE")) {
-        char why[256];
-        hs_buf hb;
-        if (hs_alloc(&hb, 4096, why, sizeof why)) { printf("no heap (%s): HEAPSTATE skipped\n", why); exit(bad ? 1 : HS_NOHEAP); }
-        hs_free(&hb);
-    }
     int so = epd_gpu_stag_open(g);
     if (so == -2) { printf("FAIL: GLES 3.1 but the stagger's setup failed (a shader: above)\n"); exit(1); }
+    if (so == -3) { printf("skip: no lanes (claim_state packed with D/T dma-bufs)\n"); exit(bad ? 1 : 77); }
     if (so) { printf("no GLES 3.1: part 2 skipped\n"); exit(bad ? 1 : 77); }
     printf("GPU: %s\n", epd_gpu_renderer(g));
     if (getenv("STAG_BP_GATE")) {               /* (the bit-plane bench's gate alone) */
@@ -1422,8 +1402,7 @@ static void gpu_part(int frames)
         { "daily-wbayer: scroll A2/2", 2, 1, 3, 0, 0, 6, 8, 1 | 128 | 512 | SC_WBAYER },
         { "daily-wbayer: static", 2, 1, 3, 0, 0, 0, 8, 1 | 128 | 512 | 1024 | SC_WBAYER },
         { "daily-wbayer: window", 2, 1, 3, 0, 0, 6, 8, 1 | 64 | 128 | 512 | SC_WBAYER },
-        /* (pr bits 20-23): the lanes' requests, in both modes
-         * (runs: an evict is a drain, the exit and a new enter): arm mid-scroll (8:
+        /* (pr bits 20-23): the lanes' requests: arm mid-scroll (8:
          * the right part joins at a third, its edge mid-line: the arm's pad), a
          * popup (1: evicted at a quarter, drawn into the engine's state, back at
          * half), a pen piece in the box (2: the engine's DU there), a run's end
@@ -1446,12 +1425,8 @@ static void gpu_part(int frames)
         { "s5: run end + page turn, blue noise", 2, 1, 3, 0, 0, 6, 8, 1 | 128 | 4 << 20 },
     };
     int tonly = getenv("STAG_TIME_ONLY") != NULL;
-    LN = epd_gpu_stag_lanes(g);
     B4 = getenv("STAG_CTL4") && atoi(getenv("STAG_CTL4")) > 0;
     if (B4) {
-        /* (STAG_HASH: the device configuration can't be set up here: a skip, 77, with its reason) */
-        if (!LN && HSH) { printf("skip: no lanes (no dma-buf D/T import or no compute path)\n"); exit(bad ? 1 : 77); }
-        if (!LN) { printf("STAG_CTL4: lanes only (GLASSINE_STAGGER_STATE=lanes GLASSINE_CLAIM_STATE=packed)\n"); exit(2); }
         if (epd_gpu_bp4_open(g)) {
             if (HSH) { printf("skip: no stagger_ctl 4 (the GPU's bit-plane programs, above)\n"); exit(bad ? 1 : 77); }
             printf("FAIL: stagger_ctl 4: the GPU's programs (above)\n"); exit(1);
@@ -1464,12 +1439,9 @@ static void gpu_part(int frames)
     }
     TG = calloc(EPD_NPX, 1); LD = calloc(EPD_NPX, 1); MK = calloc(EPD_NPX, 1); PU = calloc(EPD_NPX, 1);
     if (!TG || !LD || !MK || !PU) exit(2);
-    printf("stagger state: %s\n", LN ? "lanes (the pass on the engine's D and T)" : "runs");
     dsy(SY_B); tsy(SY_B);
     epd_assume(&E, 30);
-    if (LN) epd_stag_lanes_park(&S);
-    else epd_stag_enter(&S);
-    epd_gpu_stag_enter(g, &S);
+    epd_stag_lanes_park(&S);
     /* parked: an engine state with greys and a DC record everywhere, of which
      * only the targets' rects come in (the rest must stay inert) */
     for (size_t i = 0; i < (size_t)EPD_W * EPD_H; i++) {
@@ -1479,16 +1451,10 @@ static void gpu_part(int frames)
     ln_resolve(ALL);
     if (!B4 && state_cmp(g, "enter (all parked)")) exit(1);
     int y0 = 0;
-    if (tonly) {                                /* the timings only: a full panel of their state loaded */
-        epd_stag_par p = { .G = 2, .n = 1, .dither = 1, .R = R };
+    if (tonly) {                                /* the timings only: a full panel armed */
         epd_rect all = { 0, 0, EPD_W, EPD_H };
-        if (LN) {                               /* (lanes: armed with a page) */
-            memcpy(TG, pg, EPD_NPX);
-            tg_set(g, all, 0);
-        } else {
-            epd_stag_load(&S, &E, &p, all);
-            epd_gpu_stag_load(g, &S, &p, all);
-        }
+        memcpy(TG, pg, EPD_NPX);                /* (armed with a page) */
+        tg_set(g, all, 0);
         epd_gpu_finish(g, 1000);
     }
     const char *only = getenv("STAG_ONLY");     /* (a name's substring: those scenarios only) */
@@ -1502,7 +1468,7 @@ static void gpu_part(int frames)
                            .payrule = (sc[k].pr & 3) != 0, .pcap = (sc[k].pr & 3) == 2 ? 1 : 3,
                            .htop = sc[k].pr >> 7 & 1 ? 2 : 0, .stripe = sc[k].pr >> 9 & 1 ? 64 : 0, .blocks = sc[k].pr >> 11 & 1,
                            .cellw = sc[k].pr >> 12 & 1 ? 8 << (sc[k].pr >> 13 & 3) : 0, .cellh = sc[k].pr >> 12 & 1 ? 1 << (sc[k].pr >> 15 & 7) : 0,
-                           .cellord = sc[k].pr >> 18 & 1 ? EPD_STAG_CORD_WBAYER : 0, .lanes = LN };
+                           .cellord = sc[k].pr >> 18 & 1 ? EPD_STAG_CORD_WBAYER : 0 };
         if (B4) {                               /* (ctl 4: the scenarios it takes) */
             if (k == 3 || !bp4_par_ok(&p) || p.ctl != 3) continue;
             p.ctl = 4;
@@ -1511,48 +1477,43 @@ static void gpu_part(int frames)
         long odd = 0;                           /* (payrule: pixels seen with a budget) */
         long gl0 = 0;                           /* (greys at entry: a flip from the rails keeps no budget) */
         for (size_t i = 0; i < (size_t)EPD_W * EPD_H; i += 97) { int l = EPD_STAG_LEVEL(S.cold[i]); gl0 += l && l != 30; }
-        /* the event (pr bits 20-22, frames >= 80): evs 0 before, 1 evicting
-         * (runs: draining), 2 the box held by the engine, 3 back */
+        /* the event (pr bits 20-22, frames >= 80): evs 0 before, 1 evicting,
+         * 2 the box held by the engine, 3 back */
         int s5 = sc[k].pr >> 20 & 15, ev = (s5 & 7) && frames >= 80, evs = 0, evf = 0, efc = frames / 2, endev = 0, brk = 0;
         epd_rect bx = s5 & 1 ? (epd_rect){ 905, 403, 333, 211 } : s5 & 2 ? (epd_rect){ 1301, 707, 37, 23 } : ALL;
-        epd_rect pb = LN ? epd_stag_lane_pad(bx) : bx, pend = ALL;
-        if (LN) { ln_resolve(ALL); memset(MK, 1, EPD_NPX); }   /* (a run's start: the engine's finished words resolved) */
+        epd_rect pb = epd_stag_lane_pad(bx), pend = ALL;
+        ln_resolve(ALL); memset(MK, 1, EPD_NPX);   /* (a run's start: the engine's finished words resolved) */
+        long ow0 = 0;                           /* (rail pixels at entry with a record past the need of a flip to the other rail) */
+        for (size_t i = 0; i < (size_t)EPD_W * EPD_H; i += 97) {
+            uint32_t c = S.cold[i];
+            int l = EPD_STAG_LEVEL(c), o = EPD_STAG_OP(c), d = EPD_STAG_DC(c);
+            ow0 += (l == 30 && d - o > 0) || (l == 0 && -d - (R - o) > 0);
+        }
         for (int f = 0; f < frames; f++) {
             if (k == 3) { p.n = 1 + f % 5; p.G = p.n + 1 + (f / 7) % 3; }
             int full = 0;                       /* (new content over the whole panel this frame) */
             if (ev && evs == 0 && f == frames / 4) {
                 evs = 1; evf = f;
-                if (LN) {
-                    pb = ln_evict(g, bx);
-                    for (int y = pb.y; y < pb.y + pb.h; y++) memset(MK + (size_t)y * EPD_W + pb.x, 0, (size_t)pb.w);
-                } else p.drain = 1;
+                pb = ln_evict(g, bx);
+                for (int y = pb.y; y < pb.y + pb.h; y++) memset(MK + (size_t)y * EPD_W + pb.x, 0, (size_t)pb.w);
             }
             if (evs == 1) {
-                int ready;
-                if (LN) {
-                    long cu, gu;
-                    ln_acks(g, pb, &cu, &gu);
-                    if (!cu != !gu) { FAIL("%s: frame %d: acks: %ld (cpu) / %ld (gpu) words open", sc[k].name, f, cu, gu); brk = 1; break; }
-                    ready = !cu;
-                } else ready = f - evf >= 20;
+                long cu, gu;
+                ln_acks(g, pb, &cu, &gu);
+                if (!cu != !gu) { FAIL("%s: frame %d: acks: %ld (cpu) / %ld (gpu) words open", sc[k].name, f, cu, gu); brk = 1; break; }
+                int ready = !cu;
                 if (!ready && f - evf > 2 * p.G + 24) { FAIL("%s: no acks %d frames after the evict", sc[k].name, f - evf); brk = 1; break; }
                 if (ready) {
-                    if (LN) ln_takeover(g, pb, sc[k].name);
-                    else {
-                        if (state_cmp(g, sc[k].name)) { brk = 1; break; }
-                        if (epd_stag_active(&S)) FAIL("%s: %ld pixels active after the drain", sc[k].name, epd_stag_active(&S));
-                        epd_stag_exit(&S, &E);
-                    }
+                    ln_takeover(g, pb, sc[k].name);
                     s5_paint(s5, bx, pb, pg, &y0, ph);
-                    if (!LN) { epd_stag_enter(&S); epd_gpu_stag_enter(g, &S); p.drain = 0; full = 1; }
-                    printf("  %s: the box (%d, %d, %d x %d) the engine's %d frames after the %s\n", sc[k].name, pb.x, pb.y, pb.w, pb.h, f - evf, LN ? "evict" : "drain");
+                    printf("  %s: the box (%d, %d, %d x %d) the engine's %d frames after the evict\n", sc[k].name, pb.x, pb.y, pb.w, pb.h, f - evf);
                     evs = 2;
                     if (s5 & 4) efc = f;        /* (the page turn: the next run at once) */
                 }
             }
-            if (evs == 2 && f >= efc) {         /* the box back: its content again (lanes: armed) */
+            if (evs == 2 && f >= efc) {         /* the box back: its content again, armed */
                 evs = 3; full = 1;
-                if (LN) memset(MK, 1, EPD_NPX);
+                memset(MK, 1, EPD_NPX);
             }
             int upd = f % 3 == 0 && !((sc[k].pr & 64) && f >= frames / 2 && f > 0) && !((sc[k].pr & 1024) && f > 0);   /* new content every 3rd frame (a 28 fps app) */
             if (upd || full) {
@@ -1571,16 +1532,14 @@ static void gpu_part(int frames)
                 if (full) r = ALL;
                 for (int y = r.y; y < r.y + r.h; y++)
                     memcpy(TG + (size_t)y * EPD_W + r.x, pg + (size_t)(y0 + y) * EPD_W + r.x, (size_t)r.w);
-                if (evs == 2)                   /* (the box held: its content stays; lanes: masked anyway) */
+                if (evs == 2)                   /* (the box held: its content stays; masked anyway) */
                     for (int y = pb.y; y < pb.y + pb.h; y++) memcpy(TG + (size_t)y * EPD_W + pb.x, PU + (size_t)y * EPD_W + pb.x, (size_t)pb.w);
-                tg_in(g, &p, r, LN && (evs == 1 || evs == 2 || endev));
+                tg_set(g, r, evs == 1 || evs == 2 || endev);
             }
-            if (f == frames - 20) {             /* the end: lanes: everything evicted; runs: drain */
-                if (LN) {
-                    pend = ln_evict(g, ALL);
-                    memset(MK, 0, EPD_NPX);
-                    endev = 1;
-                } else p.drain = 1;
+            if (f == frames - 20) {             /* the end: everything evicted */
+                pend = ln_evict(g, ALL);
+                memset(MK, 0, EPD_NPX);
+                endev = 1;
             }
             if (gpu_frame(g, &p)) { printf("  (frame %d of %s)\n", f, sc[k].name); brk = 1; break; }
             if (sc[k].pr & 3)                   /* (every frame: a budget lives a frame or two) */
@@ -1590,8 +1549,8 @@ static void gpu_part(int frames)
         if (ev && !brk && evs != 3) FAIL("%s: the event did not finish (state %d)", sc[k].name, evs);
         state_cmp(g, sc[k].name);
         long act = epd_stag_active(&S);
-        if (act) FAIL("%s: %ld pixels still active after the drain", sc[k].name, act);
-        if (LN && endev) {                      /* lanes: every word acked, the panel taken over */
+        if (act) FAIL("%s: %ld pixels still active after the evict", sc[k].name, act);
+        if (endev) {                            /* every word acked, the panel taken over */
             long cu, gu;
             ln_acks(g, pend, &cu, &gu);
             if (cu || gu) FAIL("%s: %ld (cpu) / %ld (gpu) words not acked at the end", sc[k].name, cu, gu);
@@ -1614,7 +1573,7 @@ static void gpu_part(int frames)
                 hs_line(sc[k].name, "twin-acks", hs(HS_0, S.ack, (size_t)BP_GW * EPD_H));
                 hs_line(sc[k].name, "twin-d", hs_plane(DSH, 4, EPD_PK_S));
             }
-            if (LN) {
+            {
                 dsy(DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ); tsy(DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
                 hs_line(sc[k].name, "t", hs_plane(E.pk->T, 1, EPD_PK_S));
                 hs_line(sc[k].name, "d", hs_plane(E.pk->D, 4, EPD_PK_S));
@@ -1627,7 +1586,14 @@ static void gpu_part(int frames)
          * panel on the rails: rail to rail pays in the drive, budgets come from greys) */
         /* (pr 1024, static: one page from wherever the panel was, often greys or
          * the same rail: no budget needs to arise) */
-        if (!B4 && (sc[k].pr & 3) && !(sc[k].pr & 1024) && sc[k].G < 16 && !odd && (sc[k].speed >= 0 || (frames > 30 && gl0 > 10))) FAIL("%s: no pixel with a payback budget seen", sc[k].name);
+        /* (pr 64 without the top-up, a moving window: from an entry on the rails
+         * alone, no grey and at most a few records past a flip's need (ow0 <= 10
+         * of the samples), rail-to-rail flips pay their need and the records stay
+         * within it (payrule, epd-stagger.c px), so a budget arises only at those
+         * few, which the window need not reach. The lanes' evict leaves that
+         * state after the "panel pay" rows (ow0 1 in the table); the runs' drain
+         * paid on and left records past the need) */
+        if (!B4 && (sc[k].pr & 3) && !(sc[k].pr & 1024) && sc[k].G < 16 && !odd && !((sc[k].pr & 64) && !p.htop && !gl0 && ow0 <= 10) && (sc[k].speed >= 0 || (frames > 30 && gl0 > 10))) FAIL("%s: no pixel with a payback budget seen", sc[k].name);
         if (B4 && epd_gpu_bp4_ms[3] > 0) {      /* (ctl 4: the passes' GPU timers, as the daemon's stagger_timer=1 line) */
             printf("  %s: ctl 4 %.0f frames, avg pack %.2f visit %.2f drive %.2f ms\n", sc[k].name, epd_gpu_bp4_ms[3],
                    epd_gpu_bp4_ms[0] / epd_gpu_bp4_ms[3], epd_gpu_bp4_ms[1] / epd_gpu_bp4_ms[3], epd_gpu_bp4_ms[2] / epd_gpu_bp4_ms[3]);
@@ -1649,9 +1615,9 @@ static void gpu_part(int frames)
     }
     /* timing as the stream runs it: a frame, then its wait (epd_gpu_finish);
      * a full-panel target upload every 3rd frame, timed apart */
-    if (LN) ln_resolve(ALL);                    /* (the hand-back's engine run: its finished words) */
+    ln_resolve(ALL);                            /* (the hand-back's engine run: its finished words) */
     for (int G = 2; G <= 8; G *= 2) {
-        epd_stag_par p = { .G = G, .n = G - 1, .dither = 1, .R = R, .lanes = LN };
+        epd_stag_par p = { .G = G, .n = G - 1, .dither = 1, .R = R };
         double tf[60], tu = 0, tfmax = 0, tsum = 0;
         int nu = 0;
         for (int f = 0; f < 60; f++) {
@@ -1670,7 +1636,7 @@ static void gpu_part(int frames)
             tsum += tf[f];
             if (tf[f] > tfmax) tfmax = tf[f];
         }
-        printf("timing G %d n %d%s: frame %.2f ms avg, %.2f max; full target upload %.2f ms\n", G, G - 1, LN ? " (lanes)" : "",
+        printf("timing G %d n %d (lanes): frame %.2f ms avg, %.2f max; full target upload %.2f ms\n", G, G - 1,
                tsum / 60 * 1e3, tfmax * 1e3, tu / nu * 1e3);
     }
     {                                           /* GPU time (timer queries) per scenario kind */
@@ -1732,7 +1698,7 @@ static void gpu_part(int frames)
             epd_stag_par p = { .G = tc[k].G, .n = tc[k].G > 1 ? tc[k].G - 1 : 1, .ctl = tc[k].ctl, .pay = tc[k].pay, .K = 8, .dither = !p2, .R = R,
                                .payrule = tc[k].pr == 1 || daily, .pcap = daily ? 3 : EPD_STAG_PCAP, .htop = daily ? 2 : 0,
                                .stripe = sblk || scw ? 64 : ss ? atoi(ss) : p2 ? 64 : 0, .blocks = sblk,
-                               .cellw = scw, .cellh = sch, .cellord = swb ? EPD_STAG_CORD_WBAYER : 0, .lanes = LN };   /* (the word pass and px) */
+                               .cellw = scw, .cellh = sch, .cellord = swb ? EPD_STAG_CORD_WBAYER : 0 };
             double fmax = 0, fsum = 0;          /* (daily: per frame, the timer's or the wall's) */
             int ftimer = 1;
             memset(epd_gpu_stag_ms, 0, sizeof epd_gpu_stag_ms);
@@ -1896,11 +1862,10 @@ static void gpu_part(int frames)
                 continue;
             }
             if (p2) {
-                const char *dv = getenv("GLASSINE_STAG_DEFS");
                 char cl[24] = "";
                 if (p.cellw) snprintf(cl, sizeof cl, " cell %dx%d%s", p.cellw, p.cellh, epd_gpu_stag_cremap ? "" : " inplace");
                 printf("P2 %-24s stripe %-2d%s %-7s pass %.2f ms avg, %.2f max (48 frames, %s)\n", tc[k].n, p.stripe, p.cellw ? cl : p.blocks ? " blk" : "",
-                       dv && strstr(dv, "HEAPSTATE") ? "heapst" : dv && strstr(dv, "COLDLIN") ? "coldlin" : "planes", fsum / 48, fmax, ftimer ? "GPU timer" : "wall clock");
+                       "lanes", fsum / 48, fmax, ftimer ? "GPU timer" : "wall clock");
                 continue;
             }
             printf("GPU time %-27s pass %.2f ms, template pass %.2f ms a frame\n", tc[k].n,
@@ -1910,10 +1875,10 @@ static void gpu_part(int frames)
         if (bpG) bp_gpu_close(&bpt);
         if (bpon) bp_free(&bps);
     }
-    if (LN) ln_settle_gpu(g, R);                /* (lanes: the timed frames' lanes evicted, taken over) */
+    ln_settle_gpu(g, R);                        /* (the timed frames' lanes evicted, taken over) */
     hand_back(g, "after the timed frames");    /* (their tile skip leaves AT bound; the scenarios load too often for it) */
-    if (LN) {                                   /* lanes: a run's start and end, a full panel armed */
-        epd_stag_par p = { .G = 2, .n = 1, .dither = 1, .R = R, .stripe = 64, .lanes = 1 };
+    {                                           /* a run's start and end, a full panel armed */
+        epd_stag_par p = { .G = 2, .n = 1, .dither = 1, .R = R, .stripe = 64 };
         memcpy(TG, pg, EPD_NPX);
         double t0 = now();
         ln_resolve(ALL);
@@ -1921,7 +1886,7 @@ static void gpu_part(int frames)
         tsy(SY_B);
         epd_stag_lane_arm(&E, ALL, TG, NULL);
         tsy(SY_E);
-        epd_gpu_stag_target(g, &S, ALL);
+        epd_gpu_stag_target(g, ALL);
         memset(LD, 1, EPD_NPX);
         double t2 = now();
         for (int f = 0; f < 4; f++) epd_gpu_stag_frame(g, &p, S.f++, 0);
@@ -1945,26 +1910,6 @@ static void gpu_part(int frames)
         double t6 = now();
         printf("transitions (lanes), a full panel: resolve %.1f ms, arm (T) %.1f, 4 frames %.1f, evict %.1f, %d frames to the acks %.1f, takeover %.1f\n",
                (t1 - t0) * 1e3, (t2 - t1) * 1e3, (t3 - t2) * 1e3, (t4 - t3) * 1e3, nf, (t5 - t4) * 1e3, (t6 - t5) * 1e3);
-    } else {                                    /* a run's start and end, a full panel loaded */
-        epd_stag_par p = { .G = 2, .n = 1, .dither = 1, .R = R };
-        epd_rect all = { 0, 0, EPD_W, EPD_H };
-        double t0 = now();
-        epd_stag_enter(&S);
-        double t1 = now();
-        epd_stag_load(&S, &E, &p, all);
-        double t2 = now();
-        epd_gpu_stag_enter(g, &S);
-        epd_gpu_finish(g, 1000);
-        double t3 = now();
-        epd_gpu_stag_load(g, &S, &p, all);
-        epd_gpu_finish(g, 1000);
-        double t4 = now();
-        epd_gpu_stag_read(g, &S2, all, 0);
-        double t5 = now();
-        epd_stag_exit(&S2, &E);
-        double t6 = now();
-        printf("transitions, a full panel: park %.1f ms, load (CPU) %.1f, GPU enter %.1f, GPU load %.1f, read %.1f, exit (CPU) %.1f\n",
-               (t1 - t0) * 1e3, (t2 - t1) * 1e3, (t3 - t2) * 1e3, (t4 - t3) * 1e3, (t5 - t4) * 1e3, (t6 - t5) * 1e3);
     }
     if (getenv("STAG_PROF")) {                  /* per pass, a glFinish after each */
         epd_stag_par p = { .G = 4, .n = 3, .dither = 1, .R = R };
@@ -1991,7 +1936,7 @@ static int pr_run(int ctl, int G, int cap, int l, int op, int dc, int t, uint32_
 {
     const int R = pr_R, px = 403, py = 403;
     epd_stag_par p = { .G = G, .n = G - 1, .ctl = ctl, .K = 8, .R = R, .payrule = 1, .pcap = cap };
-    epd_stag_enter(&S);
+    sc_park(&S);
     epd_rect r = { 400, 400, 4, 4 };
     uint8_t lv[16];
     memset(lv, t, sizeof lv);
@@ -2002,7 +1947,7 @@ static int pr_run(int ctl, int G, int cap, int l, int op, int dc, int t, uint32_
             S.hot[q] = (uint16_t)epd_stag_hotbits(l, op, dc, &p);
             S.ld[q] = 1;
         }
-    epd_stag_target(&S, r, lv);
+    sc_target(&S, r, lv);
     int drive = 0, wrong = 0;
     for (int k = 0; k < 120; k++) {
         frame(&p);
@@ -2052,7 +1997,7 @@ static void payrule(const uint8_t *wbf, size_t wn)
      * what it drove (the first leg ends where the target flips) */
     {
         epd_stag_par p = { .G = 2, .n = 1, .ctl = 1, .R = R, .payrule = 1, .pcap = 3 };
-        epd_stag_enter(&S);
+        sc_park(&S);
         epd_rect r = { 400, 400, 4, 4 };
         size_t o = (size_t)403 * EPD_W + 403;
         uint8_t lv[16];
@@ -2064,12 +2009,12 @@ static void payrule(const uint8_t *wbf, size_t wn)
                 S.ld[q] = 1;
             }
         memset(lv, 0, sizeof lv);
-        epd_stag_target(&S, r, lv);
+        sc_target(&S, r, lv);
         int d1 = 0, d2 = 0;
         for (int k = 0; k < 20; k++) { frame(&p); d1 += phase_at(W, 403, 403) == 1; }     /* 10 pulses: need 9 + 1 of b 3 */
         int odd = EPD_STAG_LEVEL(S.cold[o]) & 1, dcm = EPD_STAG_DC(S.cold[o]);
         memset(lv, 30, sizeof lv);
-        epd_stag_target(&S, r, lv);
+        sc_target(&S, r, lv);
         for (int k = 0; k < 60; k++) { frame(&p); d2 += phase_at(W, 403, 403) == 2; }
         /* the way back: need 9, owe = -dc = -(20 - 10) < 0: the need only */
         if (d1 != 10 || !odd || dcm != 10 || d2 != 9 || EPD_STAG_LEVEL(S.cold[o]) != 30 || EPD_STAG_DC(S.cold[o]) != 19)
@@ -2082,10 +2027,13 @@ static void payrule(const uint8_t *wbf, size_t wn)
         S.cold[o2] = epd_stag_cold(epd_stag_lenc(30, 3), 9, 1, -5);
         for (size_t q = (size_t)400 * EPD_W + 400; q < (size_t)404 * EPD_W; q += EPD_W)
             for (size_t x = 0; x < 4; x++) if (q + x != o && q + x != o2) S.cold[q + x] = epd_stag_cold(30, 9, 1, 0);
-        epd_stag_exit(&S, &E);
+        sc_evict(&S, r);                        /* (each parks on its group's frame: its level decoded) */
+        for (int k = 0; k < 8 && sc_parked(&S, r); k++) frame(&p);
+        if (sc_parked(&S, r)) FAIL("payrule: evict: %ld lanes not parked", sc_parked(&S, r));
+        sc_takeover(&S, &E);
         if (epd_px_level(&E, o) != 0 || epd_px_target(&E, o) != 0 || epd_px_level(&E, o2) != 30 || epd_px_dc(&E, o) != 5 || epd_px_dc(&E, o2) != -5)
             FAIL("payrule: exit: levels %d %d (0 30), dc %d %d", epd_px_level(&E, o), epd_px_level(&E, o2), epd_px_dc(&E, o), epd_px_dc(&E, o2));
-        else printf("payrule: exit hands back the rail (an unpaid budget dropped)\n");
+        else printf("payrule: the evict and takeover hand back the rail (an unpaid budget dropped)\n");
         for (int y = 400; y < 404; y++)
             for (int x = 400; x < 404; x++) {
                 size_t q = (size_t)y * EPD_W + x;
@@ -2104,7 +2052,7 @@ static void payrule(const uint8_t *wbf, size_t wn)
     {
         epd_stag_par p = { .G = 2, .n = 1, .ctl = 1, .pay = 2, .R = R };
         int dd = 0;
-        epd_stag_enter(&S);
+        sc_park(&S);
         size_t o = (size_t)403 * EPD_W + 403;
         S.cold[o] = epd_stag_cold(0, 0, 1, 5);
         S.hot[o] = (uint16_t)epd_stag_hotbits(0, 0, 5, &p);
@@ -2112,7 +2060,7 @@ static void payrule(const uint8_t *wbf, size_t wn)
         for (int k = 0; k < 30; k++) { frame(&p); dd += phase_at(W, 403, 403) == 1; }
         if (dd != 4) FAIL("payrule off: the idle-rail payback drove %d (4: down to the record 1 < pay 2)", dd);
         p.payrule = 1; p.pcap = 3;
-        epd_stag_enter(&S);
+        sc_park(&S);
         S.cold[o] = epd_stag_cold(0, 0, 1, 5);
         S.hot[o] = (uint16_t)epd_stag_hotbits(0, 0, 5, &p);
         S.tgt[o] = 0; S.ld[o] = 1;

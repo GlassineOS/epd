@@ -74,17 +74,17 @@ $B/epd-group-test
 # the engine on the CPU
 if real epd-matched; then  # the matched-cut model's settling and DC figures
     c -o $B/epd-matched-test ../epd-engine.c epd-matched-test.c
-    $B/epd-matched-test "$WBF" 40
+    GLASSINE_CLAIM_STATE=arrays $B/epd-matched-test "$WBF" 40   # (reads the arrays)
 fi
 c -I.. -o $B/epd-flash-test ../epd-engine.c epd-flash-test.c
-$B/epd-flash-test "$WBF" >/dev/null && echo "epd-flash: ok"
+GLASSINE_CLAIM_STATE=arrays $B/epd-flash-test "$WBF" >/dev/null && echo "epd-flash: ok"   # (reads the arrays)
 # the fold (submit): overlapping not started updates collapse into one, the panel as the queue would end
 c -I.. -o $B/epd-fold-test ../epd-engine.c epd-fold-test.c
 for pb in - payback; do
     $B/epd-fold-test "$WBF" $pb > "$V/fold.log" && tail -1 "$V/fold.log" || { grep -v '^ok' "$V/fold.log"; false; }
 done
 c -I.. -o $B/epd-greystart-test ../epd-engine.c epd-greystart-test.c
-$B/epd-greystart-test "$WBF"
+GLASSINE_CLAIM_STATE=arrays $B/epd-greystart-test "$WBF"   # (reads the arrays)
 c -o $B/epd-tpool-test ../epd-engine.c epd-tpool-test.c -lpthread
 MUSL=1 $B/epd-tpool-test "$WBF" 3000 2>/dev/null
 c -o $B/epd-stagger-test ../epd-engine.c ../epd-stagger.c epd-stagger-test.c -lpthread
@@ -110,10 +110,11 @@ GLASSINE_CLAIM_SKIP=1 GLASSINE_CLAIM_PREFETCH=1 S8=1 $B/epd-claim-bench "$WBF" -
 # the scheduler: every variant hashes the same as the serial run
 c -o $B/epd-sched-bench ../epd-engine.c epd-sched-bench.c -lpthread
 sb() { env "$@" HASH=1 $B/epd-sched-bench "$WBF" paced payback - | grep '^hash'; }
-h0=$(sb X=0)
-h1=$(sb GLASSINE_CLAIM_BANDS=4 THREADS=4)
-h2=$(HASH=1 $B/epd-sched-bench "$WBF" paced payback - --effective 2 | grep '^hash')
-h3=$(GLASSINE_CLAIM_BANDS=4 THREADS=4 HASH=1 $B/epd-sched-bench "$WBF" paced payback - --effective 2 | grep '^hash')
+# (the serial run on the arrays: the reference the packed state is compared with; packed is the default)
+h0=$(sb GLASSINE_CLAIM_STATE=arrays)
+h1=$(sb GLASSINE_CLAIM_STATE=arrays GLASSINE_CLAIM_BANDS=4 THREADS=4)
+h2=$(GLASSINE_CLAIM_STATE=arrays HASH=1 $B/epd-sched-bench "$WBF" paced payback - --effective 2 | grep '^hash')
+h3=$(GLASSINE_CLAIM_STATE=arrays GLASSINE_CLAIM_BANDS=4 THREADS=4 HASH=1 $B/epd-sched-bench "$WBF" paced payback - --effective 2 | grep '^hash')
 h4=$(sb GLASSINE_CLAIM_STATE=packed)
 h7=$(sb GLASSINE_CLAIM_SKIP=1 GLASSINE_CLAIM_PREFETCH=1 GLASSINE_CLAIM_STATE=packed)
 d6=$(GLASSINE_CLAIM_STATE=check HASH=1 $B/epd-sched-bench "$WBF" flood payback mix | grep '^claim_state' | grep -o '[0-9]* differ$')
@@ -143,7 +144,7 @@ c -DEPD_HOST -I/usr/include/libdrm -DLIVE='"'"$V/scan-commit.inc"'"' -o $B/epd-s
 GLASSINE_UPD_STEPS=12 $B/epd-stream-test-scan "$WBF" 1 host > "$V/stream-scan.log" 2>&1 && grep "epd-stream host: update: .*: \|epd-stream host: ok" "$V/stream-scan.log" || { tail -30 "$V/stream-scan.log"; false; }
 
 # the device configuration: fixed reference values (ref/unified-ref.txt). Recorded from one commit
-# with claim_state=packed, stagger_state=lanes, stagger_ctl 4, claim_bands 4 on a 4-thread pool,
+# with claim_state=packed, the lanes (now the stagger's only state), stagger_ctl 4, claim_bands 4 on a 4-thread pool,
 # the blue noise, pay=panel; later changes that delete code paths these tests compare against
 # must still produce the same values. Always on the synthetic waveform (also with WBF=FILE).
 # The runs in parallel (deterministic: no timing in them), then compared line by line; the
@@ -164,7 +165,7 @@ done; done; done
 rp="$rp $!:14-s"
 if [ $have_gl = 1 ]; then
     c -DEPD_GPU -I/usr/include/libdrm -o $B/epd-stagger-gpu ../epd-gpu.c ../epd-engine.c ../epd-stagger.c epd-stagger-test.c -lEGL -lpthread
-    STAG_HASH=1 STAG_GPU_ONLY=1 STAG_CTL4=1 GLASSINE_CLAIM_STATE=packed GLASSINE_STAGGER_STATE=lanes \
+    STAG_HASH=1 STAG_GPU_ONLY=1 STAG_CTL4=1 GLASSINE_CLAIM_STATE=packed \
         $B/epd-stagger-gpu "$RW" 120 > "$RD/15-stag" 2>&1 &
     rp="$rp $!:15-stag"
 fi
@@ -202,18 +203,18 @@ echo "unified-ref: $(( $(date +%s) - rt0 )) s"
 # on the GPU (77 = no render node: skipped)
 if [ $have_gl = 0 ]; then echo "GPU tests: skipped (no EGL/gbm)"; exit 0; fi
 c -DEPD_GPU -I/usr/include/libdrm -o $B/epd-pack-test ../epd-gpu.c ../epd-engine.c ../epd-stagger.c epd-pack-test.c -lEGL -lpthread
-$B/epd-pack-test || [ $? = 77 ]
+GLASSINE_CLAIM_STATE=arrays $B/epd-pack-test || [ $? = 77 ]   # (packs from the arrays)
 c -DEPD_GPU -I/usr/include/libdrm -o $B/epd-stagger-gpu ../epd-gpu.c ../epd-engine.c ../epd-stagger.c epd-stagger-test.c -lEGL -lpthread
 $B/epd-stagger-gpu "$WBF" 120 > "$V/stagger.log" && tail -2 "$V/stagger.log" || skip77 "$V/stagger.log"
 # the stream's stagger in the device configuration (lanes, ctl 4, the blue noise, pay=panel) on the
 # fake DRM device: its own checks (check frames 0 bad, lanes armed, no evict waited out); timed, so a
 # behaviour check, not a reference value
 c -DEPD_HOST -DEPD_GPU -I/usr/include/libdrm -o $B/epd-stream-stagger ../epd-drm.c ../epd-engine.c ../epd-gpu.c ../epd-stagger.c epd-stream-test.c -lEGL -lpthread
-r=0; GLASSINE_CLAIM_STATE=packed GLASSINE_STAGGER_STATE=lanes STAG_CTL4=1 STAG_STRIPE=0 $B/epd-stream-stagger "$WBF" 1 stagger > "$V/stream-stagger.log" 2>&1 || r=$?
+r=0; GLASSINE_CLAIM_STATE=packed STAG_CTL4=1 STAG_STRIPE=0 $B/epd-stream-stagger "$WBF" 1 stagger > "$V/stream-stagger.log" 2>&1 || r=$?
 sl=$V/stream-stagger.log
 if [ $r = 77 ] || grep -q 'stagger: no GPU drive frames (skipped)' "$sl"; then echo "epd-stream stagger: skipped (no GPU drive frames)"
-elif ! grep -q 'stagger_ctl 4: bit planes' "$sl" && grep -q -e 'stagger_state=lanes needs' -e 'no dma-buf for D/T' "$sl"; then
-    echo "epd-stream stagger: skipped (no device configuration: $(grep -m1 -e 'stagger_state=lanes needs' -e 'no dma-buf for D/T' "$sl"))"
+elif ! grep -q 'stagger_ctl 4: bit planes' "$sl" && grep -q -e 'staggered steps not available (no lanes' -e 'no dma-buf for D/T' "$sl"; then
+    echo "epd-stream stagger: skipped (no device configuration: $(grep -m1 -e 'staggered steps not available (no lanes' -e 'no dma-buf for D/T' "$sl"))"
 elif [ $r = 0 ] && grep -q 'stagger_ctl 4: bit planes' "$sl" && grep -q 'epd-stream host: stagger (lanes): ' "$sl" &&
     grep -q 'epd-stream host: ok' "$sl"; then grep 'epd-stream host: stagger (lanes)' "$sl"
 else tail -30 "$sl"; echo "epd-stream stagger: FAIL"; false; fi

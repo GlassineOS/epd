@@ -230,7 +230,7 @@ static int tier_sim(void)
             }
             int y0 = 0;
             memcpy(tg, pg, EPD_NPX);
-            epd_stag_enter(&S);
+            sc_park(&S);
             for (size_t i = 0; i < EPD_NPX; i++) {
                 int l = tg[i] >= 16 ? 30 : 0, op = l ? R : 0;
                 int dc = wide ? (int)((i * 37) % 201) - 100 : (int)(i % 7) - 3;

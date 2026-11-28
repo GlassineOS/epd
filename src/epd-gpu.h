@@ -83,27 +83,19 @@ void epd_gpu_read(epd_gpu *g, int target, uint32_t *words);
  * (CLAIM: the compute pass, FIN: the template pass) */
 enum { EPD_GPU_PROF_CLAIM, EPD_GPU_PROF_FIN, EPD_GPU_PROF_N };
 extern double epd_gpu_prof[EPD_GPU_PROF_N];
-/* Staggered cut steps (epd-stagger.h) on the GPU: the state in textures, one
- * compute pass per frame (one invocation per wire word) + the drive shader's
- * template pass; bit-exact with epd_stag_rows. open: GLES 3.1 (0 / -1);
- * enter: every pixel parked on the GPU, s->tgt uploaded whole (after
- * epd_stag_enter; s->f is the frame counter from here on); load: the pixels
- * of r that epd_stag_load loaded since (ld 2 -> 1) merged in on the GPU
- * (their cold state up, the hot bits made there with p's R, ctl, pay);
- * target: s->tgt over r uploaded (the newest content, after epd_stag_target);
- * frame: frame f's words into target, the GPU's state stepped (queued, as
- * epd_gpu_render: epd_gpu_finish waits); read: the cold state over r into
- * s->cold (whole words: the pixels of r's words), hot: also all of s->hot
- * (tests) (waits). All queued in order: no waits but read's */
-int epd_gpu_stag_open(epd_gpu *g);   /* 0, -1 no GLES 3.1, -2 GLES 3.1 but a setup failed (a shader) */
-void epd_gpu_stag_enter(epd_gpu *g, const epd_stag *s);
-void epd_gpu_stag_load(epd_gpu *g, epd_stag *s, const epd_stag_par *p, epd_rect r);
-void epd_gpu_stag_target(epd_gpu *g, const epd_stag *s, epd_rect r);
-/* (stagger=check) after a load of r: how many of the pixels ld marks 2 (the
- * ones it took) have their flagged value in the upload texture (the upload
- * landed; waits; -1: no framebuffer) */
-long epd_gpu_stag_load_probe(epd_gpu *g, epd_rect r, const uint8_t *ld);
-int epd_gpu_stag_load_err(epd_gpu *g);  /* the last load upload's glGetError (0: none) */
+/* Staggered cut steps (epd-stagger.h) on the GPU, the lanes: one compute
+ * pass per frame (one invocation per wire word) on the engine's D and T
+ * (claim_state packed with D/T dma-bufs; any group layout, the blue noise
+ * too) + the drive shader's template pass; bit-exact with epd_stag_rows.
+ * open: GLES 3.1 and the lanes (0; -1 no GLES 3.1, -2 a setup failed: a
+ * shader, -3 no lanes: not claim_state packed, or D/T not dma-bufs); target: the rect noted for the tile skip
+ * (the CPU writes T and syncs it: epd_dmabuf_sync); frame: frame f's words
+ * into target, the GPU's state stepped (queued, as epd_gpu_render:
+ * epd_gpu_finish waits); read: the cold state over r from D's map into
+ * s->cold, hot: also all of s->hot and the acks into s->ack (tests,
+ * stagger=check; waits). All queued in order: no waits but read's */
+int epd_gpu_stag_open(epd_gpu *g);
+void epd_gpu_stag_target(epd_gpu *g, epd_rect r);
 /* the tile skip: a workgroup tile with no work for G frames, no target or
  * state change and the same params skips the pass (its no-drive output
  * only); exact (the same state as without). 1 on, 0 off, -1: GLASSINE_STAG_TSKIP */
@@ -118,16 +110,9 @@ int epd_gpu_stag_load_err(epd_gpu *g);  /* the last load upload's glGetError (0:
 void epd_gpu_stag_set_direct(epd_gpu *g, int on);
 void epd_gpu_stag_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, int target);
 void epd_gpu_stag_read(epd_gpu *g, epd_stag *s, epd_rect r, int hot);
-/* stagger_state=lanes : the pass on the engine's D and T
- * (epd_stagger_state 1 at the open, claim_state packed with D/T dma-bufs;
- * the frames need p->lanes; any group layout, the blue noise too). lanes: 1 if
- * the open took them. Under lanes enter and load do nothing, target only
- * notes the rect (the CPU writes T and syncs it: epd_dmabuf_sync), read
- * takes the cold state from D's map (hot: the acks into s->ack too).
- * lanes_park: H all parked, every ack 1 (the open does it; after a loss).
+/* lanes_park: H all parked, every ack 1 (the open does it; after a loss).
  * acks: rows [y0, y1) of the acks (a byte a word, EPD_W / 8 a row, 1 | tog
- * << 1 = parked with that tog), after the frames' fence; 0 / -1 (not lanes) */
-int epd_gpu_stag_lanes(const epd_gpu *g);
+ * << 1 = parked with that tog), after the frames' fence; 0 / -1 (not open) */
 void epd_gpu_stag_lanes_park(epd_gpu *g);
 int epd_gpu_stag_acks(epd_gpu *g, uint8_t *ack, int y0, int y1);
 /* stagger_ctl 4 (epd-bp4.h; lanes only): the planes' textures and programs

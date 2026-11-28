@@ -55,8 +55,7 @@ enum { EPD_KN_LIVE, EPD_KN_OPEN };
 #define EPD_KNOBS_ENGINE(X) \
     X(epd_claim_kernel,   -1, 0, "claim_kernel", EPD_KN_WORD, EPD_KN_KEEP, 0, "soa|packed|check", "GLASSINE_CLAIM_KERNEL", EPD_KN_LIVE) \
     X(epd_claim_bands,    -1, 4, "claim_bands", EPD_KN_INT, 1, EPD_CLAIM_BANDS_MAX, "", "GLASSINE_CLAIM_BANDS", EPD_KN_LIVE) \
-    X(epd_claim_state,    -1, 0, "", EPD_KN_WORD, EPD_KN_KEEP, 0, "arrays|packed|check", "GLASSINE_CLAIM_STATE", EPD_KN_OPEN) /* (eink.conf @claim_state: the daemon sets the env) */ \
-    X(epd_stagger_state,  -1, 0, "", EPD_KN_WORD, EPD_KN_KEEP, 0, "runs|lanes", "GLASSINE_STAGGER_STATE", EPD_KN_OPEN) /* (as @claim_state) */ \
+    X(epd_claim_state,    -1, 1, "", EPD_KN_WORD, EPD_KN_KEEP, 0, "arrays|packed|check", "GLASSINE_CLAIM_STATE", EPD_KN_OPEN) /* (eink.conf @claim_state: the daemon sets the env) */ \
     X(epd_claim_prefetch, -1, 0, "", EPD_KN_WORD, EPD_KN_KEEP, 0, "0|1", "GLASSINE_CLAIM_PREFETCH", EPD_KN_OPEN) \
     X(epd_claim_skip,     -1, 0, "", EPD_KN_WORD, EPD_KN_KEEP, 0, "0|1", "GLASSINE_CLAIM_SKIP", EPD_KN_OPEN) \
     X(epd_claim_tail16,   -1, 1, "", EPD_KN_WORD, EPD_KN_KEEP, 0, "0|1", "GLASSINE_CLAIM_TAIL16", EPD_KN_OPEN) \

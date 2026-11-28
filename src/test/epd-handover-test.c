@@ -13,8 +13,11 @@
  * while sway's content, epdd's panel buffer and the engine's levels all said
  * the target was reached; each time a near-full GC16 ("mode base 2 len 0
  * full") had ended a stagger run over it. The stream's sequence for that,
- * from epd-drm.c (stag_take / stag_frame / stag_advance / stag_exit), is
- * replayed here with the parameters (ctl 1, pay 3, A2/2: n 1, G 2),
+ * from epd-drm.c (stag_take / stag_frame / stag_advance / stag_exit: the
+ * lanes, driven on the CPU alone: stag-cpu.h), is replayed here: the run's
+ * box armed, its targets re-armed as they come, a non-cut update ends the run
+ * (the engine queues it), the box evicted, frames until every word acked,
+ * the takeover, then the engine; with the parameters (ctl 1, pay 3, A2/2: n 1, G 2),
  * then (stage 0) with the daily config of the
  * engine with glassine-epdd-desktop's payback defaults (matched, rule 2 cap 3, preempt,
  * model 2, heal 2/2, snap) and the stagger as epd-drm.c's stag_enter makes it
@@ -27,6 +30,7 @@
 #include <string.h>
 #include "../epd-engine.h"
 #include "../epd-stagger.h"
+#include "stag-cpu.h"
 
 static epd_engine E;
 static epd_stag S;
@@ -101,7 +105,7 @@ static void check(const char *name)
     for (int y = 0; y < EPD_H; y++)
         for (int x = 0; x < EPD_W; x++) {
             size_t o = (size_t)y * EPD_W + x;
-            int d = P[o] - E.op[o];
+            int d = P[o] - epd_px_op(&E, o);
             if (d < 0) d = -d;
             n++;
             if (d > dmax) dmax = d;
@@ -110,21 +114,22 @@ static void check(const char *name)
         }
     if (inv)
         FAIL("%s: %ld of %ld pixels INVERTED against the engine's panel model (first %d,%d: model %d, simulator %d of %d, level %d)",
-             name, inv, n, ex, ey, E.op[(size_t)ey * EPD_W + ex], P[(size_t)ey * EPD_W + ex], R, E.level[(size_t)ey * EPD_W + ex]);
+             name, inv, n, ex, ey, epd_px_op(&E, (size_t)ey * EPD_W + ex), P[(size_t)ey * EPD_W + ex], R, epd_px_level(&E, (size_t)ey * EPD_W + ex));
     else printf("%s: ok (%ld frames; %ld pixels 2..%d drive frames off the model, max %d)\n", name, frames_in, near, R / 2, dmax);
 }
 
 static void reset_white(void)
 {
     epd_assume(&E, 30);
-    memset(E.dc, 0, EPD_NPX * sizeof *E.dc);
+    epd_state_fill(&E, EPD_F_DC, 0);
     memset(P, R, sizeof P);
     frames_in = phase3 = 0;
 }
 
 /* a scroll in the stagger, then a GC16 over most of the screen ends it:
  * gc_off = the GC16's content (page offset); late = cut steps that come in
- * during the drain (the engine queues them behind the GC16). daily: the
+ * while the evict waits for its acks (the engine queues them behind the
+ * GC16). daily: the
  * stagger's daily params (ctl and pay ignored); kind 0 the scrolled band,
  * 1 a window (500 x 380) scrolling, 2 static (the band's page once) */
 static int daily, kind;
@@ -139,18 +144,16 @@ static void scenario(const char *name, int ctl, int pay, int nframes, int gc_off
         p = (epd_stag_par){ .G = 2, .n = 1, .ctl = 3, .K = 8, .dither = 0, .R = R, .payrule = 1,
                             .pcap = E.matched_cap > 0 && E.matched_cap <= EPD_STAG_PCAP ? E.matched_cap : EPD_STAG_PCAP,
                             .htop = 2, .stripe = 64 };
-    epd_stag_enter(&S);
+    sc_park(&S);
     S.f = 3;
-    epd_stag_load(&S, &E, &p, r);               /* stag_enter: the first cut's rect */
+    sc_load(&S, &E, &p, r);                     /* stag_enter: the first cut's rect armed */
     page(lv, r, 0);
-    epd_stag_target(&S, r, lv);
-    int nmax = p.n + (p.ctl >= 2);
+    sc_target(&S, r, lv);
     /* STG_ON: a new target every second frame (sway's ~42 Hz into 85 Hz) */
     for (int k = 0; k < nframes; k++) {
         if (k && k % 2 == 0 && kind != 2) {
             page(lv, r, k * 4);
-            epd_stag_load(&S, &E, &p, r);
-            epd_stag_target(&S, r, lv);
+            sc_target(&S, r, lv);
         }
         epd_stag_par q = p;
         q.G = q.n + 1;
@@ -158,7 +161,8 @@ static void scenario(const char *name, int ctl, int pay, int nframes, int gc_off
         integrate(W);
         epd_stag_advance(&S);
     }
-    /* stag_take: a non-cut update -> DRAIN (drain_left = nmax); the engine queues it */
+    /* stag_take: a non-cut update ends the run (STG_DRAIN: the box evicted at
+     * the next frame); the engine queues it */
     epd_rect g = { 0, 0, EPD_W, EPD_H - 60 };
     uint8_t *grey = malloc((size_t)EPD_W * EPD_H);
     memset(grey, 255, (size_t)EPD_W * EPD_H);
@@ -166,22 +170,24 @@ static void scenario(const char *name, int ctl, int pay, int nframes, int gc_off
     for (int y = 0; y < r.h; y++)
         for (int x = 0; x < r.w; x++) grey[(size_t)(r.y + y) * EPD_W + r.x + x] = lv[(size_t)y * r.w + x] ? 255 : 0;
     epd_submit(&E, g, EPD_GC16, full, grey, EPD_W);
-    if (late) {                                 /* draining: cut steps go to the engine's queue */
+    if (late) {                                 /* evicting: cut steps go to the engine's queue */
         page(lv, r, gc_off + 4);
         for (int y = 0; y < r.h; y++)
             for (int x = 0; x < r.w; x++) grey[(size_t)(r.y + y) * EPD_W + r.x + x] = lv[(size_t)y * r.w + x] ? 255 : 0;
         epd_submit(&E, r, EPD_MODE_A2LEN(EPD_A2, 2), 0, grey, EPD_W);
     }
-    for (int left = nmax; left > 0; left--) {   /* stag_frame (drain) + stag_advance */
+    sc_evict(&S, r);                            /* stag_frame: lane_evict */
+    int ef = 0;
+    for (; ef < 64 && sc_parked(&S, r); ef++) { /* stag_frame + stag_advance until the acks */
         epd_stag_par q = p;
         q.G = q.n + 1;
-        q.drain = 1;
         epd_stag_rows(&S, &q, E.tpl, W, 0, EPD_H);
         integrate(W);
         epd_stag_advance(&S);
     }
+    if (sc_parked(&S, r)) FAIL("%s: %ld lanes not parked %d frames after the evict", name, sc_parked(&S, r), ef);
     long act = epd_stag_active(&S);
-    epd_stag_exit(&S, &E);                      /* stag_exit */
+    sc_takeover(&S, &E);                        /* stag_exit: the takeover */
     engine_until_idle();
     char nm[160];
     if (daily) snprintf(nm, sizeof nm, "daily %s: %s (%ld still active at the hand-back)", kind == 1 ? "window" : kind == 2 ? "static" : "scroll", name, act);
@@ -223,7 +229,7 @@ int main(int argc, char **argv)
         if (ctl == 2) continue;                 /* (not recommended, not used) */
         scenario("GC16 of the last target", ctl, 3, 40, 76, 0, 1);
         scenario("GC16 of a newer frame", ctl, 3, 40, 84, 0, 1);
-        scenario("GC16 + a cut step during the drain", ctl, 3, 40, 84, 1, 1);
+        scenario("GC16 + a cut step during the evict", ctl, 3, 40, 84, 1, 1);
         scenario("GC16 mid-step (odd frame count)", ctl, 3, 41, 80, 0, 1);
         scenario("partial GC16 (not full)", ctl, 3, 40, 84, 0, 0);
     }
@@ -239,7 +245,7 @@ int main(int argc, char **argv)
     for (kind = 0; kind <= 2; kind++) {
         scenario("GC16 of the last target", 3, 0, 40, 76, 0, 1);
         scenario("GC16 of a newer frame", 3, 0, 40, 84, 0, 1);
-        scenario("GC16 + a cut step during the drain", 3, 0, 40, 84, 1, 1);
+        scenario("GC16 + a cut step during the evict", 3, 0, 40, 84, 1, 1);
         scenario("GC16 mid-step (odd frame count)", 3, 0, 41, 80, 0, 1);
         scenario("partial GC16 (not full)", 3, 0, 40, 84, 0, 0);
     }

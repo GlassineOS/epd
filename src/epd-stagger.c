@@ -113,83 +113,6 @@ void epd_stag_lanes_park(epd_stag *s)
     memset(s->ack, 1, NPX / 8);
 }
 
-void epd_stag_enter(epd_stag *s)
-{
-    for (size_t i = 0; i < NPX; i++) s->hot[i] = EPD_STAG_PARKED;
-    memset(s->cold, 0, NPX * sizeof *s->cold);
-    memset(s->tgt, 0, NPX);
-    memset(s->ld, 0, NPX);
-}
-
-void epd_stag_repark(epd_stag *s, epd_rect r)
-{
-    if (r.x < 0) { r.w += r.x; r.x = 0; }
-    if (r.y < 0) { r.h += r.y; r.y = 0; }
-    if (r.x + r.w > EPD_W) r.w = EPD_W - r.x;
-    if (r.y + r.h > EPD_H) r.h = EPD_H - r.y;
-    for (int y = r.y; y < r.y + r.h && r.w > 0; y++) {
-        size_t o = (size_t)y * EPD_W + r.x;
-        for (int x = 0; x < r.w; x++) s->hot[o + x] = EPD_STAG_PARKED;
-        memset(s->cold + o, 0, (size_t)r.w * sizeof *s->cold);
-        memset(s->tgt + o, 0, (size_t)r.w);
-        memset(s->ld + o, 0, (size_t)r.w);
-    }
-}
-
-long epd_stag_load(epd_stag *s, const epd_engine *e, const epd_stag_par *p, epd_rect r)
-{
-    if (r.x < 0) { r.w += r.x; r.x = 0; }
-    if (r.y < 0) { r.h += r.y; r.y = 0; }
-    if (r.x + r.w > EPD_W) r.w = EPD_W - r.x;
-    if (r.y + r.h > EPD_H) r.h = EPD_H - r.y;
-    if (r.w <= 0 || r.h <= 0) return 0;
-    int keep = e->op_ready && e->op_r == p->R;
-    long n = 0;
-    for (int y = r.y; y < r.y + r.h; y++) {
-        size_t o = (size_t)y * EPD_W + r.x;
-        if (!memchr(s->ld + o, 0, (size_t)r.w)) continue;     /* (a scroll: the same rect again) */
-        for (size_t i = o; i < o + (size_t)r.w; i++) {
-            if (s->ld[i]) continue;
-            /* (claim_state packed reads D: the same fields) */
-            int l = epd_px_level(e, i), dc = epd_px_dc(e, i);
-            int op = keep ? epd_px_op(e, i) : l >= 30 ? p->R : p->R * l / 30;
-            s->cold[i] = epd_stag_cold(l, op, epd_px_stale(e, i), dc);
-            s->hot[i] = (uint16_t)epd_stag_hotbits(l, op, dc, p);
-            s->tgt[i] = (uint8_t)l;
-            s->ld[i] = 2;
-            n++;
-        }
-    }
-    return n;
-}
-
-void epd_stag_exit(const epd_stag *s, epd_engine *e)
-{
-    int keep = e->op_ready;
-    for (size_t i = 0; i < NPX; i++) {
-        if (!s->ld[i]) continue;
-        uint32_t c = s->cold[i];
-        int b;
-        int l = epd_stag_ldec(EPD_STAG_LEVEL(c), &b);      /* (payrule: an unpaid rest dropped) */
-        if (e->pk) {                            /* (packed: D/W/T; check: both) */
-            epd_px_put(e, i, EPD_F_LEVEL | EPD_F_TARGET | EPD_F_BUSY | (keep ? EPD_F_OP : 0) | EPD_F_DC | EPD_F_STALE,
-                       l, l, 0, (int)EPD_STAG_OP(c), (int16_t)EPD_STAG_DC(c), (int)EPD_STAG_STALE(c));
-            continue;
-        }
-        e->level[i] = e->target[i] = (uint8_t)l;
-        e->busy[i] = 0;
-        if (keep) e->op[i] = (uint8_t)EPD_STAG_OP(c);
-        e->dc[i] = (int16_t)EPD_STAG_DC(c);
-        e->stale[i] = (uint8_t)EPD_STAG_STALE(c);
-    }
-}
-
-void epd_stag_target(epd_stag *s, epd_rect r, const uint8_t *levels)
-{
-    for (int y = 0; y < r.h; y++)
-        memcpy(s->tgt + (size_t)(r.y + y) * EPD_W + r.x, levels + (size_t)y * r.w, r.w);
-}
-
 /* one pixel: its phase this frame; the state stepped (the GPU's pass does the
  * same per pixel: epd-gpu.c stag_cs) */
 static inline unsigned px(uint16_t *hp, uint32_t *cp, int t, int dq, int grank, int fm, unsigned f6, const epd_stag_par *p)
@@ -203,8 +126,8 @@ static inline unsigned px(uint16_t *hp, uint32_t *cp, int t, int dq, int grank, 
     if (pos == 0 && (ph == 0 || age > n || (p->ctl >= 2 && age == n))) {   /* its group's frame, its step done */
         int tb = p->dither ? (t >= 2 * dq ? 30 : 0) : t >= 16 ? 30 : 0;
         int pr0 = p->payrule && p->ctl;
-        if (p->drain || (EPD_STAG_LV(h) == (tb ? 1u : 0u) &&
-                         (!p->ctl || (EPD_STAG_SET(h) && !(p->pay && !pr0 && EPD_STAG_DUE(h)))))) {
+        if (EPD_STAG_LV(h) == (tb ? 1u : 0u) &&
+            (!p->ctl || (EPD_STAG_SET(h) && !(p->pay && !pr0 && EPD_STAG_DUE(h))))) {
             *hp = (uint16_t)(h & ~3u);                  /* nothing to do (the hot bits say so) */
             return 0;
         }
@@ -272,7 +195,7 @@ static inline unsigned px_lane(uint16_t *hp, uint32_t *cp, unsigned tb, int dq, 
     int done = pos == 0 && (ph == 0 || age > n || (p->ctl >= 2 && age == n)), parked = EPD_STAG_LV(h) == 3;
     *sm = done;
     if (parked && (!done || (tb & (EPD_PK_ARM | EPD_PK_EVICT)) != EPD_PK_ARM)) { *pk = 1; return 0; }
-    if (parked) {                                   /* arm: the engine's state, its hot bits (stag_load_cs's) */
+    if (parked) {                                   /* arm: the engine's state, its hot bits */
         uint32_t c = *cp;
         *hp = (uint16_t)epd_stag_hotbits(EPD_STAG_LEVEL(c), EPD_STAG_OP(c), EPD_STAG_DC(c), p);
     } else if (done && (tb & EPD_PK_EVICT)) {       /* evict: the final cold state, parked */
@@ -287,7 +210,7 @@ static inline unsigned px_lane(uint16_t *hp, uint32_t *cp, unsigned tb, int dq, 
     return px(hp, cp, (int)(tb & 31), dq, grank, fm, f6, p);
 }
 
-static void rows_lanes(epd_stag *s, const epd_stag_par *p, const uint32_t *tpl, uint32_t *words, int y0, int y1)
+void epd_stag_rows(epd_stag *s, const epd_stag_par *p, const uint32_t *tpl, uint32_t *words, int y0, int y1)
 {
     int fm = (int)(s->f % (unsigned)p->G);
     unsigned f6 = s->f & 63;
@@ -309,28 +232,6 @@ static void rows_lanes(epd_stag *s, const epd_stag_par *p, const uint32_t *tpl, 
                 npk += pk;
             }
             if (anysm && npk == 8 && ev >= 0) s->ack[(size_t)y * (EPD_W / 8) + gx] = (uint8_t)(1 | ev << 1);
-            words[wo + gx] = w;
-        }
-    }
-}
-
-void epd_stag_rows(epd_stag *s, const epd_stag_par *p, const uint32_t *tpl, uint32_t *words, int y0, int y1)
-{
-    if (p->lanes) { rows_lanes(s, p, tpl, words, y0, y1); return; }
-    int fm = (int)(s->f % (unsigned)p->G);
-    unsigned f6 = s->f & 63;
-    const uint16_t *ct = p->stripe > 0 && p->cellw ? epd_stag_cells(p->cellw, p->cellh, p->cellord) : NULL;   /* (cells: the table once) */
-    for (int y = y0; y < y1; y++) {
-        size_t o = (size_t)y * EPD_W, wo = (size_t)(EPD_DATA0 / EPD_LINE + EPD_H - 1 - y) * EPD_LINE + EPD_DATA0 % EPD_LINE;
-        const uint16_t *rk = epd_bn_rank[y & 63];
-        const uint8_t *dr = epd_stag_dqt[y & 63];
-        for (int gx = 0; gx < EPD_W / 8; gx++) {
-            uint32_t w = tpl[wo + gx];
-            for (int i = 0; i < 8; i++) {
-                int x = gx * 8 + i;
-                int r = rk[x & 63];
-                w |= px(s->hot + o + x, s->cold + o + x, s->tgt[o + x], dr[x & 63], ct ? epd_stag_crank(ct, p, x, y) : epd_stag_grank(p, x, y, r), fm, f6, p) << (14 - 2 * i);
-            }
             words[wo + gx] = w;
         }
     }

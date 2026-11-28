@@ -307,7 +307,7 @@ static inline uint16_t epd_pk_w(int busy, int target, int level)
 static inline int epd_pk_lev(uint32_t d, uint16_t w, uint8_t t) { return w == EPD_PK_FIN ? t & 31 : (int)(d & 31); }
 /* D/W/T as the engine's state. claim_state
  * (epd_claim_state; -1 = GLASSINE_CLAIM_STATE=arrays|packed|check at epd_init,
- * not live): arrays (default) = the six arrays, today's code; packed = D, W,
+ * not live): arrays = the six arrays; packed (default) = D, W,
  * T only (the claim on the words in place, claim_kernel packed forced; the
  * finish, the render, the queries on the words; epd-gpu imports W); check = both, the arrays the truth and D/W/T
  * kept beside them by the same steps, compared per claim over its rect
@@ -330,8 +330,6 @@ static inline int epd_pk_lev(uint32_t d, uint16_t w, uint8_t t) { return w == EP
 #define EPD_PK_TOG 0x20u
 #define EPD_PK_ARM 0x40u
 #define EPD_PK_EVICT 0x80u
-/* stagger_state (epd_stagger_state; -1 = GLASSINE_STAGGER_STATE=lanes at epd_init,
- * else runs; not live): lanes = D and T in dma-bufs (claim_state packed) */
 /* DMA_BUF_IOCTL_SYNC over bytes [off, off + len) of fd: the ACK's range
  * ioctl (DMA_BUF_IOCTL_SYNC_PARTIAL) when present (epd_dmabuf_partial: -1
  * not probed, 0 none, 1 used; GLASSINE_DMABUF_PARTIAL=0 never), else the whole
@@ -356,9 +354,9 @@ typedef struct epd_pk {
     int wdirty;                             /* W written since the last END|WRITE (epd_pk_w_sync) */
     int wy0, wy1;                           /* its rows (the START|WRITE ones; the END's range) */
     uint16_t *Wsh;                          /* the job's W (packed): the rect's rows */
-    /* (stagger_state=lanes): D and T as dma-bufs (dfd,
-     * tfd; -1: malloc) the stagger's pass imports (D: EPD_PK_DPAD rows more,
-     * the GPU's scratch) */
+    /* (packed): D and T as dma-bufs (dfd, tfd; -1: malloc, then no
+     * stagger) the stagger's pass imports (D: EPD_PK_DPAD rows more, the
+     * GPU's scratch) */
     int dfd, tfd;
     size_t dsize, tsize;
     const char *dtsrc;

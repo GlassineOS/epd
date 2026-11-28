@@ -342,9 +342,7 @@ struct epd_stream {
         epd_stag S;             /* S.tgt: the targets (the submitters write them, under mu) */
         epd_stag_par p;         /* ctl, pay, R (n and G: per frame from n) */
         int n;                  /* the latest step's drive frames (len - 1) */
-        epd_rect dirty;         /* targets changed since the last upload (w 0: none) */
-        epd_rect lrect;         /* pixels loaded since the GPU last took loads (w 0: none) */
-        epd_rect ldbox;         /* every pixel loaded in this run (the rest are parked) */
+        epd_rect ldbox;         /* every pixel armed in this run (the rest are parked) */
         int quiet;              /* frames since the targets last changed */
         int nmax;               /* the longest step started (the drain's length; ctl 2, 3: G) */
         int a21;                /* this run: A2/1 (epd_stream_stag_a21 with ctl 3) */
@@ -355,7 +353,6 @@ struct epd_stream {
         epd_rect hr[STG_HOLD];  /* the held rects (exact: a gap between two is not theirs) */
         int nhr;
         double arm_t;           /* when the engine took the cut that armed it */
-        int parked;             /* S all parked but ldbox (an entry done) */
         int hmode;
         const uint8_t *hgrey;   /* the submitter's grey (the engine merges from it) */
         int hstride;
@@ -384,15 +381,14 @@ struct epd_stream {
         bp_masks M4;
         int m4k;
         uint32_t *dsh;
-        /* stagger_state=lanes (epd_gpu_stag_lanes after the
-         * open): the A2 pass on the engine's D and T. A cut step's targets are
+        /* the lanes: the A2 pass on the engine's D and T. A cut step's targets are
          * staged in S.tgt (| ARM, padded to 16-px lines, S.ld marks the armed
          * pixels) and its rect queued (pq); stag_upload writes them into T
          * between frames. The run's end (DRAIN) evicts ldbox (evr) at the next
          * upload; the frames after it look for the acks (evf frames so far),
          * then the takeover (T := D's level where armed) ends the run: no
          * state moves either way */
-        int lanes, lrepark;     /* lanes: H to be re-parked at the next entry (after a loss) */
+        int lrepark;            /* H to be re-parked at the next entry (after a loss) */
         epd_rect pq[STG_PQ];
         int npq, evd, evf;      /* evd: the evict is in T */
         epd_rect evr;
@@ -534,8 +530,8 @@ static uint32_t apply_msg(epd_stream *s, struct inmsg *m);
  * schedule of the frame whose run started it; stagger: that frame's start), sched_flip (to its flip),
  * app_flip, arr_flip (0 where a stamp is unknown). Merged submits keep the first one's stamps;
  * superseded/absorbed ones expire after 5 s ("lost"). */
-enum { DT_STAG, DT_ENTER, DT_EXIT, DT_ENG, DT_PEN, DT_HEAL, DT_CPU, DT_RAW, DT_IDLE, DT_N };
-static const char *const dt_name[DT_N] = { "stagger", "enter", "exit", "engine", "pen", "heal", "cpu", "raw", "idle" };
+enum { DT_STAG, DT_ENG, DT_PEN, DT_HEAL, DT_CPU, DT_RAW, DT_IDLE, DT_N };
+static const char *const dt_name[DT_N] = { "stagger", "engine", "pen", "heal", "cpu", "raw", "idle" };
 enum { DF_INBOX, DF_MSGS, DF_JIT, DF_LEAD, DF_SCHED, DF_PIX, DF_SER, DF_BLOCK, DF_CLAIMS, DF_CKPX, DF_PUBLISH, DF_UPLOAD,
        DF_PACK, DF_SUBMIT, DF_FENCE, DF_CPUR, DF_ADV, DF_FIN, DF_FKPX, DF_FLIPW, DF_FLIP, DF_SLACK, DF_LAG, DF_TOTAL,
        DF_WAIT, DF_N };
@@ -552,7 +548,7 @@ static const char *const uf_name[UF_N] = { "arr_fence", "fence_ing", "ing_scan",
 #define DP_URAW 256
 #define DP_TRK 64
 #define DP_CPUS 16
-enum { EV_ENTER = 1, EV_EXIT = 2, EV_CLAIM = 4, EV_LATE = 8, EV_HEAL = 16 };
+enum { EV_CLAIM = 4, EV_LATE = 8, EV_HEAL = 16 };
 struct dprof {
     epd_prof tab, upd;
     float cur[DF_N];
@@ -904,7 +900,7 @@ static void prof_close(epd_stream *s)
     v[DF_TOTAL] = (float)((t - d->it0) * 1e3) - v[DF_WAIT];
     int ty;
     if (!d->rendered) ty = DT_IDLE;
-    else if (d->stg) ty = d->ev & EV_ENTER ? DT_ENTER : d->ev & EV_EXIT ? DT_EXIT : DT_STAG;
+    else if (d->stg) ty = DT_STAG;
     else if (d->raw) ty = DT_RAW;
     else if (!d->gpu_done) ty = DT_CPU;
     else if (d->ev & EV_HEAL) ty = DT_HEAL;
@@ -2371,7 +2367,7 @@ static void stag_hold_flush(epd_stream *s)
     s->stg.nhr = 0;
 }
 
-/* ---- lanes (stagger_state=lanes) ---- */
+/* ---- the lanes ---- */
 static int dclean_all = -1;     /* (GLASSINE_DCLEAN_ALL=1: lane_take cleans the whole box, the old way) */
 static void ln_sync(int fd, unsigned fl, epd_rect r, size_t row)
 {
@@ -2510,7 +2506,7 @@ static void lane_pq_flush(epd_stream *s)
         for (int y = r.y; y < r.y + r.h; y++)
             memcpy(k->T + (size_t)y * EPD_PK_S + r.x, s->stg.S.tgt + (size_t)y * EPD_W + r.x, (size_t)r.w);
         ln_sync(k->tfd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE, r, EPD_PK_S);
-        epd_gpu_stag_target(s->gpu, &s->stg.S, r);
+        epd_gpu_stag_target(s->gpu, r);
         if (s->stg.cok) epd_stag_lane_mirror(&s->stg.C, &s->e, r);
         if (s->stg.cok && s->stg.c4) bp4_lane_pack(&s->stg.C4, k->T, r);
     }
@@ -2578,7 +2574,7 @@ static void lane_evict(epd_stream *s)
     epd_rect pr = epd_stag_lane_pad(b);  /* (what the evict writes: the pad keeps whole words) */
     lane_xrun(s, pr, 0);
     s->stg.evr = pr;
-    epd_gpu_stag_target(s->gpu, &s->stg.S, pr);
+    epd_gpu_stag_target(s->gpu, pr);
     if (s->stg.cok) epd_stag_lane_mirror(&s->stg.C, &s->e, pr);
     if (s->stg.cok && s->stg.c4) bp4_lane_pack(&s->stg.C4, s->e.pk->T, pr);
     s->st.stag_evicts++;
@@ -2679,7 +2675,7 @@ static uint32_t stag_take(epd_stream *s, epd_rect r, int mode, int full, uint8_t
         if (!s->stg.arm || (!s->stg.nhr && tn - s->stg.arm_t > epd_stream_stag_linger / 1e3)) {
             /* stagger_entry=first: a warm stagger takes it (held below; the
              * loop's top enters at once, the engine being idle) */
-            int first = epd_stream_stag_entry && s->stg.warm && s->stg.lanes && s->stg.gl > 0 && !s->e.nrun && !s->e.npend;
+            int first = epd_stream_stag_entry && s->stg.warm && s->stg.gl > 0 && !s->e.nrun && !s->e.npend;
             s->stg.arm = 1;
             s->stg.arm_t = tn;
             if (!first) return 0;
@@ -2708,27 +2704,10 @@ static uint32_t stag_take(epd_stream *s, epd_rect r, int mode, int full, uint8_t
         return stag_id(s);
     }
     if (s->stg.state != STG_ON) return 0;   /* (draining: the engine queues it, then goes on) */
-    if (s->stg.lanes) {                     /* (lanes: armed, T at the next upload; a tall one on the
-                                               pool from the drive thread's inbox, ~3.9 ms on one CPU) */
-        lane_take(s, r, t, (size_t)r.w, lane_xpar_on());
-        epd_target_free(t);
-        s->stg.n = (mode >> 8) - 1;
-        s->stg.quiet = 0;
-        s->st.stag_subs++;
-        return stag_id(s);
-    }
-    pk_quiet(s);
-    if (epd_stag_load(&s->stg.S, &s->e, &s->stg.p, r)) {      /* (the engine's state is frozen meanwhile) */
-        rect_union(&s->stg.lrect, r);
-        rect_union(&s->stg.ldbox, r);
-    }
-    epd_stag_target(&s->stg.S, r, t);
-    if (s->stg.cok) {                   /* (C takes them now, the GPU at the next upload: */
-        epd_stag_load(&s->stg.C, &s->e, &s->stg.p, r);       /* C renders there too) */
-        epd_stag_target(&s->stg.C, r, t);
-    }
+    /* armed, T at the next upload; a tall one on the pool from the drive
+     * thread's inbox, ~3.9 ms on one CPU */
+    lane_take(s, r, t, (size_t)r.w, lane_xpar_on());
     epd_target_free(t);
-    rect_union(&s->stg.dirty, r);
     s->stg.n = (mode >> 8) - 1;
     s->stg.quiet = 0;
     s->st.stag_subs++;
@@ -2744,8 +2723,6 @@ static epd_stag_par stag_par_now(const epd_stream *s)
     epd_stag_par p = s->stg.p;
     p.n = p.ctl == 4 ? 1 : s->stg.n;   /* (ctl 4: one-frame steps, G 2; epd-bp4.h) */
     p.G = stag_G(s, p.n);
-    p.drain = s->stg.state == STG_DRAIN && !s->stg.lanes;  /* (lanes: the evict ends the lanes, word by word) */
-    p.lanes = s->stg.lanes;
     return p;
 }
 
@@ -2765,7 +2742,7 @@ static void stag_check_enter(epd_stream *s)
         s->stg.cgl = 1;
     }
     size_t np = (size_t)EPD_W * EPD_H;
-    if (s->stg.lanes) {                 /* (lanes: every lane parked (the GPU's too), C's cold and targets from D and T; the queued arms at the upload) */
+    {                                   /* (every lane parked (the GPU's too), C's cold and targets from D and T; the queued arms at the upload) */
         epd_stag_lanes_park(&s->stg.C);
         epd_gpu_stag_acks(s->gpu, s->stg.C.ack, 0, EPD_H);
         epd_dmabuf_sync(s->e.pk->dfd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ, 0, 0);
@@ -2784,10 +2761,6 @@ static void stag_check_enter(epd_stream *s)
             memset(s->stg.dsh, 0xff, sizeof(uint32_t) * EPD_PK_S * (EPD_H + EPD_PK_DPAD));
             s->stg.c4 = 1;
         }
-    } else {
-        memcpy(s->stg.C.hot, s->stg.S.hot, np * sizeof *s->stg.C.hot);
-        memcpy(s->stg.C.cold, s->stg.S.cold, np * sizeof *s->stg.C.cold);
-        memcpy(s->stg.C.tgt, s->stg.S.tgt, np);
     }
     memcpy(s->stg.C.ld, s->stg.S.ld, np);
     s->stg.C.f = s->stg.S.f;
@@ -2840,8 +2813,7 @@ static void stag_check_render(epd_stream *s)
         size_t np = (size_t)EPD_W * EPD_H;
         epd_stag *X = &s->stg.X;
         epd_gpu_stag_read(s->gpu, X, (epd_rect){ 0, 0, EPD_W, EPD_H }, 1);   /* (the uploads are in: the GPU's inputs) */
-        if (s->stg.lanes) memcpy(X->tgt, s->stg.C.tgt, np);     /* (lanes: T, as C mirrors it) */
-        else memcpy(X->tgt, s->stg.S.tgt, np);
+        memcpy(X->tgt, s->stg.C.tgt, np);       /* (T, as C mirrors it) */
         memcpy(X->ld, s->stg.C.ld, np);
         X->f = s->stg.C.f;
         /* the state drift against the reference, before this frame */
@@ -3013,53 +2985,6 @@ static void stag_check_exit(epd_stream *s)
                    ra, ra == n ? " (the read was wrong: the re-read taken)" : "");
 }
 
-/* the GPU's load of r (S.ld 2 -> 1); stagger=check: then whether it landed:
- * the taken pixels' flagged values in the upload texture, and their cold
- * state read back against S's (the entry's loads did not land) */
-static void stag_gpu_load(epd_stream *s, epd_rect r, const char *what)
-{
-    if (!s->stg.cok) {
-        epd_gpu_stag_load(s->gpu, &s->stg.S, &s->stg.p, r);
-        return;
-    }
-    if (r.x < 0) { r.w += r.x; r.x = 0; }
-    if (r.y < 0) { r.h += r.y; r.y = 0; }
-    if (r.x + r.w > EPD_W) r.w = EPD_W - r.x;
-    if (r.y + r.h > EPD_H) r.h = EPD_H - r.y;
-    if (r.w <= 0 || r.h <= 0) return;
-    epd_rect wr = { r.x & ~7, r.y, ((r.x + r.w + 7) & ~7) - (r.x & ~7), r.h };   /* (the load takes whole words) */
-    uint8_t *ld = s->stg.X.ld;          /* (scratch: the self-check fills it later) */
-    for (int y = wr.y; y < wr.y + wr.h; y++)
-        memcpy(ld + (size_t)y * EPD_W + wr.x, s->stg.S.ld + (size_t)y * EPD_W + wr.x, (size_t)wr.w);
-    epd_gpu_stag_load(s->gpu, &s->stg.S, &s->stg.p, r);
-    long n = 0;
-    for (int y = wr.y; y < wr.y + wr.h; y++)
-        for (int x = wr.x; x < wr.x + wr.w; x++) n += ld[(size_t)y * EPD_W + x] == 2;
-    if (!n) return;
-    long up = epd_gpu_stag_load_probe(s->gpu, wr, ld);
-    epd_gpu_stag_read(s->gpu, &s->stg.X, wr, 0);
-    long ok = 0;
-    int ex = -1, ey = -1;
-    for (int y = wr.y; y < wr.y + wr.h; y++)
-        for (int x = wr.x; x < wr.x + wr.w; x++) {
-            size_t o = (size_t)y * EPD_W + x;
-            if (ld[o] != 2) continue;
-            if (s->stg.X.cold[o] == s->stg.S.cold[o]) ok++;
-            else if (ex < 0) { ex = x; ey = y; }
-        }
-    s->st.stag_chk_loads++;
-    if (ok == n) {
-        if (epd_stream_verbose) fprintf(stderr, "epd: stagger check: %s load: %ld pixels, all landed\n", what, n);
-        return;
-    }
-    s->st.stag_chk_loads_bad++;
-    size_t o = (size_t)ey * EPD_W + ex;
-    s->stg.clog = 0;                    /* (always said) */
-    stag_check_log(s, "epd: stagger check: %s LOAD DID NOT LAND: %ld of %ld pixels wrong in C (%d,%d %dx%d), the upload holds %ld of them "
-                   "(upload GL error %#x); first %d,%d: GPU cold %08x, CPU %08x\n", what, n - ok, n, wr.x, wr.y, wr.w, wr.h, up,
-                   epd_gpu_stag_load_err(s->gpu), ex, ey, s->stg.X.cold[o], s->stg.S.cold[o]);
-}
-
 /* the stream thread: the stagger's state and GPU programs, once (0, or -1:
  * the engine does the steps). At the stream's start, so that no run's first
  * frame waits for an allocation or a shader compile; stag_enter calls it
@@ -3069,16 +2994,17 @@ static int stag_open(epd_stream *s)
     if (s->stg.gl) return s->stg.gl > 0 ? 0 : -1;
     if (!s->gpu) return -1;
     double t0 = now();
-    if (epd_stag_init(&s->stg.S) || epd_gpu_stag_open(s->gpu)) {
-        fprintf(stderr, "epd: staggered steps not available (GLES 3.1 / memory): the engine does the steps\n");
+    int so = epd_stag_init(&s->stg.S) ? -2 : epd_gpu_stag_open(s->gpu);
+    if (so) {
+        fprintf(stderr, "epd: staggered steps not available (%s): the engine does the steps\n",
+                so == -3 ? "no lanes: claim_state=packed with the engine's D and T as dma-bufs" : "GLES 3.1 / memory");
         s->stg.gl = -1;
         return -1;
     }
     s->stg.gl = 1;
     s->stg.glok = 1;
-    s->stg.lanes = epd_gpu_stag_lanes(s->gpu);
-    if (s->stg.lanes) fprintf(stderr, "epd: staggered steps: stagger_state=lanes (the A2 pass on the engine's D and T)\n");
-    if (s->stg.lanes && epd_stream_stag_ctl == 4) epd_gpu_bp4_open(s->gpu);     /* (stag_enter decides whether ctl 4 runs) */
+    fprintf(stderr, "epd: staggered steps: lanes (the A2 pass on the engine's D and T)\n");
+    if (epd_stream_stag_ctl == 4) epd_gpu_bp4_open(s->gpu);     /* (stag_enter decides whether ctl 4 runs) */
     fprintf(stderr, "epd: staggered steps ready (%.1f ms)\n", (now() - t0) * 1e3);
     return 0;
 }
@@ -3103,8 +3029,8 @@ static void stag_enter(epd_stream *s)
                                .cellw = epd_stream_stag_cellw, .cellh = epd_stream_stag_cellh,
                                .cellord = epd_stream_stag_cellord };
     if (s->stg.p.ctl > 4) s->stg.p.ctl = 4;
-    if (s->stg.p.ctl == 4 && !(s->stg.lanes && bp4_par_ok(&s->stg.p) && !epd_gpu_bp4_open(s->gpu))) {
-        if (!s->stg.c4warn) fprintf(stderr, "epd: stagger_ctl 4 needs stagger_state=lanes, stagger_pay=panel, a cap <= 3 and a "
+    if (s->stg.p.ctl == 4 && !(bp4_par_ok(&s->stg.p) && !epd_gpu_bp4_open(s->gpu))) {
+        if (!s->stg.c4warn) fprintf(stderr, "epd: stagger_ctl 4 needs stagger_pay=panel, a cap <= 3 and a "
                                     "64-row layout (stripes, cells w x 1, blue noise) and the GPU's programs: ctl 3 runs\n");
         s->stg.c4warn = 1;
         s->stg.p.ctl = 3;
@@ -3112,69 +3038,34 @@ static void stag_enter(epd_stream *s)
     if ((s->stg.p.ctl == 4) != (s->stg.lctl == 4)) s->stg.lrepark = 1;    /* (the other state: parked, Q packed from T) */
     s->stg.lctl = s->stg.p.ctl;
     s->stg.a21 = epd_stream_stag_a21 && s->stg.p.ctl == 3;
-    if (s->stg.lanes) {                 /* lanes: the held steps armed; nothing moves */
-        if (s->stg.lrepark) { epd_gpu_stag_lanes_park(s->gpu); s->stg.lrepark = 0; }
-        s->stg.n = 1;
-        s->stg.ldbox = (epd_rect){ 0, 0, 0, 0 };
-        s->stg.npq = 0;
-        s->stg.evd = 0;
-        s->stg.sync0 = epd_dmabuf_sync_s;
-        s->stg.cok = 0;                 /* (lane_take marks C.ld once check is on) */
-        for (int k = 0; k < s->stg.nhr; k++) {
-            epd_rect h = s->stg.hr[k];
-            lane_take(s, h, s->stg.hold + (size_t)h.y * EPD_W + h.x, EPD_W, 1);
-            s->stg.n = s->stg.hn;
-        }
-        s->st.stag_enter_cpu_ms_sum += (now() - t0) * 1e3;
-        s->stg.nhr = 0;
-        s->stg.arm = 0;
-        stag_check_enter(s);            /* (C.ld from S.ld: the arms above) */
-        s->stg.lrect = (epd_rect){ 0, 0, 0, 0 };
-        s->stg.state = STG_ON;
-        s->stg.dirty = (epd_rect){ 0, 0, 0, 0 };
-        s->stg.quiet = 0;
-        s->stg.nmax = s->stg.n + (s->stg.p.ctl >= 2);
-        double ms = (now() - t0) * 1e3;
-        s->st.stag_entries++;
-        acc(&s->st.stag_enter_ms_sum, &s->st.stag_enter_ms_max, ms);
-        if (epd_stream_verbose) fprintf(stderr, "epd: staggered steps on, lanes (%.2f ms)\n", ms);
-        return;
-    }
-    /* every pixel parked; the held steps' rect loaded (the engine's state) and
-     * targeted: the run's first targets */
-    if (s->stg.parked) epd_stag_repark(&s->stg.S, s->stg.ldbox);
-    else epd_stag_enter(&s->stg.S);
-    s->stg.parked = 1;
+    /* the held steps armed; nothing moves */
+    if (s->stg.lrepark) { epd_gpu_stag_lanes_park(s->gpu); s->stg.lrepark = 0; }
     s->stg.n = 1;
     s->stg.ldbox = (epd_rect){ 0, 0, 0, 0 };
-    if (s->stg.nhr) pk_quiet(s);
+    s->stg.npq = 0;
+    s->stg.evd = 0;
+    s->stg.sync0 = epd_dmabuf_sync_s;
+    s->stg.cok = 0;                 /* (lane_take marks C.ld once check is on) */
     for (int k = 0; k < s->stg.nhr; k++) {
         epd_rect h = s->stg.hr[k];
-        epd_stag_load(&s->stg.S, &s->e, &s->stg.p, h);
-        for (int y = 0; y < h.h; y++)
-            memcpy(s->stg.S.tgt + (size_t)(h.y + y) * EPD_W + h.x, s->stg.hold + (size_t)(h.y + y) * EPD_W + h.x, h.w);
+        lane_take(s, h, s->stg.hold + (size_t)h.y * EPD_W + h.x, EPD_W, 1);
         s->stg.n = s->stg.hn;
-        rect_union(&s->stg.ldbox, h);
     }
     s->st.stag_enter_cpu_ms_sum += (now() - t0) * 1e3;
     s->stg.nhr = 0;
     s->stg.arm = 0;
-    stag_check_enter(s);                /* (before the GPU's load turns S.ld 2 -> 1) */
-    epd_gpu_stag_enter(s->gpu, &s->stg.S);
-    if (s->stg.ldbox.w > 0) stag_gpu_load(s, s->stg.ldbox, "entry");     /* (only ld 2 taken) */
-    s->stg.lrect = (epd_rect){ 0, 0, 0, 0 };
+    stag_check_enter(s);            /* (C.ld from S.ld: the arms above) */
     s->stg.state = STG_ON;
-    s->stg.dirty = (epd_rect){ 0, 0, 0, 0 };
     s->stg.quiet = 0;
-    s->stg.nmax = s->stg.n + (s->stg.p.ctl >= 2);   /* (ctl 2, 3: a step may last G = n + 1 frames) */
+    s->stg.nmax = s->stg.n + (s->stg.p.ctl >= 2);
     double ms = (now() - t0) * 1e3;
     s->st.stag_entries++;
     acc(&s->st.stag_enter_ms_sum, &s->st.stag_enter_ms_max, ms);
-    if (epd_stream_verbose) fprintf(stderr, "epd: staggered steps on (%.1f ms)\n", ms);
+    if (epd_stream_verbose) fprintf(stderr, "epd: staggered steps on, lanes (%.2f ms)\n", ms);
 }
 
 /* under the lock: back to the engine (no step running) */
-static void lane_exit(epd_stream *s)
+static void stag_exit(epd_stream *s)
 {
     double t0 = now();
     lane_pq_flush(s);                   /* (none: a drain takes no new arms; a quit's exit) */
@@ -3187,7 +3078,7 @@ static void lane_exit(epd_stream *s)
             stag_check_exit(s);
         }
         lane_xrun(s, b, 1);
-        epd_gpu_stag_target(s->gpu, &s->stg.S, b);
+        epd_gpu_stag_target(s->gpu, b);
     }
     s->stg.cok = 0;
     s->stg.state = STG_OFF;
@@ -3205,39 +3096,6 @@ static void lane_exit(epd_stream *s)
                 epd_dmabuf_partial == 1 ? "range" : "whole buffer");
 }
 
-static void stag_exit(epd_stream *s)
-{
-    if (s->stg.lanes) { lane_exit(s); return; }
-    double t0 = now();
-    epd_gpu_stag_read(s->gpu, &s->stg.S, s->stg.ldbox, 0);     /* (only loaded pixels go back) */
-    s->st.stag_exit_read_ms_sum += (now() - t0) * 1e3;
-    stag_check_exit(s);
-    pk_quiet(s);
-    {                                   /* the run's DC: each loaded pixel's record before (the engine's, frozen meanwhile) and after */
-        epd_rect b = s->stg.ldbox;
-        uint64_t n = 0, di = 0, dq = 0;
-        for (int y = b.y; y < b.y + b.h; y++)
-            for (int x = b.x; x < b.x + b.w; x++) {
-                size_t o = (size_t)y * EPD_W + x;
-                if (!s->stg.S.ld[o]) continue;
-                int a = epd_px_dc(&s->e, o), c = EPD_STAG_DC(s->stg.S.cold[o]);
-                n++;
-                di += (uint64_t)(a < 0 ? -a : a);
-                dq += (uint64_t)(c < 0 ? -c : c);
-            }
-        s->st.stag_dc_px += n;
-        s->st.stag_dc_in += di;
-        s->st.stag_dc_out += dq;
-    }
-    epd_stag_exit(&s->stg.S, &s->e);
-    s->stg.state = STG_OFF;
-    s->gpu_full = 1;
-    double ms = (now() - t0) * 1e3;
-    s->st.stag_exits++;
-    acc(&s->st.stag_exit_ms_sum, &s->st.stag_exit_ms_max, ms);
-    if (epd_stream_verbose) fprintf(stderr, "epd: staggered steps off (%.1f ms)\n", ms);
-}
-
 /* under the lock: the GPU went with the stagger's state (dropped or hung):
  * the loaded pixels' targets taken as reached, stale (the run end's cleanup
  * fixes what they are not); parked ones were never touched */
@@ -3248,7 +3106,7 @@ static void stag_lost(epd_stream *s)
     for (size_t i = 0; i < (size_t)EPD_W * EPD_H; i++)
         if (s->stg.S.ld[i])
             epd_px_put(e, i, EPD_F_LEVEL | EPD_F_TARGET | EPD_F_STALE, s->stg.S.tgt[i] & 31, s->stg.S.tgt[i] & 31, 0, 0, 0, 1);
-    if (s->stg.lanes) {                 /* (lanes: no request left in T, every lane the CPU's; H re-parked at the next entry) */
+    {                                   /* (no request left in T, every lane the CPU's; H re-parked at the next entry) */
         epd_pk *k = e->pk;
         epd_dmabuf_sync(k->tfd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE, 0, 0);
         for (size_t q = 0; q < (size_t)EPD_PK_S * EPD_H; q++) k->T[q] &= 31;
@@ -3270,21 +3128,8 @@ static void stag_lost(epd_stream *s)
 /* under the lock, before a stagger frame: the changed targets up */
 static void stag_upload(epd_stream *s)
 {
-    if (s->stg.lanes) {                 /* lanes: the queued arms into T; the run's end: its evict */
-        lane_pq_flush(s);
-        if (s->stg.state == STG_DRAIN && !s->stg.evd) lane_evict(s);
-        s->stg.fp = stag_par_now(s);
-        stag_check_render(s);
-        return;
-    }
-    if (s->stg.lrect.w > 0) {
-        stag_gpu_load(s, s->stg.lrect, "run");
-        s->stg.lrect.w = 0;
-    }
-    if (s->stg.dirty.w > 0) {
-        epd_gpu_stag_target(s->gpu, &s->stg.S, s->stg.dirty);
-        s->stg.dirty.w = 0;
-    }
+    lane_pq_flush(s);                   /* the queued arms into T; the run's end: its evict */
+    if (s->stg.state == STG_DRAIN && !s->stg.evd) lane_evict(s);
     s->stg.fp = stag_par_now(s);        /* (stag_frame runs unlocked: a submit meanwhile waits for the next frame) */
     stag_check_render(s);
 }
@@ -3294,7 +3139,7 @@ static void stag_upload(epd_stream *s)
 static int stag_frame(epd_stream *s, int nb)
 {
     epd_stag_par p = s->stg.fp;
-    if (!p.drain && p.n + (p.ctl >= 2) > s->stg.nmax) s->stg.nmax = p.n + (p.ctl >= 2);
+    if (p.n + (p.ctl >= 2) > s->stg.nmax) s->stg.nmax = p.n + (p.ctl >= 2);
     double t0 = now();
     if (epd_stream_stag_direct >= 0) epd_gpu_stag_set_direct(s->gpu, epd_stream_stag_direct);
     epd_gpu_stag_frame(s->gpu, &p, s->stg.S.f, s->gtarget[nb]);
@@ -3351,7 +3196,7 @@ static void stag_advance(epd_stream *s)
             s->stg.state = STG_DRAIN;
             s->stg.drain_left = s->stg.p.ctl || s->e.npend || s->quit ? s->stg.nmax : 0;
         }
-    } else if (s->stg.lanes) {          /* lanes: the evict's acks (after this frame's fence); none after STG_ACK_MAX: taken over */
+    } else {                            /* the evict's acks (after this frame's fence); none after STG_ACK_MAX: taken over */
         if (s->stg.evd && (lane_acked(s) || ++s->stg.evf > STG_ACK_MAX)) {
             if (s->stg.evf > STG_ACK_MAX) {
                 s->st.stag_lane_ack_late++;
@@ -3360,8 +3205,7 @@ static void stag_advance(epd_stream *s)
             stag_exit(s);
         }
         return;
-    } else
-        s->stg.drain_left--;
+    }
     if (s->stg.state == STG_DRAIN && s->stg.drain_left <= 0) stag_exit(s);
 }
 #endif
@@ -3759,11 +3603,8 @@ static void *thread(void *arg)
         if (s->stg.arm && (!s->gpu || s->stg.gl < 0 || !epd_stream_stagger || s->quit)) stag_hold_flush(s);
         if (!s->stg.gl && s->gpu && epd_stream_stagger && !s->e.nrun && !s->e.npend) stag_open(s);   /* (before any run) */
         if (s->e.nrun || s->e.npend || s->stg.state != STG_OFF) s->stg.warm = 0;
-        else if (epd_stream_stag_warm && !s->stg.warm && s->stg.gl > 0 && s->stg.lanes && !s->stg.nhr && s->e.pk) stag_warm(s);
-        if (s->stg.state == STG_OFF && s->stg.arm && s->stg.nhr && !s->e.nrun && !s->e.npend) {
-            stag_enter(s);
-            if (PF(s) && s->stg.state != STG_OFF && !s->stg.lanes) s->dp->ev |= EV_ENTER;   /* (lanes: no crossing) */
-        }
+        else if (epd_stream_stag_warm && !s->stg.warm && s->stg.gl > 0 && !s->stg.nhr && s->e.pk) stag_warm(s);
+        if (s->stg.state == STG_OFF && s->stg.arm && s->stg.nhr && !s->e.nrun && !s->e.npend) stag_enter(s);
         if (s->stg.state != STG_OFF && !s->gpu) stag_lost(s);
         stg = s->stg.state != STG_OFF;
 #endif
@@ -3896,9 +3737,6 @@ static void *thread(void *arg)
             if (PF(s)) {
                 s->dp->cur[DF_ADV] += (float)((ta1 - ta0) * 1e3);
                 prof_take_sched(s);     /* (epd_advance's finish passes) */
-#ifdef EPD_GPU
-                if (stg && s->stg.state == STG_OFF && !s->stg.lanes) s->dp->ev |= EV_EXIT;
-#endif
             }
             view_publish(s);
             if (PF(s)) {

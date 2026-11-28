@@ -53,14 +53,12 @@ typedef struct {
     double sub_make_ms_sum, sub_make_ms_max, sub_lock_ms_sum, sub_lock_ms_max, sub_tgt_ms_sum, sub_tgt_ms_max;
     double sched_ms_sum, sched_ms_max, adv_ms_sum, adv_ms_max;
     /* staggered cut steps (epd_stream_stagger): starts and ends,
-     * their time (enter: the state up; exit: read back into the engine), the
+     * their time (enter: the held steps armed; exit: the takeover), the
      * cut steps taken, the frames (one GPU pass + finish each) */
     uint64_t stag_chk_runs, stag_chk_frames, stag_chk_frames_bad, stag_chk_px_bad, stag_chk_state_bad;   /* stagger=check */
     uint64_t stag_chk_self, stag_chk_self_bad, stag_chk_drift;    /* its self-consistency (STG_SELF_EVERY) */
-    uint64_t stag_chk_loads, stag_chk_loads_bad;                  /* its loads that (did not) land */
     uint64_t stag_entries, stag_exits, stag_subs, stag_frames, stag_held, stag_flushed, stag_end_quiet, stag_end_other;
-    uint64_t stag_dc_px, stag_dc_in, stag_dc_out;   /* the runs' pixels: sum of |DC record| before (the engine's) and after */
-    /* stagger_state=lanes : rects armed, frames from the
+    /* the lanes: rects armed, frames from the
      * evicts to their acks (summed over the runs), evicts taken over without
      * all acks, the runs' dma-buf sync time (ms, summed) */
     uint64_t stag_warms, stag_warm_px, stag_first;
@@ -70,7 +68,7 @@ typedef struct {
     double stag_lane_sync_ms_sum, stag_evict_ms_sum, stag_evict_ms_max;
     double stag_warm_ms_sum, stag_warm_ms_max;
     double stag_enter_ms_sum, stag_enter_ms_max, stag_exit_ms_sum, stag_exit_ms_max, stag_ms_sum, stag_ms_max, stag_sub_ms_sum, stag_sub_ms_max,
-           stag_enter_cpu_ms_sum, stag_exit_read_ms_sum;
+           stag_enter_cpu_ms_sum;
     /* the engine's (epd-engine.h) */
     uint64_t merged, superseded, wait_order, wait_pixel, wait_slot;
     int nrun_max, npend_max;
