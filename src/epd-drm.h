@@ -78,7 +78,7 @@ typedef struct {
     double stag_enter_ms_sum, stag_enter_ms_max, stag_exit_ms_sum, stag_exit_ms_max, stag_ms_sum, stag_ms_max, stag_sub_ms_sum, stag_sub_ms_max,
            stag_enter_cpu_ms_sum;
     /* the engine's (epd-engine.h) */
-    uint64_t merged, superseded, wait_order, wait_pixel, wait_slot;
+    uint64_t merged, superseded, wait_order, wait_pixel, wait_slot, ink_around;
     int nrun_max, npend_max;
     /* the hand-off inbox (epd_stream_inbox): messages the drive
      * thread applied, the most in one drain, appends that waited for a slot
@@ -99,6 +99,10 @@ void epd_stream_set_content(epd_stream *s, const uint8_t *grey, int stride);
 /* an update of rect r (clipped) to the content plane's greys: its id, 0 if
  * empty or no content plane is set */
 uint32_t epd_stream_submit(epd_stream *s, epd_rect r, int mode, int full);
+/* a pen piece (the pen thread's DU): epd_submit_ink's rules (ink first: it
+ * waits behind no other update's rect, never folds with one); on a
+ * stagger run's lines it joins the run as any black/white partial */
+uint32_t epd_stream_submit_ink(epd_stream *s, epd_rect r, int mode, int full);
 /* ms until an update submitted over r now could start (what runs and waits
  * over r finishes; 0 = at once): glassine-epdd-desktop reads a motion run's next frame
  * just in time for it instead of every run_ms */

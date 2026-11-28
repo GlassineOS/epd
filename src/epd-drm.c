@@ -197,6 +197,7 @@ struct inmsg {
     int kind;
     epd_rect r;
     int mode, full;
+    int ink;                    /* IN_SUBMIT: a pen piece (epd_stream_submit_ink) */
     int a, b;
     long long ns;               /* IN_KEEPALIVE: hold the link until (CLOCK_MONOTONIC ns) */
     double lock_ms;             /* the submitter's wait (stats) */
@@ -3458,8 +3459,9 @@ static uint32_t apply_msg(epd_stream *s, struct inmsg *m)
 #ifdef EPD_GPU
         id = stag_take(s, m->r, m->mode, m->full);
         took_stag = id != 0;
+        if (m->ink && s->stg.L.l) epd_line_touch(&s->stg.L, m->r);     /* (ink: its lines' age 0; quiet counts from it) */
 #endif
-        if (!id) id = epd_submit(&s->e, m->r, m->mode, m->full);
+        if (!id) id = m->ink ? epd_submit_ink(&s->e, m->r, m->mode, m->full) : epd_submit(&s->e, m->r, m->mode, m->full);
         break;
     case IN_CUT: epd_set_cut(&s->e, m->a); break;
     case IN_TEMP: set_temp_now(s, m->a); break;
@@ -4019,14 +4021,17 @@ void epd_stream_set_content(epd_stream *s, const uint8_t *grey, int stride)
     pthread_mutex_unlock(&s->mu);
 }
 
-uint32_t epd_stream_submit(epd_stream *s, epd_rect r, int mode, int full)
+static uint32_t stream_submit(epd_stream *s, epd_rect r, int mode, int full, int ink);
+uint32_t epd_stream_submit(epd_stream *s, epd_rect r, int mode, int full) { return stream_submit(s, r, mode, full, 0); }
+uint32_t epd_stream_submit_ink(epd_stream *s, epd_rect r, int mode, int full) { return stream_submit(s, r, mode, full, 1); }
+static uint32_t stream_submit(epd_stream *s, epd_rect r, int mode, int full, int ink)
 {
     if (r.x < 0) { r.w += r.x; r.x = 0; }
     if (r.y < 0) { r.h += r.y; r.y = 0; }
     if (r.x + r.w > EPD_W) r.w = EPD_W - r.x;
     if (r.y + r.h > EPD_H) r.h = EPD_H - r.y;
     if (r.w <= 0 || r.h <= 0 || !s->g) return 0;
-    struct inmsg m = { .kind = IN_SUBMIT, .r = r, .mode = mode, .full = full };
+    struct inmsg m = { .kind = IN_SUBMIT, .r = r, .mode = mode, .full = full, .ink = ink };
     memcpy(m.org, origin_tl, sizeof m.org);
     if (epd_stream_inbox) { inbox_put(s, &m); return m.id; }     /* (the stream's id; the engine's stays inside) */
     double t1 = now();
@@ -4361,7 +4366,7 @@ void epd_stream_stats(epd_stream *s, epd_stats *o)
     o->inbox_full = s->ifull;
     pthread_mutex_unlock(&s->imu);
     o->merged = s->e.merged; o->superseded = s->e.superseded;
-    o->wait_order = s->e.wait_order; o->wait_pixel = s->e.wait_pixel; o->wait_slot = s->e.wait_slot;
+    o->wait_order = s->e.wait_order; o->wait_pixel = s->e.wait_pixel; o->wait_slot = s->e.wait_slot; o->ink_around = s->e.ink_around;
     o->nrun_max = s->e.nrun_max; o->npend_max = s->e.npend_max;
     pthread_mutex_unlock(&s->mu);
 }
@@ -4373,7 +4378,7 @@ void epd_stream_stats_reset(epd_stream *s)
     pthread_mutex_lock(&s->imu);
     s->ifull = 0;
     pthread_mutex_unlock(&s->imu);
-    s->e.merged = s->e.superseded = s->e.wait_order = s->e.wait_pixel = s->e.wait_slot = 0;
+    s->e.merged = s->e.superseded = s->e.wait_order = s->e.wait_pixel = s->e.wait_slot = s->e.ink_around = 0;
     s->e.nrun_max = s->e.npend_max = 0;
     pthread_mutex_unlock(&s->mu);
 }

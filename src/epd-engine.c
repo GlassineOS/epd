@@ -743,11 +743,16 @@ void epd_set_content(epd_engine *e, const uint8_t *grey, int stride)
 /* the content plane's row y (panel) from x */
 static inline const uint8_t *g_row(const epd_engine *e, int y, int x) { return e->g + (size_t)y * e->gs + x; }
 
-static uint32_t submit(epd_engine *e, epd_rect r, int mode, int full);
+static uint32_t submit_x(epd_engine *e, epd_rect r, int mode, int full, int ink);
+static uint32_t submit(epd_engine *e, epd_rect r, int mode, int full) { return submit_x(e, r, mode, full, 0); }
 
 uint32_t epd_submit(epd_engine *e, epd_rect r, int mode, int full)
 {
     return e->g ? submit(e, r, mode, full) : 0;
+}
+uint32_t epd_submit_ink(epd_engine *e, epd_rect r, int mode, int full)
+{
+    return e->g ? submit_x(e, r, mode, full, 1) : 0;
 }
 
 /* the fold's order of the modes, by what a waveform can show (0: unknown, never folded):
@@ -819,7 +824,7 @@ static void fold(epd_engine *e, epd_rect *rp, int *modep, int *fullp, int *flash
         grew = 0;
         for (int i = 0; i < e->npend; i++) {
             const epd_pend *q = &e->pend[i];
-            if (in[i] || q->job || q->kept || !fold_rank(q->mode) || !overlap(q->r, U)) continue;
+            if (in[i] || q->job || q->kept || q->ink || !fold_rank(q->mode) || !overlap(q->r, U)) continue;   /* (a pen piece: never folded into another) */
             epd_rect b = rect_box(U, q->r), c = rect_and(U, q->r);
             long g = gap + rect_area(b) - (rect_area(U) + rect_area(q->r) - rect_area(c));
             if (g > 0 && g * 8 > rect_area(b)) continue;
@@ -849,7 +854,7 @@ static void fold(epd_engine *e, epd_rect *rp, int *modep, int *fullp, int *flash
     *rp = U; *modep = mode; *fullp = lv != 0; *flashp = lv == 1;
 }
 
-static uint32_t submit(epd_engine *e, epd_rect r, int mode, int full)
+static uint32_t submit_x(epd_engine *e, epd_rect r, int mode, int full, int ink)
 {
     if (!clip(&r) || e->npend >= EPD_MAX_PENDING) return 0;
     int flash = full == 2;
@@ -859,14 +864,14 @@ static uint32_t submit(epd_engine *e, epd_rect r, int mode, int full)
      * (the content: the content plane's at the claim) — instead of queueing behind it
      * (device run: steps of several rects rarely contained the
      * kept one, so every later step waited: 9621 order waits, a still image) */
-    if (e->nonblock && a2_step(mode, full))
+    if (e->nonblock && a2_step(mode, full) && !ink)
         for (int grew = 1; grew;) {
             grew = 0;
             for (int i = 0; i < e->npend; i++) {
                 epd_pend *q = &e->pend[i];
                 /* also a not yet started cut-A2 one: the grown rect would else
                  * queue behind it (an earlier band of the same step) */
-                if (!(q->kept || a2_step(q->mode, q->full)) || q->job ||
+                if (!(q->kept || a2_step(q->mode, q->full)) || q->job || q->ink ||
                     EPD_MODE_BASE(q->mode) != EPD_MODE_BASE(mode) || !overlap(q->r, r)) continue;
                 int x0 = q->r.x < r.x ? q->r.x : r.x, y0 = q->r.y < r.y ? q->r.y : r.y;
                 int x1 = q->r.x + q->r.w > r.x + r.w ? q->r.x + q->r.w : r.x + r.w;
@@ -883,7 +888,7 @@ static uint32_t submit(epd_engine *e, epd_rect r, int mode, int full)
         epd_pend *q = &e->pend[i];
         int same = q->mode == mode || (e->nonblock && a2_step(q->mode, q->full) && a2_step(mode, full) &&
                                        EPD_MODE_BASE(q->mode) == EPD_MODE_BASE(mode));   /* cut A2: any length */
-        if (!same || q->job || q->full != full || q->flash != flash || q->r.x < r.x || q->r.y < r.y ||
+        if (!same || q->job || q->ink != ink || q->full != full || q->flash != flash || q->r.x < r.x || q->r.y < r.y ||
             q->r.x + q->r.w > r.x + r.w || q->r.y + q->r.h > r.y + r.h) continue;
         int between = 0;
         for (int j = i + 1; j < e->npend && !between; j++) between = overlap(e->pend[j].r, q->r);
@@ -892,7 +897,7 @@ static uint32_t submit(epd_engine *e, epd_rect r, int mode, int full)
         e->npend--;
         e->superseded++;
     }
-    fold(e, &r, &mode, &full, &flash);
+    if (!ink) fold(e, &r, &mode, &full, &flash);
     /* merge: a pen stroke arrives as a stream of small touching pieces; queued one by
      * one, each waits for the previous (they overlap) and the line oozes out in blobs.
      * So grow the newest still-pending update of the same kind that the piece touches
@@ -900,7 +905,7 @@ static uint32_t submit(epd_engine *e, epd_rect r, int mode, int full)
      * later pending update overlaps the union (ordering) or the union gets large. */
     for (int i = e->npend - 1; i >= 0; i--) {
         epd_pend *q = &e->pend[i];
-        if (q->mode != mode || q->job || q->full != full || q->flash != flash) continue;
+        if (q->mode != mode || q->job || q->ink != ink || q->full != full || q->flash != flash) continue;
         epd_rect g = { q->r.x - EPD_MERGE_GAP, q->r.y - EPD_MERGE_GAP,
                        q->r.w + 2 * EPD_MERGE_GAP, q->r.h + 2 * EPD_MERGE_GAP };
         if (!overlap(g, r)) continue;
@@ -918,7 +923,7 @@ static uint32_t submit(epd_engine *e, epd_rect r, int mode, int full)
     }
     epd_pend *p = &e->pend[e->npend++];
     p->r = r; p->mode = mode; p->full = full; p->id = e->next_id++;
-    p->kept = 0; p->flash = flash; p->bvalid = 0; p->job = 0;
+    p->kept = 0; p->flash = flash; p->bvalid = 0; p->job = 0; p->ink = ink;
     if (!e->next_id) e->next_id = 1;
     return p->id;
 }
@@ -3924,7 +3929,7 @@ int epd_schedule(epd_engine *e)
     for (int i = 0; i < e->npend;) {
         epd_pend *p = &e->pend[i];
         int ok = 1, slot = -1;
-        for (int j = 0; j < i && ok; j++)       /* never overtake an overlapping earlier one */
+        for (int j = 0; j < i && ok && !p->ink; j++)    /* never overtake an overlapping earlier one (a pen piece may: ink first) */
             if (overlap(e->pend[j].r, p->r)) { ok = 0; e->wait_order++; }
         /* a pixel still in flight only blocks if it heads somewhere else: one
          * already on its way to this update's level is left to its update (the
@@ -3937,6 +3942,10 @@ int epd_schedule(epd_engine *e)
             split = 1;
             for (int s = 0; split && s < EPD_MAX_UPD; s++)
                 if (e->run[s].nframes && !e->run[s].payback && overlap(e->run[s].r, p->r)) split = 0;
+        }
+        if (ok && blocked && !split && p->ink && !p->kept) {   /* a pen piece: around whatever runs there (the claim takes idle pixels only) */
+            split = 1;
+            e->ink_around++;
         }
         if (ok && blocked && !split) { ok = 0; e->wait_pixel++; }
         for (int s = 0; ok && s < RUN_SLOTS; s++) if (!e->run[s].nframes) { slot = s; break; }

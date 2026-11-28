@@ -1043,6 +1043,7 @@ static int eng_wait_box(box b)
  * as DC-loaded — a full A2 one way is 9, so 60 = several unbalanced pushes */
 #define DC_WARN 60
 static int send_a2len;          /* send: the A2 cut of the update being sent (0 = none) */
+static __thread int send_ink;   /* send: a pen piece (the engine's ink first: epd_stream_submit_ink) */
 static epd_wl *wl;                 /* (defined with the wl source below) */
 /* ahead=predict: ms until sway should be answered (<= 0: now) — the next read
  * minus how long sway likely takes to deliver after DONE */
@@ -1071,7 +1072,8 @@ static void eng_update(const struct onyx_epdc_update *u)
     /* update_mode 2 (engine only): a flash of just the pixels that need one (epd_submit full 2) */
     epd_rect r = { u->x, u->y, u->width, u->height };
     int full = u->update_mode == 2 ? 2 : u->update_mode == 1;
-    epd_stream_submit(eng, r, mode, full);
+    if (send_ink) epd_stream_submit_ink(eng, r, mode, full);
+    else epd_stream_submit(eng, r, mode, full);
     tm.submit += tsec() - t0;
     tm.sub++;
     if (MP_ON && pthread_equal(pthread_self(), main_thread)) {     /* (the pen thread's submits: not the burst's) */
@@ -1129,6 +1131,13 @@ static void send(box b, int wf, int mode, int n)
     if (!eng && wf == WF_DU4) wf = WF_DU;       /* (adaptive is engine only) */
     send_u(b, wf, mode);
     send_a2len = 0;
+}
+/* the pen thread's ink: a DU marked as a pen piece */
+static void ink_send(box b)
+{
+    send_ink = 1;
+    send(b, WF_DU, M_PART, 0);
+    send_ink = 0;
 }
 static void send_u(box b, int wf, int mode)
 {
@@ -3937,7 +3946,7 @@ static void *pen_bench(void *arg)
         pt.x = x0 + (float)(x1 - x0) * i / n; pt.y = y0 + (float)(y1 - y0) * i / n; pt.t = tsec();
         pthread_mutex_lock(&buf_mu);
         box b = ink_seg(&disc, &st, &pt, 0);
-        send(b, WF_DU, M_PART, 0);
+        ink_send(b);
         ink_note(b);
         pthread_mutex_unlock(&buf_mu);
         pen_notify();
@@ -3982,7 +3991,7 @@ static void *pen_thread(void *arg)
             if (!box_empty(b) && pen_ok) {
                 pthread_mutex_lock(&buf_mu);
                 ink_note(b);
-                send(b, WF_DU, M_PART, 0);
+                ink_send(b);
                 pthread_mutex_unlock(&buf_mu);
                 inked = 1;
             }
@@ -4001,7 +4010,7 @@ static void *pen_thread(void *arg)
             if (!box_empty(hb) && pen_ok) {
                 pthread_mutex_lock(&buf_mu);
                 ink_note(hb);
-                send(hb, WF_DU, M_PART, 0);
+                ink_send(hb);
                 pthread_mutex_unlock(&buf_mu);
                 inked = 1;
             }
