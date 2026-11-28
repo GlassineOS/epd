@@ -775,6 +775,38 @@ static int stagger_suite(const char *wbf)
         CHECK(s1.stag_end_other == s0.stag_end_other && s1.stag_end_quiet > s0.stag_end_quiet, "stagger (on the run): the run did not end quiet");
         CHECK(ng == 0, "stagger (on the run): drained, %ld pixels not the plane's", ng);
     }
+    {   /* a run ended early (an exact update off its lines right behind a
+         * cut step): the lanes' unreached targets take WANT at the takeover,
+         * the run's end hands them to the engine (WANT boxes); drained = the plane */
+        epd_stats s0, s1;
+        epd_stream_stats(s, &s0);
+        s1 = s0;
+        for (int k = 0; k < 4 && s1.stag_take_want == s0.stag_take_want; k++) {
+            scroll(s, 2, 2 + k);
+            for (int y = 60; y < 1360; y++)
+                for (int x = 0; x < EPD_W; x++) grey[(size_t)y * EPD_W + x] = ((x / 13 + y / 19 + k) % 3) ? 0xff : 0;
+            epd_stream_submit(s, (epd_rect){ 0, 60, EPD_W, 1300 }, EPD_MODE_A2LEN(EPD_A2, 3), 0);
+            for (int y = 1380; y < 1400; y++)
+                for (int x = 1800; x < 1840; x++) grey[(size_t)y * EPD_W + x] = 0x80 + k * 0x10;
+            epd_stream_submit(s, (epd_rect){ 1800, 1380, 40, 20 }, EPD_GC16, 0);
+            epd_stream_wait_idle(s);
+            usleep(300000);
+            epd_stream_wait_idle(s);
+            epd_stream_stats(s, &s1);
+        }
+        static int16_t dc2[EPD_W * EPD_H];
+        static uint8_t lv2[EPD_W * EPD_H];
+        int r2;
+        epd_stream_dc_map(s, dc2, lv2, NULL, &r2);
+        long ng = 0;
+        for (size_t i = 0; i < sizeof lv2; i++) ng += lv2[i] != (grey[i] & 0xF0) >> 3;
+        fprintf(stderr, "epd-stream host: stagger (ended early): runs ended other %llu; %llu lines took WANT at a takeover, %llu WANT boxes; %ld pixels not the plane's\n",
+                (unsigned long long)(s1.stag_end_other - s0.stag_end_other), (unsigned long long)(s1.stag_take_want - s0.stag_take_want),
+                (unsigned long long)(s1.stag_want_boxes - s0.stag_want_boxes), ng);
+        CHECK(s1.stag_end_other > s0.stag_end_other, "stagger (ended early): no run ended by the update (the case not reached)");
+        CHECK(s1.stag_take_want > s0.stag_take_want && s1.stag_want_boxes > s0.stag_want_boxes, "stagger (ended early): no WANT handed to the engine");
+        CHECK(ng == 0, "stagger (ended early): drained, %ld pixels not the plane's", ng);
+    }
     memset(grey, 0xff, sizeof grey);
     epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 0);
     epd_stream_wait_idle(s);
