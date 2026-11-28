@@ -13,7 +13,7 @@
 
 #define PW 1872
 #define PH 1404
-struct epd_stream { uint32_t id; uint8_t *img; epd_stats st; };
+struct epd_stream { uint32_t id; uint8_t *img; epd_stats st; const uint8_t *g; int gs; };
 /* epd-drm.c's knobs, from the same list (epd-knobs.h): the daemon sets and
  * prints them; nothing here reads them */
 EPD_KNOBS_DRM(EPD_KNOB_DEFINE)
@@ -34,9 +34,12 @@ epd_stream *epd_stream_open(const char *wbf_path, int celsius, int hv)
     return s;
 }
 
-uint32_t epd_stream_submit(epd_stream *s, epd_rect r, int mode, int full, const uint8_t *grey, int stride)
+void epd_stream_set_content(epd_stream *s, const uint8_t *grey, int stride) { s->g = grey; s->gs = stride; }
+
+uint32_t epd_stream_submit(epd_stream *s, epd_rect r, int mode, int full)
 {
-    for (int y = r.y; y < r.y + r.h; y++) memcpy(s->img + (size_t)y * PW + r.x, grey + (size_t)y * stride + r.x, r.w);
+    if (!s->g) return 0;
+    for (int y = r.y; y < r.y + r.h; y++) memcpy(s->img + (size_t)y * PW + r.x, s->g + (size_t)y * s->gs + r.x, r.w);
     s->st.updates++;
     fprintf(stderr, "%6lld SUBMIT %u mode %d %d,%d %dx%d%s\n", ms() % 1000000, ++s->id, mode, r.x, r.y, r.w, r.h, full ? " full" : "");
     static FILE *dump;                  /* STUB_DUMP=FILE: the panel image after each update, raw (sway/band-dots.py) */
@@ -77,7 +80,7 @@ unsigned long long epd_stream_snapped(epd_stream *s) { (void)s; return 0; }
 void epd_stream_shortfall(epd_stream *s, int limit, double *mean, long *over) { (void)s; (void)limit; *mean = 0; *over = 0; }
 unsigned long long epd_stream_matched_px(epd_stream *s) { (void)s; return 0; }
 int epd_stream_free_ms(epd_stream *s, epd_rect r) { (void)s; (void)r; return 0; }   /* updates finish at once */
-void epd_stream_last_submit(epd_stream *s, double *m, double *l, double *t) { (void)s; *m = *l = *t = 0; }
+void epd_stream_last_submit(epd_stream *s, double *l, double *t) { (void)s; *l = *t = 0; }
 void epd_stream_assume(epd_stream *s, int level5) { (void)s; (void)level5; }
 void epd_stream_set_temp(epd_stream *s, int celsius) { (void)s; (void)celsius; }
 void epd_stream_set_cut(epd_stream *s, int cut) { (void)s; (void)cut; }
@@ -101,7 +104,6 @@ int epd_stag_cells_parse(const char *s, int *w, int *h) { (void)s; (void)w; (voi
 /* (the update job, as no-ops) */
 void epd_stream_s4(epd_stream *s, char *b, size_t n) { (void)s; if (n) b[0] = 0; }
 void epd_stream_upd_run(epd_stream *s, void (*fn)(void *, int), void *arg, int n) { (void)s; for (int k = 0; k < n; k++) fn(arg, k); }
-void epd_stream_set_upd_runner(epd_stream *s, epd_upd_runner run, void *ctx) { (void)s; (void)run; (void)ctx; }
 void epd_stream_upd_stats(epd_stream *s, unsigned long long *jobs, unsigned long long *wparts,
                           unsigned long long *cparts, unsigned long long *serial)
 {

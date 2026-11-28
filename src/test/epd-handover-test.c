@@ -33,6 +33,7 @@
 #include "stag-cpu.h"
 
 static epd_engine E;
+static uint8_t gplane[EPD_NPX];              /* the content plane (epd_set_content) */
 static epd_stag S;
 static uint32_t W[EPD_WORDS], F[EPD_WORDS];
 static int8_t P[EPD_W * EPD_H];         /* the simulated panel: 0 black .. R white */
@@ -164,17 +165,17 @@ static void scenario(const char *name, int ctl, int pay, int nframes, int gc_off
     /* stag_take: a non-cut update ends the run (STG_DRAIN: the box evicted at
      * the next frame); the engine queues it */
     epd_rect g = { 0, 0, EPD_W, EPD_H - 60 };
-    uint8_t *grey = malloc((size_t)EPD_W * EPD_H);
+    uint8_t *grey = gplane;                          /* (the content plane) */
     memset(grey, 255, (size_t)EPD_W * EPD_H);
     page(lv, r, gc_off);
     for (int y = 0; y < r.h; y++)
         for (int x = 0; x < r.w; x++) grey[(size_t)(r.y + y) * EPD_W + r.x + x] = lv[(size_t)y * r.w + x] ? 255 : 0;
-    epd_submit(&E, g, EPD_GC16, full, grey, EPD_W);
+    epd_submit(&E, g, EPD_GC16, full);
     if (late) {                                 /* evicting: cut steps go to the engine's queue */
         page(lv, r, gc_off + 4);
         for (int y = 0; y < r.h; y++)
             for (int x = 0; x < r.w; x++) grey[(size_t)(r.y + y) * EPD_W + r.x + x] = lv[(size_t)y * r.w + x] ? 255 : 0;
-        epd_submit(&E, r, EPD_MODE_A2LEN(EPD_A2, 2), 0, grey, EPD_W);
+        epd_submit(&E, r, EPD_MODE_A2LEN(EPD_A2, 2), 0);
     }
     sc_evict(&S, r);                            /* stag_frame: lane_evict */
     int ef = 0;
@@ -193,7 +194,7 @@ static void scenario(const char *name, int ctl, int pay, int nframes, int gc_off
     if (daily) snprintf(nm, sizeof nm, "daily %s: %s (%ld still active at the hand-back)", kind == 1 ? "window" : kind == 2 ? "static" : "scroll", name, act);
     else snprintf(nm, sizeof nm, "%s (ctl %d, %ld still active at the hand-back)", name, ctl, act);
     check(nm);
-    free(lv); free(grey);
+    free(lv);
 }
 
 int main(int argc, char **argv)
@@ -204,7 +205,8 @@ int main(int argc, char **argv)
     if (epd_init(&E, wbf, n, 24)) { fprintf(stderr, "bad waveform\n"); return 2; }
     epd_set_model(&E, 0, 1);
     epd_assume(&E, 30);
-    epd_submit(&E, (epd_rect){ 0, 0, 8, 8 }, EPD_GC16, 1, (uint8_t[64]){ 0 }, 8);   /* (op_prep: op_r) */
+    epd_set_content(&E, gplane, EPD_W);              /* (every update's content: one plane) */
+    epd_submit(&E, (epd_rect){ 0, 0, 8, 8 }, EPD_GC16, 1);   /* (op_prep: op_r; gplane is 0 there) */
     while (epd_schedule(&E)) epd_advance(&E, NULL, NULL);
     R = E.op_r ? E.op_r : 9;
     printf("model range R %d\n", R);
@@ -214,16 +216,15 @@ int main(int argc, char **argv)
     /* the baseline: the engine alone (a GC16 of the page from white) */
     reset_white();
     {
-        uint8_t *grey = malloc((size_t)EPD_W * EPD_H), lv[EPD_W];
+        uint8_t *grey = gplane, lv[EPD_W];
         memset(grey, 255, (size_t)EPD_W * EPD_H);
         for (int y = 0; y < 600; y++) {
             page(lv, (epd_rect){ 0, y, EPD_W, 1 }, y);
             for (int x = 0; x < EPD_W; x++) grey[(size_t)y * EPD_W + x] = lv[x] ? 255 : 0;
         }
-        epd_submit(&E, (epd_rect){ 0, 0, EPD_W, EPD_H - 60 }, EPD_GC16, 1, grey, EPD_W);
+        epd_submit(&E, (epd_rect){ 0, 0, EPD_W, EPD_H - 60 }, EPD_GC16, 1);
         engine_until_idle();
         check("engine GC16 alone");
-        free(grey);
     }
     for (int ctl = 0; ctl <= 3; ctl++) {
         if (ctl == 2) continue;                 /* (not recommended, not used) */

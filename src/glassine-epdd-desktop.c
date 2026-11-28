@@ -356,9 +356,6 @@
  * stagger_idle=pixel|shared ctl 4: the idle per pixel as ctl 3's K (pixel,
  * default) or the shared word-diagonal mask (shared: cheaper
  * on the GPU, 32 px columns idle together). From the next run
- * target_pool=N the update targets' buffers of 128 KB and more kept for
- * reuse, 0..8 (0 = off: malloc/free each, as before);
- * default 4. The same output; "stats" prints the hits
  * stagger_a21=on|off ctl 3: A2/1 -- an A2/2 run's steps at G 1 (every pixel
  * decides on every panel frame, a pulse a frame, an idle
  * after K) instead of G 2. Default off, next run
@@ -657,8 +654,8 @@ static void main_sched_apply(void)
  * scan scan shift measure_shift (the motion estimate)
  * policy pol_step + the profile lookup + pol_burst dizzy dz_prep (dizzy's dots before the lock)
  * commit the commit loop (incl. dizzy's locked part)
- * send run_actions after the commit (the sends: target + hand-off)
- * target ... of which epd_target_make append ... the inbox append (or the stream lock)
+ * send run_actions after the commit (the sends: the hand-offs)
+ * append ... of which the inbox append (or the stream lock)
  * subs submits (count) total the burst, start to end
  * Summary every prof_every s on stderr ("epd-prof main ..."); main_prof_csv=PATH: one row per burst.
  * With drive_prof on the sends carry end-to-end stamps (epd_stream_set_origin): the burst's
@@ -667,9 +664,9 @@ static void main_sched_apply(void)
 enum { MT_RUN, MT_STILL, MT_N };
 static const char *const mt_name[MT_N] = { "burst-run", "burst-still" };
 enum { MF_SNAP, MF_ING_WAIT, MF_ING_READ, MF_ING_N, MF_CONV, MF_SCAN, MF_SHIFT, MF_POLICY, MF_DIZZY,
-       MF_COMMIT, MF_SEND, MF_TARGET, MF_APPEND, MF_SUBS, MF_TOTAL, MF_N };
+       MF_COMMIT, MF_SEND, MF_APPEND, MF_SUBS, MF_TOTAL, MF_N };
 static const char *const mf_name[MF_N] = { "snap", "ing_wait", "ing_read", "ing_n", "conv", "scan", "shift",
-                                           "policy", "dizzy", "commit", "send", "target", "append", "subs", "total" };
+                                           "policy", "dizzy", "commit", "send", "append", "subs", "total" };
 static int main_prof;                   /* main_prof=on|off */
 static epd_prof *mprof;                 /* (allocated at the first on) */
 static float mcur[MF_N];                /* the burst being recorded */
@@ -833,7 +830,7 @@ static void upd_parse(const char *cmd)
  * eink.conf "@" line, a control line) is ignored, with one log line each */
 static void removed_knobs(const char *cmd)
 {
-    static const char *const gone[] = { "gpe=", "gtarget=", "ingest=gpu", "ingest=check", "drive_state=tex", "stagger_state=" };
+    static const char *const gone[] = { "gpe=", "gtarget=", "ingest=gpu", "ingest=check", "drive_state=tex", "stagger_state=", "target_pool=" };
     for (size_t i = 0; i < sizeof gone / sizeof *gone; i++)
         for (const char *v = cmd; (v = strstr(v, gone[i])); v++)
             if (v == cmd || !(isalnum((unsigned char)v[-1]) || v[-1] == '_'))
@@ -1074,13 +1071,13 @@ static void eng_update(const struct onyx_epdc_update *u)
     /* update_mode 2 (engine only): a flash of just the pixels that need one (epd_submit full 2) */
     epd_rect r = { u->x, u->y, u->width, u->height };
     int full = u->update_mode == 2 ? 2 : u->update_mode == 1;
-    epd_stream_submit(eng, r, mode, full, shadow, PW);
+    epd_stream_submit(eng, r, mode, full);
     tm.submit += tsec() - t0;
     tm.sub++;
     if (MP_ON && pthread_equal(pthread_self(), main_thread)) {     /* (the pen thread's submits: not the burst's) */
-        double mk, lk, tg;
-        epd_stream_last_submit(eng, &mk, &lk, &tg);
-        mcur[MF_TARGET] += (float)mk; mcur[MF_APPEND] += (float)lk; mcur[MF_SUBS] += 1;
+        double lk, tg;
+        epd_stream_last_submit(eng, &lk, &tg);
+        mcur[MF_APPEND] += (float)lk; mcur[MF_SUBS] += 1;
     }
 }
 
@@ -1092,14 +1089,14 @@ static void ebc_update(const struct onyx_epdc_update *u0, const char *what)
         eng_update(&u);
         /* a2 = the cut (0: uncut); busy = how long the area is taken from now
          * on (the engine's epd_stream_free_ms, payback runs excluded) */
-        /* hand-off = copy (the target, outside the lock) + lock (the wait for
-         * the stream thread) + engine (epd_submit_target): */
+        /* hand-off = lock (the wait for the inbox or the stream thread) +
+         * engine (epd_submit, on the drive thread): */
         if (verbose) {
-            double mk, lk, tg;
-            epd_stream_last_submit(eng, &mk, &lk, &tg);
-            fprintf(stderr, "update %s %s panel x=%d y=%d w=%d h=%d t=%lld a2 %d busy %d ms, hand-off copy %.1f lock %.1f engine %.1f ms\n", u.waveform_mode == WF_DU ? "DU  " : "GC16",
+            double lk, tg;
+            epd_stream_last_submit(eng, &lk, &tg);
+            fprintf(stderr, "update %s %s panel x=%d y=%d w=%d h=%d t=%lld a2 %d busy %d ms, hand-off lock %.1f engine %.1f ms\n", u.waveform_mode == WF_DU ? "DU  " : "GC16",
                     what, u.x, u.y, u.width, u.height, (long long)(now_ms() % 1000000), send_a2len,
-                    epd_stream_free_ms(eng, (epd_rect){ u.x, u.y, u.width, u.height }), mk, lk, tg);
+                    epd_stream_free_ms(eng, (epd_rect){ u.x, u.y, u.width, u.height }), lk, tg);
         }
         return;
     }
@@ -2608,7 +2605,6 @@ static void upd_apply(void)
         where = k ? "its own helpers, pinned" : "its own helpers, unpinned";
     }
     __atomic_store_n(&epd_stream_upd_fifo, update_job && update_rt == 0, __ATOMIC_RELAXED);
-    if (eng) epd_stream_set_upd_runner(eng, upd_run, upd_ctx);
     fprintf(stderr, "glassine-epdd-desktop: update_job=%s update_cpus=%s%s update_rt=%s worker_rt=%s (%s)\n", update_job ? "pool" : "main",
             update_cpus == 0 ? "gold" : update_cpus == 1 ? "silver" : "", update_cpus == 2 ? update_list : "",
             update_rt ? "nice" : "fifo", __atomic_load_n(&epd_stream_worker_rt, __ATOMIC_RELAXED) ? "nice" : "fifo", where);
@@ -4853,6 +4849,7 @@ int main(int argc, char **argv)
         claim_state_conf();             /* (eink.conf's @claim_state=: before the engine opens) */
         eng = epd_stream_open(wbf, epd_adapter_celsius(&adapter, NULL), hv ? atoi(hv) : 1);
         if (!eng) { fprintf(stderr, "glassine-epdd-desktop: no /dev/ebc and no engine\n"); return 1; }
+        epd_stream_set_content(eng, shadow, PW);   /* (every update's content: the committed grey) */
         pol.has_engine = 1;             /* motion=adaptive: WF_DU4, A2 cuts */
         /* the engine knobs set before it existed (GLASSINE_EPDD) */
         epd_stream_set_matched(eng, eng_matched);
@@ -5290,18 +5287,11 @@ int main(int argc, char **argv)
                 }
 #endif
                 epd_dmabuf_sync_sites(stderr);
-                fprintf(stderr, "glassine-epdd-desktop: step timeline: %llu hand-offs: copy avg %.2f max %.2f, lock wait avg %.2f max %.2f, "
+                fprintf(stderr, "glassine-epdd-desktop: step timeline: %llu hand-offs: lock wait avg %.2f max %.2f, "
                         "engine avg %.2f max %.2f ms; %llu frames: schedule avg %.2f max %.2f, advance avg %.2f max %.2f ms (under the lock)\n",
-                        (unsigned long long)es.sub_n, AVG(sub_make, sub_n), AVG(sub_lock, sub_n), AVG(sub_tgt, sub_n),
+                        (unsigned long long)es.sub_n, AVG(sub_lock, sub_n), AVG(sub_tgt, sub_n),
                         (unsigned long long)es.sched_n, AVG(sched, sched_n), AVG(adv, sched_n));
 #undef AVG
-                {
-                    unsigned long th, tmiss;
-                    int tk;
-                    epd_target_pool_stats(&th, &tmiss, &tk);
-                    fprintf(stderr, "glassine-epdd-desktop: target pool (target_pool=%d): %lu reused, %lu fresh blocks >= 128 KB, %d kept\n",
-                            epd_target_pool, th, tmiss, tk);
-                }
                 epd_stream_stats_reset(eng);
                 int dcm; long dco;
                 epd_stream_dc(eng, DC_WARN, &dcm, &dco);

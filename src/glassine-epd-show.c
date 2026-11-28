@@ -102,11 +102,12 @@ static int show_engine(const uint8_t *img, int portrait, int ccw, int mode)
     if (!g) return 1;
     epd_rect r = { 0, 0, W, H };
     memset(g, 0xff, (size_t)W * H);
-    epd_stream_submit(s, r, EPD_INIT, 1, g, W);
-    epd_stream_wait_idle(s);            /* a pending update may still read g (merges) */
+    epd_stream_set_content(s, g, W);    /* (every update's content) */
+    epd_stream_submit(s, r, EPD_INIT, 1);
+    epd_stream_wait_idle(s);            /* (the INIT drawn from white before g changes) */
     for (int y = 0; y < H; y++)
         for (int x = 0; x < W; x++) g[y * W + x] = px(img, portrait, ccw, x, y);
-    epd_stream_submit(s, r, mode, 1, g, W);
+    epd_stream_submit(s, r, mode, 1);
     epd_stream_save_levels(s, "/run/glassine-epdd-desktop.levels");      /* waits for both */
     epd_stream_close(s);
     free(g);

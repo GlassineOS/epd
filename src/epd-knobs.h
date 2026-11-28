@@ -61,7 +61,6 @@ enum { EPD_KN_LIVE, EPD_KN_OPEN };
     X(epd_claim_tail16,   -1, 1, "", EPD_KN_WORD, EPD_KN_KEEP, 0, "0|1", "GLASSINE_CLAIM_TAIL16", EPD_KN_OPEN) \
     X(epd_finish_mask,    -1, 1, "", EPD_KN_WORD, EPD_KN_KEEP, 0, "0|1", "GLASSINE_FINISH_MASK", EPD_KN_OPEN) \
     X(epd_dmabuf_partial, -1, -1, "", EPD_KN_FN, 0, 0, "", "GLASSINE_DMABUF_PARTIAL", EPD_KN_OPEN) /* (-1 probed at the first sync; env 0: never) */ \
-    X(epd_target_pool,     4, 4, "target_pool", EPD_KN_INT, 0, 8, "", "", EPD_KN_LIVE) \
     X(epd_tile_stat_on,    0, 0, "", EPD_KN_INT, 0, 1, "", "", EPD_KN_LIVE) /* (epd-drm.c drive_prof) */ \
     X(epd_sched_prof,      0, 0, "", EPD_KN_INT, 0, 1, "", "", EPD_KN_LIVE) /* (epd-drm.c drive_prof) */
 

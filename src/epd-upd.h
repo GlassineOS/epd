@@ -230,7 +230,7 @@ static inline void upd_pool_run(upd_pool *P, void (*fn)(void *, int), void *arg,
     if (ac) upd_job_done(P, fn, w0);
 }
 
-/* the runner shape (epd_upd_runner) */
+/* the runner shape (upd_run) */
 static inline void upd_pool_runner(void *ctx, void (*fn)(void *, int), void *arg, int n) { upd_pool_run(ctx, fn, arg, n); }
 
 static inline void upd_pool_stop(upd_pool *P)

@@ -204,7 +204,7 @@ int main(int argc, char **argv)
     FILE *hv = dohash && getenv("HASHV") ? fopen(getenv("HASHV"), "w") : NULL;   /* (the running hash per frame: where it diverges) */
     int bw = argc > 4 && !strcmp(argv[4], "bw");
     int du = argc > 4 && !strncmp(argv[4], "du", 2), du_a2 = du && !strcmp(argv[4], "du-a2");
-    static uint8_t shadow[EPD_W * EPD_H];      /* (du: the one buffer every update is taken from) */
+    static uint8_t shadow[EPD_W * EPD_H];      /* the content plane (a shadow, as the daemon's): every update's content */
     /* du: the taps' squares stay in the shadow (black / white in turn); a tap's
      * latency = drive frames from its submit until its centre shows it, idle */
     epd_rect tap = { 0, 0, 0, 0 };
@@ -215,6 +215,7 @@ int main(int argc, char **argv)
     size_t wn;
     uint8_t *wbf = slurp(argv[1], &wn);
     if (epd_init(&E, wbf, wn, 24)) { fprintf(stderr, "wbf\n"); return 1; }
+    epd_set_content(&E, shadow, EPD_W);
     epd_assume(&E, 30);
     epd_template(words);
     epd_tile_stat_on = getenv("TILESTAT") != NULL;
@@ -254,7 +255,7 @@ int main(int argc, char **argv)
     static const int cuts[] = { 8, 6, 4, 2 };
     epd_rect win = { 0, 60, EPD_W, 1300 };
     int step = 36, off = 0, frames = 85 * 20;          /* 20 s at 85 Hz */
-    double t_sched = 0, t_adv = 0, t_sub = 0, sched_max = 0, t_make = 0, sub_max = 0, adv_max = 0;
+    double t_sched = 0, t_adv = 0, t_sub = 0, sched_max = 0, sub_max = 0, adv_max = 0;
     long nsub = 0, maxpend = 0;
     int mode = EPD_MODE_A2LEN(EPD_A2_OR_DU, 6);
     for (int f = 0; f < frames; f++) {
@@ -284,12 +285,13 @@ int main(int argc, char **argv)
                 if (nsub % 25 == 24) { mode = EPD_GC16; full = 2; }
                 if (nsub % 9 == 8) { r = tap; mode = du_a2 ? EPD_MODE_A2LEN(EPD_A2_OR_DU, 0) : EPD_DU; }
             }
-            double t0 = now();
-            uint8_t *t = epd_target_make(&r, g, EPD_W);
+            if (!du)                                    /* (the page's window into the plane, over the rect) */
+                for (int y = r.y; y < r.y + r.h; y++)
+                    memcpy(shadow + (size_t)y * EPD_W + r.x, g + (size_t)y * EPD_W + r.x, (size_t)r.w);
             double tm = now();
-            if (t) epd_submit_target(&E, r, mode, full, t, g, EPD_W);
+            epd_submit(&E, r, mode, full);
             double te = now();
-            t_make += tm - t0; t_sub += te - tm;
+            t_sub += te - tm;
             if (te - tm > sub_max) sub_max = te - tm;
             nsub++;
         }
@@ -337,9 +339,9 @@ int main(int argc, char **argv)
                (unsigned long long)E.job_slip, (unsigned long long)E.job_joins, (unsigned long long)E.job_qfin,
                E.jobs ? E.job_apply_s * 1e3 / (double)E.jobs : 0, E.job_apply_max * 1e3);
     printf("%s%s: %ld updates in %d frames; per frame: schedule %.3f ms (max %.2f), advance %.3f ms (max %.2f); "
-           "per update: target copy %.2f ms, submit %.2f ms (max %.2f); waits order %llu pixel %llu slot %llu, peak pend %ld, superseded %llu merged %llu absorbed %llu\n",
+           "per update: submit %.2f ms (max %.2f); waits order %llu pixel %llu slot %llu, peak pend %ld, superseded %llu merged %llu absorbed %llu\n",
            flood ? "flood" : "paced", payback ? " payback" : "", nsub, frames, t_sched * 1e3 / frames, sched_max * 1e3,
-           t_adv * 1e3 / frames, adv_max * 1e3, nsub ? t_make * 1e3 / nsub : 0,
+           t_adv * 1e3 / frames, adv_max * 1e3,
            nsub ? t_sub * 1e3 / nsub : 0, sub_max * 1e3, (unsigned long long)E.wait_order, (unsigned long long)E.wait_pixel,
            (unsigned long long)E.wait_slot, maxpend, (unsigned long long)E.superseded,
            (unsigned long long)E.merged, (unsigned long long)E.absorbed);

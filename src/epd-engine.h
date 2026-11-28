@@ -6,8 +6,10 @@
  * Pure computation, no I/O: the frame generator,
  * plus a scheduler with these update semantics:
  *
- * - an update = a panel rect + a waveform mode; the target grey levels are
- * copied at submit;
+ * - an update = a panel rect + a waveform mode, nothing else: its content
+ * is the content plane's (epd_set_content), read when the engine decides
+ * (a claim, a fold's or merge's checks), so it may show content newer than
+ * its submit, never older;
  * - updates on disjoint pixels run concurrently, one shared drive frame;
  * - an update touching pixels still in flight waits until they are done
  * and never overtakes an earlier pending update
@@ -95,10 +97,7 @@ typedef struct {
 typedef struct {
     epd_rect r;
     int mode, full;
-    uint8_t *target;                        /* w * h 5-bit levels, owned */
     uint32_t id;
-    const uint8_t *src;                     /* submit's grey buffer + stride: merge only */
-    int stride;                             /* pieces of the same frame buffer */
     int kept;                               /* started in part, its rest waits for payback pixels */
     int flash;                              /* full == 2 at submit: only stale or changed pixels (full = 1) */
     /* with pixel ops (epd_set_pixel_ops): the run slots whose pixels over r
@@ -173,6 +172,11 @@ typedef struct {
     uint64_t flash_skipped;                 /* pixels a flash left alone (stats) */
     uint32_t tpl[EPD_WORDS];
     const struct epd_pixel_ops *px;         /* epd_set_pixel_ops */
+    /* the content plane (epd_set_content): g[y * gs + x] the 8-bit grey of
+     * panel pixel (x, y); every update's target is levels of it, read when the
+     * engine decides. NULL: nothing can be submitted */
+    const uint8_t *g;
+    int gs;
     /* banded claims and the job (epd_set_band_ops, epd_set_overlap) */
     const struct epd_band_ops *bops;
     int overlap;
@@ -196,7 +200,8 @@ typedef struct {
 #define EPD_MT_D 31                         /* matched cuts: DC record range of the table */
 typedef struct {
     epd_rect r;                             /* the update's rect (clipped) */
-    const uint8_t *tg;                      /* its target levels, r.w per row */
+    const uint8_t *g;                       /* its content: the content plane at the rect's origin, */
+    int gs;                                 /* gs apart (epd_claim_tg: a row's target levels) */
     int fm;                                 /* also drives unchanged pixels: 0 no, 1 all (full), 2 the stale ones (flash) */
     int split;                              /* A2_OR_DU: black/white -> black/white to oa, the rest to od */
     uint8_t oa, od;                         /* their busy values (slot + 1; od 0 = none) */
@@ -432,6 +437,7 @@ typedef struct {
     uint8_t ca[EPD_W], cd[EPD_W], ch[EPD_W], fl[EPD_W], cq[EPD_W];
     int8_t nrow[EPD_W];
     uint16_t mcol[EPD_W], xl[EPD_W + 1];
+    uint8_t tg[EPD_W];                      /* the row's target levels (epd_claim_tg) */
     int mb1[EPD_LUT_CUTS], mb3[EPD_LUT_CUTS];
     int y0[3], y1[3];                       /* EPD_CL_A, _D, _H */
     uint64_t preempted, snapped, matched, healed, flash_skipped;
@@ -584,36 +590,31 @@ void epd_set_snap(epd_engine *e, int on);
 void epd_op_stats(const epd_engine *e, int limit, double *mean, long *over);
 /* Forget what the panel shows: assume every pixel at `level5` (0..30). */
 void epd_assume(epd_engine *e, int level5);
+/* The content plane: grey[y * stride + x] is the 8-bit grey of panel pixel
+ * (x, y), for the whole panel; set once, before the first submit (the
+ * daemon's committed grey). The engine reads it, never writes it: a claim
+ * reads each pixel once and derives everything from that value, the fold,
+ * merge and supersede work on rects. The caller writes it at any time
+ * (a torn read is harmless) and owes, for every write, a submit whose rect
+ * contains the written pixels. */
+void epd_set_content(epd_engine *e, const uint8_t *grey, int stride);
+/* a claim's target levels of rect row y (relative): the content plane's
+ * row converted into buf (pl->r.w bytes); the one read of those pixels the
+ * row's passes all use */
+const uint8_t *epd_claim_tg(const epd_claim_plan *pl, int y, uint8_t *buf);
+/* grey -> 5-bit level ((g >> 4) * 2), n pixels */
+void epd_levels(uint8_t *d, const uint8_t *s, int n);
 /* Queue an update of rect r. An earlier update still pending (not started)
  * of the same mode and fullness that lies entirely inside r, with no pending
  * update in between overlapping it, is dropped: r overwrites all of it
- * (fast scrolling queues no stale frames). Queue (clipped to the panel) to the 8-bit greys in
- * `grey` (row stride `stride` bytes, addressed in panel coordinates, i.e.
- * grey[y * stride + x] for the rect's pixels). full:
+ * (fast scrolling queues no stale frames). Queue (clipped to the panel) to
+ * the content plane's greys over r (epd_set_content), read at its claim. full:
  * unchanged pixels are driven too (the flash); partial updates skip them, and
  * a partial update that changes nothing never runs. full = 2: a flash of
  * only the pixels that need one: changed, or driven by anything but an exact
  * GC16/GL16 since their last one (e->stale); the rest is left as it is.
  * Returns its id, 0 if empty or the queue is full. */
-uint32_t epd_submit(epd_engine *e, epd_rect r, int mode, int full, const uint8_t *grey, int stride);
-/* epd_submit in two halves, so a caller can make the target (the copy of the
- * rect's levels: the expensive part, ~2.6 Mpx for a scroll) outside its lock:
- * epd_target_make clips *r and returns the malloc'd levels (NULL: empty or no
- * memory); epd_submit_target queues them (taking ownership; grey/stride are
- * only read to merge pen pieces). Same result as epd_submit. */
-uint8_t *epd_target_make(epd_rect *r, const uint8_t *grey, int stride);
-/* the same, its rows in `parts` parts through run(ctx, fn, arg, n) (fn(arg, k)
- * for every k < n, back when all ran; epd_stream_upd_run's shape) */
-uint8_t *epd_target_make_par(epd_rect *r, const uint8_t *grey, int stride,
-                             void (*run)(void *, void (*)(void *, int), void *, int), void *ctx, int parts);
-/* the targets' buffers (epd_target_make, the merges): blocks of
- * 128 KB and more are pooled (epd_target_pool of them, 0 = off; default 4)
- * instead of mapped and unmapped per update (musl). epd_target_free takes any
- * malloc block; a pooled one may also go to free. Stats: since the last call */
-uint8_t *epd_target_alloc(size_t n);
-void epd_target_free(void *p);
-void epd_target_pool_stats(unsigned long *hit, unsigned long *miss, int *kept);
-uint32_t epd_submit_target(epd_engine *e, epd_rect r, int mode, int full, uint8_t *t, const uint8_t *grey, int stride);
+uint32_t epd_submit(epd_engine *e, epd_rect r, int mode, int full);
 /* Start what can start. Returns the number of running updates (0 = nothing
  * to send). */
 int epd_schedule(epd_engine *e);

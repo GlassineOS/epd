@@ -79,10 +79,11 @@ static void band_rows(band_t *B, int ya, int yb)
     for (int c = 0; c < EPD_LUT_CUTS; c++) { B->mb1[c] = INT32_MAX; B->mb3[c] = -1; }
     for (int k = 0; k < 3; k++) B->y0[k] = B->y1[k] = -1;
     B->preempted = B->snapped = B->matched = B->flash_skipped = 0;
+    uint8_t tgr[EPD_W];
     for (int y = ya; y < yb; y++) {
         size_t o = (size_t)(pl->r.y + y) * EPD_W + pl->r.x;
         uint8_t *b = e->busy + o;
-        const uint8_t *tg = pl->tg + (size_t)y * W, *lv = e->level + o;
+        const uint8_t *tg = epd_claim_tg(pl, y, tgr), *lv = e->level + o;
         if (J.npo) {
             if (preempt_any(b, e->target + o, tg, W, J.pob))
                 B->preempted += (uint64_t)preempt_owners_row(b, e->target + o, tg, e->level + o, e->op + o, e->dc + o, W,
@@ -377,12 +378,13 @@ static void band_rows_prof(band_t *B, int ya, int yb)
     for (int c = 0; c < EPD_LUT_CUTS; c++) { B->mb1[c] = INT32_MAX; B->mb3[c] = -1; }
     for (int k = 0; k < 3; k++) B->y0[k] = B->y1[k] = -1;
     B->preempted = B->snapped = B->matched = B->flash_skipped = 0;
+    uint8_t tgr[EPD_W];
     double t = tnow(), u;
 #define LAP(k) do { u = tnow(); rh_s[k] += u - t; t = u; } while (0)
     for (int y = ya; y < yb; y++) {
         size_t o = (size_t)(pl->r.y + y) * EPD_W + pl->r.x;
         uint8_t *b = e->busy + o;
-        const uint8_t *tg = pl->tg + (size_t)y * W, *lv = e->level + o;
+        const uint8_t *tg = epd_claim_tg(pl, y, tgr), *lv = e->level + o;
         t = tnow();
         if (J.npo) {
             if (preempt_any(b, e->target + o, tg, W, J.pob))
@@ -751,6 +753,7 @@ static void payback(void)
     epd_set_snap(&E, 1);
 }
 
+static uint8_t canvas[EPD_W * EPD_H];      /* the content plane (epd_set_content) */
 static void run(const char *sc, int frames)
 {
     static const int cuts[] = { 8, 6, 4, 2 };
@@ -761,25 +764,22 @@ static void run(const char *sc, int frames)
     int off = 0, nsub = 0;
     double ts = 0;
     unsigned long nf = 0;
-    static uint8_t canvas[EPD_W * EPD_H];
     memset(canvas, 255, sizeof canvas);
     for (int f = 0; f < frames; f++) {
         if (scroll || window) {
             if (epd_frames_until_free(&E, win) <= 1 && E.npend == 0) {
                 off = (off + 36) % (PAGE_H - win.h);
                 const uint8_t *g = pg + (size_t)off * EPD_W - (size_t)win.y * EPD_W;
-                epd_rect r = win;
-                uint8_t *t = epd_target_make(&r, g, EPD_W);
-                if (t) epd_submit_target(&E, r, EPD_MODE_A2LEN(EPD_A2_OR_DU, cuts[nsub % 4]), 0, t, g, EPD_W);
+                for (int y = win.y; y < win.y + win.h; y++)     /* (the page's window into the content plane) */
+                    memcpy(canvas + (size_t)y * EPD_W + win.x, g + (size_t)y * EPD_W + win.x, (size_t)win.w);
+                epd_submit(&E, win, EPD_MODE_A2LEN(EPD_A2_OR_DU, cuts[nsub % 4]), 0);
                 nsub++;
             }
         } else if (pagec) {
             if (!E.nrun && !E.npend) {                  /* a page turn: the next page, the whole panel */
                 off = (off + 1404) % (PAGE_H - EPD_H);
-                const uint8_t *g = page + (size_t)off * EPD_W;
-                epd_rect r = { 0, 0, EPD_W, EPD_H };
-                uint8_t *t = epd_target_make(&r, g, EPD_W);
-                if (t) epd_submit_target(&E, r, EPD_GC16, nsub % 4 == 3 ? 1 : 0, t, g, EPD_W);
+                memcpy(canvas, page + (size_t)off * EPD_W, sizeof canvas);
+                epd_submit(&E, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, nsub % 4 == 3 ? 1 : 0);
                 nsub++;
             }
         } else if (pen && f % 3 == 0) {                 /* 4 touching pieces along strokes */
@@ -789,10 +789,7 @@ static void run(const char *sc, int frames)
                 if (x + 64 > EPD_W) x = EPD_W - 64;
                 if (y + 64 > EPD_H) y = EPD_H - 64;
                 for (int yy = y + 28; yy < y + 36; yy++) for (int xx = x; xx < x + 64; xx++) canvas[(size_t)yy * EPD_W + xx] = (stroke & 1) ? 0 : 128;
-                epd_rect r = { x, y, 64, 64 };
-                const uint8_t *g = canvas;
-                uint8_t *t = epd_target_make(&r, g, EPD_W);
-                if (t) epd_submit_target(&E, r, EPD_MODE_A2LEN(EPD_A2_OR_DU, 0), 0, t, g, EPD_W);
+                epd_submit(&E, (epd_rect){ x, y, 64, 64 }, EPD_MODE_A2LEN(EPD_A2_OR_DU, 0), 0);
             }
         }
         double t0 = tnow();
@@ -873,6 +870,7 @@ int main(int argc, char **argv)
         cur_sc = k;
         memset(&E, 0, sizeof E);
         if (epd_init(&E, wbf, wn, 24)) { fprintf(stderr, "wbf\n"); return 1; }
+        epd_set_content(&E, canvas, EPD_W);
         epd_assume(&E, 30);
         payback();
         static epd_pixel_ops ops;

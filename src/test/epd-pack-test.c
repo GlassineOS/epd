@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright GlassineOS contributors */
-/* epd-pack-test — part 2: the vectorized CPU halves of the engine hand-off
- * (epd_target_make) and the GPU state pack (epd_gpu_pack_state) against the
+/* epd-pack-test — part 2: the vectorized CPU halves of a claim's target
+ * levels (epd_claim_tg, from the content plane) and the GPU state pack (epd_gpu_pack_state) against the
  * old per-pixel loops, on random state, plus their time per full panel. No GPU.
  * epd-pack-test (exit 0 = identical) */
 #include <stdio.h>
@@ -36,6 +36,15 @@ static int ref_pack(uint16_t *s, epd_rect r)       /* epd-gpu.c before part 2 */
     return n;
 }
 
+static int clipr(epd_rect *r)
+{
+    if (r->x < 0) { r->w += r->x; r->x = 0; }
+    if (r->y < 0) { r->h += r->y; r->y = 0; }
+    if (r->x + r->w > EPD_W) r->w = EPD_W - r->x;
+    if (r->y + r->h > EPD_H) r->h = EPD_H - r->y;
+    return r->w > 0 && r->h > 0;
+}
+
 int main(void)
 {
     if (epd_state_alloc(&E)) return 1;      /* (the arrays are allocated) */
@@ -63,16 +72,18 @@ int main(void)
         if (!n != !ok || (n && (r.w * r.h != n || bad || out))) {
             printf("FAIL pack rect %u (%d,%d %dx%d)\n", k, rs[k].x, rs[k].y, rs[k].w, rs[k].h); fails++;
         }
-        /* the hand-off copy: (g >> 4) * 2 */
+        /* a claim's targets: (g >> 4) * 2 of the content plane, the rect clipped */
         epd_rect q = rs[k];
-        uint8_t *t = epd_target_make(&q, grey, EPD_W);
-        if (t) {
-            for (int y = 0; y < q.h && !fails; y++)
+        if (clipr(&q)) {
+            epd_claim_plan pl = { .r = q, .g = grey + (size_t)q.y * EPD_W + q.x, .gs = EPD_W };
+            static uint8_t row[EPD_W];
+            for (int y = 0; y < q.h && !fails; y++) {
+                const uint8_t *t = epd_claim_tg(&pl, y, row);
                 for (int x = 0; x < q.w; x++)
-                    if (t[(size_t)y * q.w + x] != (grey[(size_t)(q.y + y) * EPD_W + q.x + x] >> 4) << 1) {
+                    if (t[x] != (grey[(size_t)(q.y + y) * EPD_W + q.x + x] >> 4) << 1) {
                         printf("FAIL target rect %u at %d,%d\n", k, x, y); fails++; break;
                     }
-            free(t);
+            }
         }
     }
     /* time per full panel (host CPU: relative only, the A53 decides) */
@@ -82,9 +93,14 @@ int main(void)
     double t1 = now();
     for (int i = 0; i < 20; i++) { epd_rect r = all; epd_gpu_pack_state(got, EPD_W, &E, &r); }
     double t2 = now();
-    for (int i = 0; i < 20; i++) { epd_rect r = all; free(epd_target_make(&r, grey, EPD_W)); }
+    {
+        epd_claim_plan pl = { .r = all, .g = grey, .gs = EPD_W };
+        static uint8_t row[EPD_W];
+        for (int i = 0; i < 20; i++)
+            for (int y = 0; y < EPD_H; y++) epd_claim_tg(&pl, y, row);
+    }
     double t3 = now();
-    printf("pack: old %.2f ms, new %.2f ms per panel; target make %.2f ms\n",
+    printf("pack: old %.2f ms, new %.2f ms per panel; claim targets %.2f ms\n",
            (t1 - t0) * 50, (t2 - t1) * 50, (t3 - t2) * 50);
     printf(fails ? "epd-pack: FAILED\n" : "epd-pack: ok\n");
     return fails != 0;

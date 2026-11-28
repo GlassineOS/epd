@@ -63,7 +63,7 @@ else echo "epd-stream-stub: skipped (no X11 / EGL to link the daemon)"; fi
 # parser, the old battery reader, pen and touch names, the sample conf
 c -o $B/epd-adapter-test epd-adapter-test.c
 $B/epd-adapter-test ../../conf/epd.conf.onyx-noteair
-# glassine-epdd (the recovery's daemon): its submits hand the grey in panel coordinates
+# glassine-epdd (the recovery's daemon): its content plane is its grey, in panel coordinates
 c -D_GNU_SOURCE -o $B/epdd-submit-test epdd-submit-test.c
 $B/epdd-submit-test
 
@@ -78,15 +78,18 @@ if real epd-matched; then  # the matched-cut model's settling and DC figures
 fi
 c -I.. -o $B/epd-flash-test ../epd-engine.c epd-flash-test.c
 GLASSINE_CLAIM_STATE=arrays $B/epd-flash-test "$WBF" >/dev/null && echo "epd-flash: ok"   # (reads the arrays)
-# the fold (submit): overlapping not started updates collapse into one, the panel as the queue would end
+# the fold (submit): overlapping not started updates collapse into one; drained, the panel = the content plane
 c -I.. -o $B/epd-fold-test ../epd-engine.c epd-fold-test.c
 for pb in - payback; do
     $B/epd-fold-test "$WBF" $pb > "$V/fold.log" && tail -1 "$V/fold.log" || { grep -v '^ok' "$V/fold.log"; false; }
 done
 c -I.. -o $B/epd-greystart-test ../epd-engine.c epd-greystart-test.c
 GLASSINE_CLAIM_STATE=arrays $B/epd-greystart-test "$WBF"   # (reads the arrays)
-c -o $B/epd-tpool-test ../epd-engine.c epd-tpool-test.c -lpthread
-MUSL=1 $B/epd-tpool-test "$WBF" 3000 2>/dev/null
+# the content plane: an update shows the plane's content at its claim, never older than its submit
+c -o $B/epd-content-test ../epd-engine.c epd-content-test.c -lpthread
+for st in packed arrays; do
+    GLASSINE_CLAIM_STATE=$st $B/epd-content-test "$WBF" > "$V/content.log" && tail -1 "$V/content.log" || { grep FAIL "$V/content.log"; false; }
+done
 c -o $B/epd-stagger-test ../epd-engine.c ../epd-stagger.c epd-stagger-test.c -lpthread
 $B/epd-stagger-test "$WBF" > "$V/stagger-cpu.log" && tail -1 "$V/stagger-cpu.log" || { tail -20 "$V/stagger-cpu.log"; false; }
 c -o $B/epd-handover-test ../epd-engine.c ../epd-stagger.c epd-handover-test.c

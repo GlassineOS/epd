@@ -56,6 +56,7 @@ static double now(void);
 #include "test-rand.h"             /* (glibc's rand() on any libc: the pages, so the reference values) */
 
 static epd_engine E;
+static uint8_t gplane[EPD_NPX];              /* the content plane (epd_set_content) */
 static epd_stag S;
 static uint32_t W[EPD_WORDS];
 /* STAG_CTL4=1 (part 2, lanes): the scenarios bp4 takes (G 2, payrule, a
@@ -580,7 +581,8 @@ static void s5_paint(int s5, epd_rect bx, epd_rect pb, const uint8_t *pg, int *y
                 epd_px_put(&E, o, EPD_F_LEVEL | EPD_F_TARGET, l, l, 0, 0, 0, 0);
             }
     } else {
-        uint8_t *img = calloc(EPD_NPX, 1);
+        uint8_t *img = gplane;                  /* (the content plane) */
+        memset(img, 0, EPD_NPX);
         epd_rect r = s5 & 4 ? ALL : bx;
         if (s5 & 4) *y0 = (*y0 + 1404) % (ph - EPD_H);
         for (int y = r.y; y < r.y + r.h; y++)
@@ -589,9 +591,8 @@ static void s5_paint(int s5, epd_rect bx, epd_rect pb, const uint8_t *pg, int *y
                 if (s5 & 4) img[o] = (uint8_t)(pg[(size_t)(*y0 + y) * EPD_W + x] * 255 / 30);
                 else img[o] = (x - bx.x) / 2 == (y - bx.y) || (x - bx.x) / 2 == (y - bx.y) + 1 ? 0 : epd_px_level(&E, o) >= 16 ? 255 : 0;
             }
-        epd_submit(&E, r, s5 & 4 ? EPD_GC16 : EPD_DU, (s5 & 4) != 0, img, EPD_W);
+        epd_submit(&E, r, s5 & 4 ? EPD_GC16 : EPD_DU, (s5 & 4) != 0);
         eng_run();
-        free(img);
     }
     tsy(SY_E); dsy(SY_E);
     epd_pk_w_sync(&E);
@@ -1227,16 +1228,14 @@ static void hand_back(epd_gpu *g, const char *when)
     epd_gpu_state(g, &E, (epd_rect){ 0, 0, EPD_W, EPD_H });
     memcpy(cw, E.tpl, sizeof cw);               /* (the CPU's frames from the template, as epd-gpu-test) */
     epd_rect r = { 304, 200, 896, 700 };
-    /* (a whole panel: epd_submit reads grey at r's place in it. The box alone,
-     * stride r.w, read past its end: the device's SIGBUS at the end of every
-     * timing run) */
-    uint8_t *img = calloc((size_t)EPD_W * EPD_H, 1);
+    uint8_t *img = gplane;                      /* (the content plane) */
+    memset(img, 0, EPD_NPX);
     for (int i = 0; i < r.w * r.h; i++) {
         size_t o = (size_t)(r.y + i / r.w) * EPD_W + r.x + i % r.w;
         img[o] = (uint8_t)(i * 37 % 7 ? 0 : 255);
         if (epd_px_level(&E, o) == (img[o] ? 30 : 0)) img[o] = (uint8_t)(255 - img[o]);
     }
-    epd_submit(&E, r, EPD_DU, 0, img, EPD_W);
+    epd_submit(&E, r, EPD_DU, 0);
     int w0 = EPD_DATA0 % EPD_LINE + r.x / 8, w1 = EPD_DATA0 % EPD_LINE + (r.x + r.w) / 8;
     int l0 = EPD_DATA0 / EPD_LINE + EPD_H - r.y - r.h, l1 = EPD_DATA0 / EPD_LINE + EPD_H - r.y;
     for (int f = 0; f < 40; f++) {
@@ -1266,7 +1265,6 @@ static void hand_back(epd_gpu *g, const char *when)
         epd_advance(&E, NULL, NULL);
     }
     int err = epd_gpu_error(g);
-    free(img);
     if (err0) FAIL("hand-back %s: a GL error left: 0x%x", when, err0);
     if (err) FAIL("hand-back %s: the engine's frames: GL error 0x%x", when, err);
     if (!nf) FAIL("hand-back %s: the update never ran", when);
@@ -2080,7 +2078,8 @@ static void payrule(const uint8_t *wbf, size_t wn)
         epd_rect all = { 0, 0, EPD_W, EPD_H }, px = { 600, 600, 8, 8 };
         static uint8_t scr[EPD_W * EPD_H];
         memset(scr, 255, sizeof scr);
-        epd_submit(&X, all, EPD_GC16, 1, scr, EPD_W);
+        epd_set_content(&X, scr, EPD_W);
+        epd_submit(&X, all, EPD_GC16, 1);
         while (epd_schedule(&X)) epd_advance(&X, NULL, NULL);
         const int XR = X.op_r;
         size_t o = (size_t)603 * EPD_W + 603;
@@ -2091,7 +2090,7 @@ static void payrule(const uint8_t *wbf, size_t wn)
         for (int L = 2; L < 64; L++) {
             for (int y = 600; y < 608; y++)
                 for (int x = 600; x < 608; x++) { size_t q = (size_t)y * EPD_W + x; epd_px_put(&X, q, EPD_F_LEVEL | EPD_F_TARGET | EPD_F_DC | EPD_F_OP, 30, 30, 0, XR, 0, 0); }
-            epd_submit(&X, px, EPD_MODE_A2LEN(EPD_A2, L), 0, scr, EPD_W);
+            epd_submit(&X, px, EPD_MODE_A2LEN(EPD_A2, L), 0);
             while (epd_schedule(&X)) epd_advance(&X, NULL, NULL);
             net[L] = -epd_px_dc(&X, o);
             if (net[L] >= XR) { nl = L; break; }
@@ -2107,7 +2106,7 @@ static void payrule(const uint8_t *wbf, size_t wn)
             for (int dc = need - 2; dc <= need + 5; dc++) {
                 for (int y = 600; y < 608; y++)
                     for (int x = 600; x < 608; x++) { size_t q = (size_t)y * EPD_W + x; epd_px_put(&X, q, EPD_F_LEVEL | EPD_F_TARGET | EPD_F_DC | EPD_F_OP, 30, 30, 0, need, dc, 0); }
-                epd_submit(&X, px, EPD_MODE_A2LEN(EPD_A2, L), 0, scr, EPD_W);
+                epd_submit(&X, px, EPD_MODE_A2LEN(EPD_A2, L), 0);
                 while (epd_schedule(&X)) epd_advance(&X, NULL, NULL);
                 int eng = dc - epd_px_dc(&X, o);
                 uint32_t e;
@@ -2142,7 +2141,8 @@ int main(int argc, char **argv)
     if (epd_init(&E, wbf, n, 24)) { fprintf(stderr, "bad waveform\n"); return 2; }
     epd_set_model(&E, 0, 1);                    /* the model kept (op_r) */
     epd_assume(&E, 30);
-    epd_submit(&E, (epd_rect){ 0, 0, 8, 8 }, EPD_GC16, 1, (uint8_t[64]){ 0 }, 8);   /* (op_prep: op_r) */
+    epd_set_content(&E, gplane, EPD_W);         /* (every update's content: one plane) */
+    epd_submit(&E, (epd_rect){ 0, 0, 8, 8 }, EPD_GC16, 1);   /* (op_prep: op_r; gplane is 0 there) */
     while (epd_schedule(&E)) epd_advance(&E, NULL, NULL);
     printf("model range R %d\n", E.op_r);
     if (epd_stag_init(&S)) return 2;

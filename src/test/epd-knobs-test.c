@@ -42,7 +42,6 @@ void epd_stream_set_rt_umin(epd_stream *s, int v) { (void)s; umin_calls++; umin_
 static void ref_apply(const char *cmd, epd_stream *eng)
 {
     const char *v;
-    if ((v = strstr(cmd, "target_pool="))) epd_target_pool = atoi(v + 12) < 0 ? 0 : atoi(v + 12) > 8 ? 8 : atoi(v + 12);
     /* read by every dma-buf frame (epd-ingest.h) */
     if ((v = strstr(cmd, "ingest_kernel="))) __atomic_store_n(&epd_ingest_kernel, epd_ingest_kernel_of(v + 14), __ATOMIC_RELAXED);
     if ((v = strstr(cmd, "ingest_bands="))) {

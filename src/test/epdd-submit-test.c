@@ -1,22 +1,36 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright GlassineOS contributors
- * glassine-epdd's submits: the grey it hands the stream is read in panel
- * coordinates (epd_submit: grey[y * stride + x] for the rect's pixels), so a
- * rect away from the origin must come with the plane's base, not a pointer
- * already offset to the rect (that read the rect at twice its offset). The
- * daemon is included with its stream calls stubbed; each submit's rect is read
- * the engine's way and compared with what the client drew. */
+ * glassine-epdd's submits: the content plane it registers
+ * (epd_stream_set_content) is its grey in panel coordinates (grey[y * stride
+ * + x] for the panel's pixels: the plane's base, stride W), set before the
+ * first submit, and every submit's rect, read through that plane the
+ * engine's way, holds what the client drew (a rect away from the origin
+ * too). The daemon is included with its stream calls stubbed. */
 #define main epdd_main
 #include "../glassine-epdd.c"
 #undef main
 
-static int fails, subs;
+static int fails, subs, nset;
 static uint8_t want[W * H];
+static const uint8_t *g;               /* the content plane as registered */
+static int stride;
 
-uint32_t epd_stream_submit(epd_stream *s, epd_rect r, int mode, int full, const uint8_t *g, int stride)
+void epd_stream_set_content(epd_stream *s, const uint8_t *plane, int st)
+{
+    (void)s;
+    nset++;
+    g = plane; stride = st;
+    if (plane != grey || st != W) {     /* (the daemon's grey: its base, in panel coordinates) */
+        fprintf(stderr, "epdd-submit: content plane %p stride %d, want grey's base %p stride %d\n",
+                (const void *)plane, st, (const void *)grey, W);
+        fails++;
+    }
+}
+uint32_t epd_stream_submit(epd_stream *s, epd_rect r, int mode, int full)
 {
     (void)s; (void)mode; (void)full;
     subs++;
+    if (!g) { fprintf(stderr, "epdd-submit: a submit before the content plane was set\n"); fails++; return 0; }
     long bad = 0;
     for (int y = r.y; y < r.y + r.h; y++)
         for (int x = r.x; x < r.x + r.w; x++)
@@ -31,6 +45,11 @@ void epd_stream_set_temp(epd_stream *s, int celsius) { (void)s; (void)celsius; }
 
 int main(void)
 {
+    /* the daemon's start: the content plane set once, before its first submit (INIT, white) */
+    memset(want, 0xff, sizeof want);
+    panel_start(NULL);
+    if (nset != 1 || subs != 1) { fprintf(stderr, "epdd-submit: start: %d content planes, %d submits (want 1, 1)\n", nset, subs); fails++; }
+    subs = 0;
     /* the client's buffer: XRGB, the panel's size, no rotation */
     static uint8_t px[W * H * 4];
     ad.rot = EPD_ROT_NONE;
@@ -61,6 +80,7 @@ int main(void)
             want[(size_t)y * W + x] = epd_bar_ink(ad.sleep_text, (int)strlen(ad.sleep_text), 6, sw, BAR_H, u, v - (sh - BAR_H)) ? 0xff : 0x00;
         }
     sleep_panel(NULL);
+    if (nset != 1) { fprintf(stderr, "epdd-submit: the content plane set %d times, want once\n", nset); fails++; }
     if (subs != 5) { fprintf(stderr, "epdd-submit: %d submits, want 5\n", subs); fails++; }
     printf("epdd-submit: %s (%d submits, %d failures)\n", fails ? "FAIL" : "ok", subs, fails);
     return fails != 0;
