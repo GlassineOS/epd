@@ -85,8 +85,6 @@ for pb in - payback; do
 done
 c -I.. -o $B/epd-greystart-test ../epd-engine.c epd-greystart-test.c
 $B/epd-greystart-test "$WBF"
-c -o $B/epd-defer-test ../epd-engine.c epd-defer-test.c
-$B/epd-defer-test "$WBF" 40 > "$V/defer.log" && tail -2 "$V/defer.log" || { tail -20 "$V/defer.log"; false; }
 c -o $B/epd-tpool-test ../epd-engine.c epd-tpool-test.c -lpthread
 MUSL=1 $B/epd-tpool-test "$WBF" 3000 2>/dev/null
 c -o $B/epd-stagger-test ../epd-engine.c ../epd-stagger.c epd-stagger-test.c -lpthread
@@ -205,10 +203,6 @@ echo "unified-ref: $(( $(date +%s) - rt0 )) s"
 if [ $have_gl = 0 ]; then echo "GPU tests: skipped (no EGL/gbm)"; exit 0; fi
 c -DEPD_GPU -I/usr/include/libdrm -o $B/epd-pack-test ../epd-gpu.c ../epd-engine.c ../epd-stagger.c epd-pack-test.c -lEGL -lpthread
 $B/epd-pack-test || [ $? = 77 ]
-c -DEPD_GPU -I/usr/include/libdrm -o $B/epd-gpe-test ../epd-gpu.c ../epd-engine.c ../epd-stagger.c epd-gpe-test.c -lEGL -lpthread
-for e in X=0 GPE_ASYNC=1 GPE_PEN=1 "GPE_PEN=1 GPE_ASYNC=1"; do
-    env $e $B/epd-gpe-test "$WBF" 200 > "$V/gpe.log" && tail -2 "$V/gpe.log" || skip77 "$V/gpe.log"
-done
 c -DEPD_GPU -I/usr/include/libdrm -o $B/epd-stagger-gpu ../epd-gpu.c ../epd-engine.c ../epd-stagger.c epd-stagger-test.c -lEGL -lpthread
 $B/epd-stagger-gpu "$WBF" 120 > "$V/stagger.log" && tail -2 "$V/stagger.log" || skip77 "$V/stagger.log"
 # the stream's stagger in the device configuration (lanes, ctl 4, the blue noise, pay=panel) on the
@@ -223,7 +217,5 @@ elif ! grep -q 'stagger_ctl 4: bit planes' "$sl" && grep -q -e 'stagger_state=la
 elif [ $r = 0 ] && grep -q 'stagger_ctl 4: bit planes' "$sl" && grep -q 'epd-stream host: stagger (lanes): ' "$sl" &&
     grep -q 'epd-stream host: ok' "$sl"; then grep 'epd-stream host: stagger (lanes)' "$sl"
 else tail -30 "$sl"; echo "epd-stream stagger: FAIL"; false; fi
-c -DEPD_GPU -I/usr/include/libdrm -DLIVE='"'"$V/scan-commit.inc"'"' -o $B/epd-gtarget-test epd-gtarget-test.c ../epd-ingest.c ../epd-gpu.c ../epd-engine.c ../epd-stagger.c ../epd-policy.c -lEGL -lgbm -lm -lpthread
-$B/epd-gtarget-test "$WBF" 60 > "$V/gtarget.log" && tail -2 "$V/gtarget.log" || skip77 "$V/gtarget.log"
 c -o $B/epd-ingest-test ../epd-ingest.c epd-ingest-test.c -lEGL -lgbm -lm
 $B/epd-ingest-test || [ $? = 77 ]

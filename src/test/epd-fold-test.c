@@ -65,33 +65,6 @@ static int pend_over(const epd_engine *e, epd_rect r)
     return n;
 }
 
-/* GPU targets (epd_submit_gt): levels kept per handle, fetched by the CPU's claim */
-#define NGT 8
-static struct { epd_rect r; uint8_t *lv; int live, fetched; } gts[NGT + 1];
-static int gt_release_bad;
-static void gt_release(void *c, int gt) { (void)c; if (gt < 1 || gt > NGT || !gts[gt].live) gt_release_bad++; else gts[gt].live = 0; }
-static int gt_fetch(void *c, int gt, epd_rect r, uint8_t *out)
-{
-    (void)c;
-    if (gt < 1 || gt > NGT || r.w != gts[gt].r.w || r.h != gts[gt].r.h) return -1;
-    memcpy(out, gts[gt].lv, (size_t)r.w * r.h);
-    gts[gt].fetched++;
-    return 0;
-}
-static const epd_target_ops gt_ops = { gt_release, gt_fetch, NULL };
-static uint32_t sub_gt(epd_engine *e, int h, epd_rect r, int mode, const uint8_t *b)
-{
-    free(gts[h].lv);
-    gts[h].r = r; gts[h].live = 1; gts[h].fetched = 0;
-    gts[h].lv = malloc((size_t)r.w * r.h);
-    for (int y = 0; y < r.h; y++)
-        for (int x = 0; x < r.w; x++) {
-            size_t i = (size_t)(r.y + y) * EPD_W + r.x + x;
-            gts[h].lv[(size_t)y * r.w + x] = expect[i] = (b[i] & 0xF0) >> 3;
-        }
-    return epd_submit_gt(e, r, mode, 0, h, b, EPD_W);
-}
-
 int main(int c, char **v)
 {
     if (c < 2) return 2;
@@ -243,42 +216,6 @@ int main(int c, char **v)
         drain(e);
         d = differ(e);
         CHECK(d == 0, "3: drained, %ld px differ", d);
-    }
-
-    /* 4: the order: a pending that can't fold (another buffer's, its content on
-     * the GPU, not covered by the new rect) between an older one and the new
-     * one, over the box: nothing folds (else the older content would land on top of it) */
-    {
-        epd_engine *e = fresh();
-        epd_set_target_ops(e, &gt_ops);
-        paint(img, 0); sub(e, all, EPD_GC16, 1, img); drain(e);
-        paint(img, 1); sub(e, all, EPD_DU, 0, img); epd_schedule(e);
-        paint(img, 2); sub(e, (epd_rect){ 0, 0, 800, EPD_H }, EPD_DU, 0, img);
-        paint(img2, 3); sub_gt(e, 1, (epd_rect){ 600, 0, 400, EPD_H }, EPD_DU, img2);
-        paint(img, 4); sub(e, (epd_rect){ 0, 0, 700, EPD_H }, EPD_DU, 0, img);
-        CHECK(e->npend == 3, "4: a GPU-only pending over the box outside the new rect: no fold (%d pending)", e->npend);
-        drain(e);
-        long d = differ(e);
-        CHECK(d == 0, "4: drained, the queue's order kept (%ld px differ)", d);
-        /* covered whole by the new rect: dropped unfetched */
-        paint(img, 5); sub(e, all, EPD_DU, 0, img); epd_schedule(e);
-        paint(img, 6); sub_gt(e, 2, (epd_rect){ 600, 0, 400, EPD_H }, EPD_GC16, img);
-        paint(img, 7); sub(e, (epd_rect){ 0, 0, 1400, EPD_H }, EPD_DU, 0, img);
-        CHECK(e->npend == 1 && EPD_MODE_BASE(e->pend[0].mode) == EPD_GC16 && !gts[2].fetched && !gts[2].live,
-              "4: a GPU-only pending inside the new rect: folded unfetched, released (%d pending, mode %d)", e->npend,
-              EPD_MODE_BASE(e->pend[0].mode));
-        /* the new one on the GPU only, an older CPU pending inside it: folded, the new handle kept */
-        paint(img, 8); sub(e, (epd_rect){ 1500, 0, 200, 300 }, EPD_DU, 0, img);
-        sub(e, (epd_rect){ 1500, 0, 200, 300 }, EPD_DU, 0, img);               /* (superseded: same mode) */
-        paint(img, 9); sub(e, (epd_rect){ 1550, 0, 100, 200 }, EPD_DU, 0, img);
-        paint(img, 10); sub_gt(e, 3, (epd_rect){ 1450, 0, 300, 400 }, EPD_DU, img);
-        const epd_pend *p = &e->pend[e->npend - 1];
-        CHECK(e->npend == 2 && p->gt == 3 && !p->target && p->r.x == 1450 && p->r.w == 300,
-              "4: the new one GPU-only, the older inside it: folded, its handle kept (%d pending, gt %d)", e->npend, p->gt);
-        drain(e);
-        d = differ(e);
-        CHECK(d == 0, "4: drained, %ld px differ", d);
-        CHECK(!gt_release_bad && !gts[1].live && !gts[2].live && !gts[3].live, "4: every GPU target released once (%d bad)", gt_release_bad);
     }
 
     /* 5: a pen stroke's touching pieces (the merge, the absorb, the fold) behind a running update */

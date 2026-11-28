@@ -70,7 +70,6 @@ enum { EPD_KN_LIVE, EPD_KN_OPEN };
 #define EPD_KNOBS_DRM(X) \
     X(epd_stream_verbose,      0, 0, "", EPD_KN_INT, 0, INT_MAX, "", "", EPD_KN_LIVE) \
     X(epd_stream_gpu,          0, 0, "", EPD_KN_FN, 0, 0, "", "GLASSINE_EPDD_GPU", EPD_KN_OPEN) /* (gpu= reexecs; the daemon reads the env) */ \
-    X(epd_stream_gpe,          0, 0, "", EPD_KN_FN, 0, 0, "", "GLASSINE_EPDD_GPE", EPD_KN_OPEN) /* (gpe=, as gpu=) */ \
     X(epd_stream_stagger,      0, 0, "stagger", EPD_KN_FN, 0, 0, "", "", EPD_KN_LIVE) /* (on, off, check: and stag_check) */ \
     X(epd_stream_stag_check,   0, 0, "", EPD_KN_INT, 0, 1, "", "", EPD_KN_LIVE) /* (stagger=check) */ \
     X(epd_stream_stag_direct, -1, -1, "stagger_direct", EPD_KN_NZ, 0, 0, "", "GLASSINE_STAG_DIRECT", EPD_KN_LIVE) /* (-1: epd-gpu.c reads the env) */ \
@@ -110,9 +109,7 @@ enum { EPD_KN_LIVE, EPD_KN_OPEN };
     X(epd_gpu_stag_lead,   -1, 0, "stagger_lead", EPD_KN_WORD, EPD_KN_KEEP, 0, "off|on", "GLASSINE_STAG_LEAD", EPD_KN_OPEN) /* (env: epd-gpu.c at the stagger's open) */ \
     X(epd_gpu_stag_cremap, -1, 1, "", EPD_KN_INT, 0, 1, "", "GLASSINE_STAG_CREMAP", EPD_KN_OPEN) /* (env: epd-gpu.c) */ \
     X(epd_gpu_stag_timer,   0, 0, "stagger_timer", EPD_KN_NZ, 0, 0, "", "", EPD_KN_LIVE) \
-    X(epd_gpu_prof_on,      0, 0, "", EPD_KN_INT, 0, 1, "", "", EPD_KN_LIVE) /* (tests: per-pass profile) */ \
-    X(epd_gpu_gpe_debug,    0, 0, "", EPD_KN_INT, 0, 1, "", "", EPD_KN_LIVE) /* (tests: every gpe pass finished, GL errors) */ \
-    X(epd_gpu_gpe_noatom,   0, 0, "", EPD_KN_INT, 0, 1, "", "", EPD_KN_LIVE) /* (a timing experiment: wrong results) */
+    X(epd_gpu_prof_on,      0, 0, "", EPD_KN_INT, 0, 1, "", "", EPD_KN_LIVE) /* (tests: per-pass profile) */
 
 /* epd-ingest.c */
 #define EPD_KNOBS_INGEST(X) \

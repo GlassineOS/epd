@@ -100,20 +100,7 @@
                                  * still caught */
 #define GPU_DEVFREQ "/sys/class/devfreq/5000000.gpu/"
 
-/* the engine's per-pixel state on the GPU (epd-gpu.c gpe; only
- * with GPU drive frames): 0 off, 1 on — claims, finishes and blocked tests are
- * GPU passes, the drive frames read that state (no state packs); the CPU's
- * arrays are synced down only for the readers (DC map, shortfall, saved
- * levels) and before the CPU takes over — 2 check: the CPU does every pixel
- * pass too, each claim's report and blocked test compared, every
- * GPE_CHECK_EVERY-th claim the whole state read back; a difference turns the
- * gpe off (the CPU's state goes on). gpu=check makes it 2 (the CPU renders
- * from its own arrays then) */
-#define GPE_CHECK_EVERY 64
-#define GPE_DOWN 1              /* gpe_req: the CPU's arrays from the GPU's state */
-#define GPE_UP 2                /* the GPU's state from the CPU's arrays */
-
-/* staggered cut steps (epd-stagger.h; GPU drive frames, gpe off):
+/* staggered cut steps (epd-stagger.h; GPU drive frames):
  * 0 off, 1 on. A motion run's cut A2 steps (partial EPD_MODE_A2LEN, len >= 2)
  * then go to the stagger instead of the engine: every pixel steps on its own
  * blue-noise phase group (n = len - 1 drive frames, G = len groups: each frame
@@ -204,18 +191,14 @@ int epd_stream_host_slow_sched_us;
 
 struct scan { uint32_t fb; uint8_t *map; uint32_t pitch; int dirty[2]; int dmabuf; size_t size; };
 
-/* an inbox message: a submit (the target already made, ours until applied),
- * a submit with a GPU target (the handle, and its provider at the submit:
- * released through that one if the drive thread has to fall back to a CPU
- * copy), or an engine knob with its arguments. kind: IN_* */
-enum { IN_SUBMIT = 1, IN_SUBMIT_GT, IN_CUT, IN_TEMP, IN_MATCHED, IN_MATCHED_RULE, IN_NONBLOCK, IN_MODEL, IN_HEAL, IN_HEAL_LEN, IN_SNAP, IN_KEEPALIVE, IN_PROF };
+/* an inbox message: a submit (the target already made, ours until applied)
+ * or an engine knob with its arguments. kind: IN_* */
+enum { IN_SUBMIT = 1, IN_CUT, IN_TEMP, IN_MATCHED, IN_MATCHED_RULE, IN_NONBLOCK, IN_MODEL, IN_HEAL, IN_HEAL_LEN, IN_SNAP, IN_KEEPALIVE, IN_PROF };
 struct inmsg {
     int kind;
     epd_rect r;
     int mode, full;
     uint8_t *t;
-    int gt;
-    const epd_gt_provider *pv;
     const uint8_t *grey;
     int stride;
     int a, b;
@@ -330,20 +313,12 @@ struct epd_stream {
      * the drive thread after every change (seqlock vseq: odd while written) */
     struct eng_view *view;
     unsigned vseq;
-    int gt_ok;                  /* (atomic) GPU update targets taken now (gt_on, no stagger run) */
     int wl_fd, wul_fd;          /* /sys/power/wake_lock, wake_unlock; -1: none */
     double wl_armed;            /* when the wakeup source was last (re)armed */
     int hv_want;                /* epd_stream_set_hv: applied at the next link up; -1 none */
     epd_stats st;
     int levels_lost;            /* the GPU hung with the engine state on it (epd_stream_levels_lost) */
 #ifdef EPD_GPU
-    int gpe;                    /* epd_stream_gpe in force: 0 off, 1 on, 2 check */
-    int gpe_req;                /* GPE_DOWN / GPE_UP for the stream thread (gpe_sync) */
-    pthread_cond_t gpe_cv;      /* ... done */
-    epd_pixel_ops px;           /* the engine's pixel ops: ctx = this stream */
-    epd_claim_out gpe_cpu_out;  /* check, deferred claims: the CPU's report, for the collect */
-    int gpe_quiet;              /* a settle while the gpe goes: a failed collect only lets go */
-    uint8_t *gpe_chk;           /* check: the GPU's whole state, read back */
     epd_gpu *gpu;               /* NULL: the CPU renders */
     int gtarget[NBUF];          /* epd-gpu target of buf[i] */
     int gpu_full;               /* upload all per-pixel state before the next frame */
@@ -358,11 +333,6 @@ struct epd_stream {
     int rfd[GPU_RFD_MAX], nrfd;     /* gpu_reset_seen: Mesa's render-node fds, */
     uint64_t rfault[GPU_RFD_MAX];   /* their fault counts last seen, */
     double rfd_scan;                /* when /proc/self/fd was last read */
-    /* stage 5: GPU update targets (epd_stream_set_gt) */
-    const epd_gt_provider *gt_pv;   /* the producer's layers (NULL: none) */
-    int gt_req;                 /* register gt_pv with the gpe (stream thread) */
-    int gt_on;                  /* registered: epd_stream_submit_gt takes handles */
-    epd_target_ops tops;        /* the engine's: release to the producer, fetch through epd-gpu */
     /* the staggered steps (epd_stream_stagger) */
     struct {
         int state;              /* STG_OFF, STG_ON, STG_DRAIN */
@@ -2057,12 +2027,6 @@ static void publish(epd_stream *s, struct scan *b)
 }
 
 #ifdef EPD_GPU
-static void gpe_start(epd_stream *s);
-static void gpe_off(epd_stream *s, const char *why);
-static void gpe_lost(epd_stream *s);
-static int gpe_down(epd_stream *s);
-static void gt_drop(epd_stream *s);
-
 /* a GPU frame in scanout buffer nb read back (after its fence). On the host
  * the fake device's buffers are udmabufs we mapped (cached): read there —
  * radeonsi's glReadPixels of an imported udmabuf faults (SIGBUS) */
@@ -2092,7 +2056,6 @@ static void gpu_start(epd_stream *s)
     fprintf(stderr, "epd: drive frames on %s%s%s%s\n", g ? epd_gpu_renderer(g) : "the CPU (no GPU)",
             g && epd_stream_gpu == 2 ? ", checked against the CPU" : "",
             g && epd_gpu_drive_state > 0 ? ", state " : "", g && epd_gpu_drive_state > 0 ? epd_gpu_drive_state_of(g) : "");
-    if (g && epd_stream_gpe) gpe_start(s);
 }
 
 /* the GPU is dropped (error, hang, a checked frame differed): the CPU renders
@@ -2100,7 +2063,6 @@ static void gpu_start(epd_stream *s)
 static void gpu_stop(epd_stream *s, const char *why)
 {
     fprintf(stderr, "epd: GPU drive frames OFF (%s): the CPU renders\n", why);
-    if (s->gpe) gpe_off(s, "the GPU is dropped");   /* (its state synced down first) */
     gpu_clock_hold(s, 0);
     epd_gpu_close(s->gpu);
     s->gpu = NULL;
@@ -2125,15 +2087,6 @@ static void gpu_abandon(epd_stream *s, const char *why)
     fprintf(stderr, "epd: GPU HUNG (%s): abandoned, the CPU renders until its frame finishes "
             "(no reexec, no exit meanwhile: freeing its buffers would hang)\n", why);
     gpu_clock_hold(s, 0);
-    if (s->gpe) {               /* (nothing of it can be read now) */
-        s->gpu_dead = 1;        /* (gt_fetch: white) */
-        gt_drop(s);
-        epd_set_pixel_ops(&s->e, NULL);         /* (a deferred claim: dropped, its runs keep their rect) */
-        s->e.defer = 0;
-        if (s->gpe == 1) gpe_lost(s);
-        s->gpe = 0;
-        pthread_cond_broadcast(&s->gpe_cv);
-    }
     s->gpu_lost = s->gpu;       /* kept, not closed (gpu_revive) */
     s->gpu = NULL;
     s->gpu_dead = 1;
@@ -2177,10 +2130,6 @@ static void gpu_revive(epd_stream *s)
     if (s->link) gpu_clock_hold(s, 1);
     s->st.gpu_revives++;
     fprintf(stderr, "epd: GPU drive frames again (its timed-out frame finished)\n");
-    if (epd_stream_gpe) {
-        epd_gpu_gpe_upload(s->gpu, &s->e, (epd_rect){ 0, 0, EPD_W, EPD_H });
-        gpe_start(s);
-    }
 }
 
 /* GPU resets (seen: two recoveries in 8.7 h, each after a Chromium
@@ -2261,8 +2210,8 @@ static int gpu_reset_seen(epd_stream *s)
 }
 
 /* one of our GPU jobs was dropped: what the panel shows is unknown (a drive
- * frame may have gone out garbled; the stagger's or the gpe's state on the
- * GPU may miss a pass). The GPU stays (its context is fine after the
+ * frame may have gone out garbled; the stagger's state on the GPU may miss a
+ * pass). The GPU stays (its context is fine after the
  * recover); everything it held is dropped, every pixel stale and assumed
  * white, and glassine-epdd-desktop flashes the whole screen from a fresh read
  * (epd_stream_levels_lost) */
@@ -2282,14 +2231,6 @@ static void gpu_reset(epd_stream *s)
     if (s->stg.glok && s->stg.gl < 0 && nback < 3) {
         s->stg.gl = 1;
         fprintf(stderr, "epd: staggered steps back after a GPU reset (%d of 3)\n", ++nback);
-    }
-    if (s->gpe) {
-        gt_drop(s);
-        epd_set_pixel_ops(e, NULL);
-        e->defer = 0;
-        s->gpe = 0;
-        pthread_cond_broadcast(&s->gpe_cv);
-        fprintf(stderr, "epd: gpe off (a GPU reset)\n");
     }
     epd_state_reset(e);         /* (busy 0, dc 0, stale 1: either claim_state) */
     epd_assume(e, 30);
@@ -2324,12 +2265,10 @@ static int gpu_frame(epd_stream *s, int nb, const uint32_t *was)
 {
     struct scan *b = &s->buf[nb];
     double tu = PF(s) ? now() : 0;
-    if (!s->gpe) {              /* (gpe: the drive frame reads the engine state itself) */
-        if (s->gpu_full) { gpu_state(s, (epd_rect){ 0, 0, EPD_W, EPD_H }); s->gpu_full = 0; }
-        epd_rect st[2 * EPD_MAX_UPD];           /* started now: their pixels' state */
-        int nst = epd_gpu_starts(s->gpu, &s->e, was, st);
-        for (int k = 0; k < nst; k++) gpu_state(s, st[k]);
-    }
+    if (s->gpu_full) { gpu_state(s, (epd_rect){ 0, 0, EPD_W, EPD_H }); s->gpu_full = 0; }
+    epd_rect st[2 * EPD_MAX_UPD];           /* started now: their pixels' state */
+    int nst = epd_gpu_starts(s->gpu, &s->e, was, st);
+    for (int k = 0; k < nst; k++) gpu_state(s, st[k]);
     double t0 = now();
     PADD(s, DF_UPLOAD, (t0 - tu) * 1e3);
     epd_gpu_render(s->gpu, &s->e, s->gtarget[nb]);
@@ -2385,298 +2324,7 @@ static int gpu_frame(epd_stream *s, int nb, const uint32_t *was)
     s->st.gpu_frames++;
     return 0;
 }
-
-/* ---- the engine state on the GPU (epd_stream_gpe) ------------------------
- * The pixel ops run in the stream thread (epd_schedule / epd_advance, under
- * the lock), where the GL context is. A GPU that fails one: dropped
- * (gpu_stop: its state synced down first) or, hung, abandoned (gpu_abandon:
- * the state is lost, gpe_lost) — either way the CPU does that pass at once */
-static int gpe_failed(epd_stream *s, int r, const char *what)
-{
-    char why[80];
-    snprintf(why, sizeof why, "%s %s", what, r == -2 ? "not done after " STR_MS(GPU_HUNG_MS) : "failed");
-    if (r == -2) gpu_abandon(s, why);
-    else gpu_stop(s, why);
-    return 1;
-}
-
-static uint64_t gpe_nchk;           /* check: claims since the gpe started (every GPE_CHECK_EVERY-th: gpe_compare) */
-
-/* check: the GPU's whole state vs the CPU's arrays; 1 = differs (gpe off) */
-static int gpe_compare(epd_stream *s)
-{
-    size_t n = (size_t)EPD_W * EPD_H;
-    if (!s->gpe_chk && !(s->gpe_chk = malloc(n * 7))) return 0;
-    uint8_t *lv = s->gpe_chk, *tg = lv + n, *bz = tg + n, *op = bz + n, *st = op + n;
-    int16_t *dc = (int16_t *)(st + n);
-    double t0 = now();
-    if (epd_gpu_finish(s->gpu, GPU_HUNG_MS)) { gpe_failed(s, -2, "a state readback"); return 1; }
-    epd_gpu_gpe_read(s->gpu, lv, tg, bz, op, dc, st);
-    const epd_engine *e = &s->e;
-    const struct { const char *name; const void *g, *c; size_t sz; } f[] = {
-        { "level", lv, e->level, 1 }, { "busy", bz, e->busy, 1 }, { "stale", st, e->stale, 1 },
-        { "dc", dc, e->dc, 2 }, { "op", op, e->op, 1 },
-    };
-    for (unsigned k = 0; k < sizeof f / sizeof f[0]; k++) {
-        if (k == 4 && !e->op_ready) continue;           /* (no model yet: op undefined) */
-        if (!memcmp(f[k].g, f[k].c, n * f[k].sz)) continue;
-        size_t i = 0;
-        while (!memcmp((const uint8_t *)f[k].g + i * f[k].sz, (const uint8_t *)f[k].c + i * f[k].sz, f[k].sz)) i++;
-        char why[96];
-        snprintf(why, sizeof why, "the state differs: %s at %zu,%zu", f[k].name, i % EPD_W, i / EPD_W);
-        gpe_off(s, why);
-        return 1;
-    }
-    for (size_t i = 0; i < n; i++)              /* target: only where in flight */
-        if (e->busy[i] && tg[i] != e->target[i]) {
-            char why[96];
-            snprintf(why, sizeof why, "the state differs: target at %zu,%zu", i % EPD_W, i / EPD_W);
-            gpe_off(s, why);
-            return 1;
-        }
-    s->st.gpe_checked++;
-    acc(&s->st.gpe_chk_ms_sum, &s->st.gpe_chk_ms_max, (now() - t0) * 1e3);
-    return 0;
-}
-
-static int px_claim(void *ctx, epd_engine *e, epd_claim_plan *pl, epd_claim_out *out)
-{
-    epd_stream *s = ctx;
-    epd_claim_out g;
-    int lazy = pl->lazy;
-    double t0 = now();
-    int r = epd_gpu_gpe_claim(s->gpu, e, pl, s->gpe == 2 ? &g : out, GPU_HUNG_MS);
-    if (r) return gpe_failed(s, r, "a claim");  /* the CPU claims (on synced / reset arrays) */
-    acc(&s->st.gpe_ms_sum, &s->st.gpe_ms_max, (now() - t0) * 1e3);
-    s->st.gpe_claims++;
-    s->st.gpe_lazy += lazy;
-    if (s->gpe == 2) {                          /* (a lazy plan has its slots now: the CPU takes the same) */
-        epd_claim_pixels(e, pl, out);
-        if (memcmp(&g, out, sizeof g)) {
-            char why[96];
-            snprintf(why, sizeof why, "a claim's report differs (rect %d,%d %dx%d)", pl->r.x, pl->r.y, pl->r.w, pl->r.h);
-            gpe_off(s, why);
-        } else if (++gpe_nchk % GPE_CHECK_EVERY == 0)
-            gpe_compare(s);
-    }
-    return 0;
-}
-
-/* GLASSINE_GPE_ASYNC: the claim's passes started (the engine collects the report
- * at its settle: epd_set_defer). Check: the CPU's pass now, its report kept */
-static int px_submit(void *ctx, epd_engine *e, epd_claim_plan *pl)
-{
-    epd_stream *s = ctx;
-    double t0 = now();
-    int r = epd_gpu_gpe_submit(s->gpu, e, pl, GPU_HUNG_MS);
-    if (r) { epd_gpu_gpe_cancel(s->gpu); return gpe_failed(s, r, "a claim"); }
-    acc(&s->st.gpe_ms_sum, &s->st.gpe_ms_max, (now() - t0) * 1e3);
-    s->st.gpe_claims++;
-    if (s->gpe == 2) epd_claim_pixels(e, pl, &s->gpe_cpu_out);
-    return 0;
-}
-
-static int px_collect(void *ctx, epd_engine *e, epd_claim_out *out, int wait)
-{
-    epd_stream *s = ctx;
-    (void)e;
-    double t0 = now();
-    int r = epd_gpu_gpe_collect(s->gpu, out, wait ? GPU_HUNG_MS : 0);
-    if (r == 1) return 1;
-    if (r) {                                    /* (the runs keep the claim's rect: harmless) */
-        epd_gpu_gpe_cancel(s->gpu);
-        if (!s->gpe_quiet) gpe_failed(s, r, "a claim's report");
-        return -1;
-    }
-    acc(&s->st.gpe_col_ms_sum, &s->st.gpe_col_ms_max, (now() - t0) * 1e3);
-    s->st.gpe_collects++;
-    if (s->gpe == 2) {
-        if (memcmp(&s->gpe_cpu_out, out, sizeof *out)) {
-            *out = s->gpe_cpu_out;              /* (the CPU's arrays are the truth from here) */
-            if (!s->gpe_quiet) gpe_off(s, "a deferred claim's report differs");
-        } else if (++gpe_nchk % GPE_CHECK_EVERY == 0 && !s->gpe_quiet)
-            gpe_compare(s);
-    }
-    return 0;
-}
-
-/* the deferred claim's report taken in before the gpe's state goes (a GPU
- * that fails it now: gpe_down / the caller finds that) */
-static void gpe_settle(epd_stream *s)
-{
-    s->gpe_quiet = 1;
-    epd_claim_settle(&s->e, 1);
-    s->gpe_quiet = 0;
-}
-
-static int px_finish(void *ctx, epd_engine *e, uint64_t slots)
-{
-    epd_stream *s = ctx;
-    epd_gpu_gpe_finish(s->gpu, e, slots);       /* (a failure shows at the next wait) */
-    return s->gpe == 2;                         /* check: the CPU's arrays too */
-}
-
-static void px_query(void *ctx, epd_engine *e, const epd_pend *p, uint64_t *mask, int *nonbw)
-{
-    epd_stream *s = ctx;
-    int r = epd_gpu_gpe_query(s->gpu, p, mask, nonbw, GPU_HUNG_MS);
-    if (r) { gpe_failed(s, r, "a blocked test"); epd_pend_query(e, p, mask, nonbw); return; }
-    s->st.gpe_queries++;
-    if (s->gpe == 2) {
-        uint64_t m;
-        int nb;
-        epd_pend_query(e, p, &m, &nb);
-        if (m != *mask || nb != *nonbw) {
-            char why[112];
-            snprintf(why, sizeof why, "a blocked test differs (rect %d,%d %dx%d: %016llx vs %016llx)",
-                     p->r.x, p->r.y, p->r.w, p->r.h, (unsigned long long)*mask, (unsigned long long)m);
-            gpe_off(s, why);
-            *mask = m; *nonbw = nb;
-        }
-    }
-}
-
-/* ---- stage 5: GPU update targets (the stream thread, under the lock) ---- */
-static void gt_release(void *ctx, int gt)
-{
-    epd_stream *s = ctx;
-    if (s->gt_pv) s->gt_pv->release(s->gt_pv->ctx, gt);
-}
-
-/* the engine's CPU paths need a GPU target's levels (check mode, a fallback):
- * read through epd-gpu; -1 (white is assumed) once the GPU is gone or hung */
-static int gt_fetch(void *ctx, int gt, epd_rect r, uint8_t *out)
-{
-    epd_stream *s = ctx;
-    if (!s->gpu || s->gpu_dead || !s->gt_on) return -1;
-    int rr = epd_gpu_gpe_target_read(s->gpu, gt, r, out, GPU_HUNG_MS);
-    if (rr) fprintf(stderr, "epd: a GPU target could not be read (%d): white assumed there\n", rr);
-    return rr;
-}
-
-/* register the producer's layers with the gpe (gpe on, a provider set) */
-static void gt_service(epd_stream *s)
-{
-    if (!s->gt_req || !s->gpe || !s->gpu || s->gpu_dead) return;
-    s->gt_req = 0;
-    if (s->gt_on) {             /* a new provider (or none): the old one's targets become CPU copies first */
-        epd_pend_targets_cpu(&s->e);
-        epd_gpu_gpe_provider(s->gpu, NULL);
-        s->gt_on = 0;
-    }
-    s->tops =(epd_target_ops){ gt_release, gt_fetch, s };
-    epd_set_target_ops(&s->e, &s->tops);
-    s->gt_on = s->gt_pv && !epd_gpu_gpe_provider(s->gpu, s->gt_pv);
-    fprintf(stderr, "epd: GPU update targets %s\n", s->gt_on ? "on" : s->gt_pv ? "OFF (the layers did not import)" : "off");
-}
-
-/* before the gpe or the GPU goes: every pending's GPU target becomes a CPU
- * copy (fetched while the GPU still reads) and its handle is released; the
- * next gpe start registers the layers again */
-static void gt_drop(epd_stream *s)
-{
-    if (!s->gt_on) return;
-    epd_pend_targets_cpu(&s->e);
-    if (s->gpu && !s->gpu_dead) epd_gpu_gpe_provider(s->gpu, NULL);
-    s->gt_on = 0;
-    s->gt_req = s->gt_pv != NULL;
-}
-
-static void gpe_start(epd_stream *s)
-{
-    epd_job_join(&s->e);            /* (pixel ops end jobs) */
-    if (epd_gpu_gpe_open(s->gpu, &s->e)) { fprintf(stderr, "epd: no engine state on the GPU (setup failed)\n"); return; }
-    s->gpe = epd_stream_gpu == 2 ? 2 : epd_stream_gpe == 2 ? 2 : 1;
-    /* GLASSINE_GPE_ASYNC=1: deferred claims (no wait for the claim's
-     * report, collected at the next epd_schedule) */
-    const char *as = getenv("GLASSINE_GPE_ASYNC");
-    int async = as && atoi(as) > 0;
-    s->px = (epd_pixel_ops){ px_claim, px_finish, px_query, s, async ? px_submit : NULL, async ? px_collect : NULL };
-    epd_set_pixel_ops(&s->e, &s->px);
-    epd_set_defer(&s->e, async);
-    epd_gpu_gpe_drive(s->gpu, 1);
-    fprintf(stderr, "epd: engine state on the GPU%s%s\n", s->gpe == 2 ? ", checked against the CPU" : "",
-            async ? ", claims deferred" : "");
-    gt_service(s);
-}
-
-/* the CPU's arrays := the GPU's state (stream thread); 0 ok, -1 hung (abandoned) */
-static int gpe_down(epd_stream *s)
-{
-    epd_job_join(&s->e);
-    gpe_settle(s);
-    double t0 = now();
-    if (epd_gpu_finish(s->gpu, GPU_HUNG_MS)) { gpe_failed(s, -2, "a state readback"); return -1; }
-    epd_engine *e = &s->e;
-    epd_gpu_gpe_read(s->gpu, e->level, e->target, e->busy, e->op, e->dc, e->stale);
-    s->st.gpe_syncs++;
-    acc(&s->st.gpe_sync_ms_sum, &s->st.gpe_sync_ms_max, (now() - t0) * 1e3);
-    return 0;
-}
-
-/* the gpe ends, the GPU stays (drive frames from packed codes again) */
-static void gpe_off(epd_stream *s, const char *why)
-{
-    fprintf(stderr, "epd: engine state on the GPU OFF (%s): the CPU's\n", why);
-    gpe_settle(s);              /* (the deferred claim's report, while it can be read) */
-    gt_drop(s);                 /* (the targets first: the GPU still reads them) */
-    if (s->gpe == 1 && gpe_down(s)) return;     /* (hung: gpu_abandon did the rest) */
-    epd_set_defer(&s->e, 0);
-    epd_set_pixel_ops(&s->e, NULL);
-    s->gpe = 0;
-    epd_gpu_gpe_drive(s->gpu, 0);
-    s->gpu_full = 1;            /* every code packed from the arrays */
-    pthread_cond_broadcast(&s->gpe_cv);
-}
-
-/* hung with the state on it: what the panel shows is unknown. Nothing in
- * flight any more, every pixel stale and assumed white; glassine-epdd-desktop flashes the
- * whole screen (epd_stream_levels_lost) */
-static void gpe_lost(epd_stream *s)
-{
-    epd_engine *e = &s->e;
-    epd_job_join(e);
-    epd_state_reset(e);
-    epd_assume(e, 30);
-    s->levels_lost = 1;
-    fprintf(stderr, "epd: the panel's levels were on the hung GPU: assumed white, a full flash follows\n");
-}
-
-/* the stream thread, under the lock: what gpe_sync asked (UP before DOWN: a
- * writer's arrays go up before a later reader's come down) */
-static void gpe_service(epd_stream *s)
-{
-    if (!s->gpe_req) return;
-    if (s->gpe == 1 && s->gpu) {
-        if (s->gpe_req & GPE_UP) epd_gpu_gpe_upload(s->gpu, &s->e, (epd_rect){ 0, 0, EPD_W, EPD_H });
-        if ((s->gpe_req & GPE_DOWN) && s->gpe == 1) gpe_down(s);
-    }
-    s->gpe_req = 0;
-    pthread_cond_broadcast(&s->gpe_cv);
-}
 #endif
-
-/* under the lock, any thread but the stream's: the CPU's arrays current
- * (GPE_DOWN) / the GPU's state from them (GPE_UP), with the gpe on */
-static void gpe_sync(epd_stream *s, int what)
-{
-#ifdef EPD_GPU
-    if (s->gpe != 1) return;
-    s->gpe_req |= what;
-    pthread_cond_signal(&s->wake);
-    /* timed: a GPU dropped in a frame (gpu_frame runs unlocked) turns the gpe
-     * off without the lock, its broadcast may come between test and wait */
-    while (s->gpe == 1 && (s->gpe_req & what)) {
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_nsec += 100 * 1000000L;
-        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-        pthread_cond_timedwait(&s->gpe_cv, &s->mu, &ts);
-    }
-#else
-    (void)s; (void)what;
-#endif
-}
 
 #ifdef EPD_GPU
 /* ---- staggered cut steps (epd_stream_stagger) ---------------------------- */
@@ -3023,7 +2671,7 @@ static uint32_t stag_take(epd_stream *s, epd_rect r, int mode, int full, uint8_t
         return 0;
     }
     if (s->stg.state == STG_OFF) {
-        if (!s->gpu || s->gpe || s->stg.gl < 0) return 0;
+        if (!s->gpu || s->stg.gl < 0) return 0;
         /* a scroll's first cut: the engine at once (no entry's wait before the
          * first response); it arms, the next ones are held until the engine is
          * idle. An arm older than the linger is a new scroll's first cut again */
@@ -3841,7 +3489,6 @@ static void view_publish(epd_stream *s)
     v->stag_on = 0;
 #ifdef EPD_GPU
     v->stag_on = s->stg.state == STG_ON;
-    __atomic_store_n(&s->gt_ok, s->gt_on && s->stg.state == STG_OFF, __ATOMIC_RELEASE);
 #endif
     v->hz = s->mode.vrefresh ? s->mode.vrefresh : 85;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -3887,7 +3534,7 @@ static int view_frames_free(const struct eng_view *v, epd_rect r, const struct i
         if (i < v->npend) { q = v->pend[i].r; frames = v->pend[i].frames; }
         else {
             const struct inmsg *m = &in[i - v->npend];
-            if (m->kind != IN_SUBMIT && m->kind != IN_SUBMIT_GT) continue;
+            if (m->kind != IN_SUBMIT) continue;
             q = m->r;
             if (!rect_clip(&q)) continue;
             int b = EPD_MODE_BASE(m->mode), len = m->mode >> 8;
@@ -3953,26 +3600,6 @@ static uint32_t apply_msg(epd_stream *s, struct inmsg *m)
 #endif
         if (!id) id = epd_submit_target(&s->e, m->r, m->mode, m->full, m->t, m->grey, m->stride);
         break;
-    case IN_SUBMIT_GT:
-#ifdef EPD_GPU
-        if (s->gt_on && s->stg.state == STG_OFF) {
-            id = epd_submit_gt(&s->e, m->r, m->mode, m->full, m->gt, m->grey, m->stride);
-            s->st.gt_subs++;
-            if (!id) id = EPD_GT_DROPPED;   /* taken, nothing to do (the handle released by the engine) */
-        } else {
-            /* taken on a stale flag (the gpe or the layers went, a stagger run
-             * began since): the CPU copy from the submitter's grey instead, the
-             * handle back to the provider it came from */
-            uint8_t *t = epd_target_make(&m->r, m->grey, m->stride);
-            if (m->pv && m->pv->release) m->pv->release(m->pv->ctx, m->gt);
-            s->st.gt_fallback++;
-            if (t) {
-                id = stag_take(s, m->r, m->mode, m->full, t, m->grey, m->stride);
-                if (!id) id = epd_submit_target(&s->e, m->r, m->mode, m->full, t, m->grey, m->stride);
-            }
-        }
-#endif
-        break;
     case IN_CUT: epd_set_cut(&s->e, m->a); break;
     case IN_TEMP: set_temp_now(s, m->a); break;
     case IN_MATCHED: epd_set_matched(&s->e, m->a); break;
@@ -3992,10 +3619,10 @@ static uint32_t apply_msg(epd_stream *s, struct inmsg *m)
         if (m->ns > was) __atomic_store_n(&s->hold_ns, m->ns, __ATOMIC_RELEASE);
         break; }
     }
-    if (m->kind == IN_SUBMIT || m->kind == IN_SUBMIT_GT) {
+    if (m->kind == IN_SUBMIT) {
         double tgt = (now() - t0) * 1e3;
-        if (id && id != EPD_GT_DROPPED) { s->st.updates++; set_busy(s, 1); }
-        if (PF(s) && id && id != EPD_GT_DROPPED) prof_track(s, id, took_stag, m);
+        if (id) { s->st.updates++; set_busy(s, 1); }
+        if (PF(s) && id) prof_track(s, id, took_stag, m);
         s->st.sub_n++;
         acc(&s->st.sub_make_ms_sum, &s->st.sub_make_ms_max, m->make_ms);
         acc(&s->st.sub_lock_ms_sum, &s->st.sub_lock_ms_max, m->lock_ms);
@@ -4057,7 +3684,7 @@ static void inbox_put(epd_stream *s, struct inmsg *m)
     while (s->icount >= INBOX_N) { s->ifull++; pthread_cond_wait(&s->ispace, &s->imu); }
     m->lock_ms = (now() - t1) * 1e3;
     m->tapp = t1;
-    if (m->kind == IN_SUBMIT || m->kind == IN_SUBMIT_GT) {
+    if (m->kind == IN_SUBMIT) {
         s->in_make = m->make_ms; s->in_lock = m->lock_ms;
         m->id = s->sub_id++;
         if (!s->sub_id) s->sub_id = 1;
@@ -4128,10 +3755,8 @@ static void *thread(void *arg)
         band_switches(s);
         inbox_drain(s);         /* the submits since: into the engine before anything looks at it */
 #ifdef EPD_GPU
-        gpe_service(s);
         if (s->gpu_lost && !ready && !pending) gpu_revive(s);
-        gt_service(s);
-        if (s->stg.arm && (!s->gpu || s->gpe || s->stg.gl < 0 || !epd_stream_stagger || s->quit)) stag_hold_flush(s);
+        if (s->stg.arm && (!s->gpu || s->stg.gl < 0 || !epd_stream_stagger || s->quit)) stag_hold_flush(s);
         if (!s->stg.gl && s->gpu && epd_stream_stagger && !s->e.nrun && !s->e.npend) stag_open(s);   /* (before any run) */
         if (s->e.nrun || s->e.npend || s->stg.state != STG_OFF) s->stg.warm = 0;
         else if (epd_stream_stag_warm && !s->stg.warm && s->stg.gl > 0 && s->stg.lanes && !s->stg.nhr && s->e.pk) stag_warm(s);
@@ -4262,7 +3887,7 @@ static void *thread(void *arg)
             if (raw) { if (!more) { s->raw_fn = NULL; s->raw_on = 0; } }
             else {
 #ifdef EPD_GPU
-            if (s->gpu && !s->gpe) epd_gpu_finishing(s->gpu, &s->e);   /* nothing packed: epd-gpu.c */
+            if (s->gpu) epd_gpu_finishing(s->gpu, &s->e);   /* nothing packed: epd-gpu.c */
 #endif
             epd_advance(&s->e, NULL, NULL);     /* this frame goes out exactly once */
             }
@@ -4433,19 +4058,11 @@ static void *thread(void *arg)
         pthread_mutex_lock(&s->mu);
     }
 #ifdef EPD_GPU
-    if (s->gpe) {               /* the state stays the CPU's (save_levels after close) */
-        gt_drop(s);
-        if (s->gpe == 1) gpe_down(s);
-        epd_set_pixel_ops(&s->e, NULL);
-        s->gpe = 0;
-        pthread_cond_broadcast(&s->gpe_cv);
-    }
     if (s->stg.state != STG_OFF && s->gpu) stag_exit(s);    /* (quit drains it first: stag_advance) */
     epd_stag_free(&s->stg.S);
     free(s->stg.hold);
     if (s->gpu) { epd_gpu_close(s->gpu); s->gpu = NULL; }
     free(s->gpu_words); s->gpu_words = NULL;
-    free(s->gpe_chk); s->gpe_chk = NULL;
 #endif
     pthread_mutex_unlock(&s->mu);
     return NULL;
@@ -4505,7 +4122,6 @@ epd_stream *epd_stream_open(const char *wbf_path, int celsius, int hv)
     pthread_cond_init(&s->wake, NULL);
     pthread_cond_init(&s->idle, NULL);
 #ifdef EPD_GPU
-    pthread_cond_init(&s->gpe_cv, NULL);
 #endif
     pthread_mutex_init(&s->imu, NULL);
     pthread_cond_init(&s->ispace, NULL);
@@ -4568,53 +4184,6 @@ uint32_t epd_stream_submit(epd_stream *s, epd_rect r, int mode, int full, const 
     return id;
 }
 
-void epd_stream_set_gt(epd_stream *s, const epd_gt_provider *pv)
-{
-    pthread_mutex_lock(&s->mu);
-#ifdef EPD_GPU
-    s->gt_pv = pv;
-    s->gt_req = 1;
-    pthread_cond_signal(&s->wake);
-#else
-    (void)pv;
-#endif
-    pthread_mutex_unlock(&s->mu);
-}
-
-uint32_t epd_stream_submit_gt(epd_stream *s, epd_rect r, int mode, int full, int gt, const uint8_t *grey, int stride)
-{
-#ifdef EPD_GPU
-    struct inmsg m = { .kind = IN_SUBMIT_GT, .r = r, .mode = mode, .full = full, .gt = gt, .grey = grey, .stride = stride };
-    memcpy(m.org, origin_tl, sizeof m.org);
-    m.tapp = now();
-    if (epd_stream_inbox) {
-        /* taken on the published flag (the drive thread's last view): a change
-         * since makes apply_msg fall back to the CPU copy itself */
-        if (!__atomic_load_n(&s->gt_ok, __ATOMIC_ACQUIRE)) return 0;      /* refused: still the caller's */
-        m.pv = __atomic_load_n(&s->gt_pv, __ATOMIC_ACQUIRE);
-        inbox_put(s, &m);
-        return m.id;
-    }
-    double t1 = now();
-    pthread_mutex_lock(&s->mu);
-    if (s->gt_on && s->stg.state == STG_OFF) {
-        m.lock_ms = (now() - t1) * 1e3;
-        pthread_mutex_lock(&s->imu);
-        s->in_make = 0; s->in_lock = m.lock_ms;
-        pthread_mutex_unlock(&s->imu);
-        uint32_t id = apply_msg(s, &m);
-        pthread_cond_signal(&s->wake);
-        pthread_mutex_unlock(&s->mu);
-        return id;
-    }
-    pthread_mutex_unlock(&s->mu);
-#else
-    (void)s; (void)r; (void)mode; (void)full; (void)grey; (void)stride;
-#endif
-    (void)gt;                   /* refused: still the caller's */
-    return 0;
-}
-
 void epd_stream_last_submit(epd_stream *s, double *make_ms, double *lock_ms, double *tgt_ms)
 {
     pthread_mutex_lock(&s->imu);
@@ -4638,7 +4207,6 @@ void epd_stream_s4(epd_stream *s, char *b, size_t n)
 void epd_stream_dc(epd_stream *s, int limit, int *max_abs, long *over)
 {
     pthread_mutex_lock(&s->mu);
-    gpe_sync(s, GPE_DOWN);
     pk_quiet(s);
     epd_dc_stats(&s->e, limit, max_abs, over);
     pthread_mutex_unlock(&s->mu);
@@ -4647,7 +4215,6 @@ void epd_stream_dc(epd_stream *s, int limit, int *max_abs, long *over)
 void epd_stream_dc_map(epd_stream *s, int16_t *dc, uint8_t *level, uint8_t *op, int *r)
 {
     pthread_mutex_lock(&s->mu);
-    gpe_sync(s, GPE_DOWN);
     pk_quiet(s);
     epd_state_get(&s->e, level, NULL, NULL, op, dc, NULL);
     if (r) *r = s->e.op_r;
@@ -4683,7 +4250,6 @@ unsigned long long epd_stream_healed(epd_stream *s)
 void epd_stream_shortfall(epd_stream *s, int limit, double *mean, long *over)
 {
     pthread_mutex_lock(&s->mu);
-    gpe_sync(s, GPE_DOWN);
     epd_op_stats(&s->e, limit, mean, over);
     pthread_mutex_unlock(&s->mu);
 }
@@ -4758,9 +4324,7 @@ void epd_stream_assume(epd_stream *s, int level5)
     pthread_mutex_lock(&s->mu);
     while (s->busy || inbox_pending(s)) pthread_cond_wait(&s->idle, &s->mu);
     epd_job_join(&s->e);            /* (none out when idle; belt and braces) */
-    gpe_sync(s, GPE_DOWN);
     epd_assume(&s->e, level5);
-    gpe_sync(s, GPE_UP);
 #ifdef EPD_GPU
     s->gpu_full = 1;
 #endif
@@ -4833,7 +4397,6 @@ int epd_stream_save_levels(epd_stream *s, const char *path)
     int f = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (f < 0) return -1;
     pthread_mutex_lock(&s->mu);
-    gpe_sync(s, GPE_DOWN);
     pk_quiet(s);
     static uint8_t lv[EPD_NPX];
     epd_state_get(&s->e, lv, NULL, NULL, NULL, NULL, NULL);
@@ -4853,10 +4416,8 @@ int epd_stream_load_levels(epd_stream *s, const char *path)
     epd_stream_wait_idle(s);
     pthread_mutex_lock(&s->mu);
     epd_job_join(&s->e);
-    gpe_sync(s, GPE_DOWN);
     for (size_t i = 0; i < sizeof b; i++) b[i] &= 31;
     epd_state_set(&s->e, b, NULL, NULL, NULL, NULL, NULL);
-    gpe_sync(s, GPE_UP);
 #ifdef EPD_GPU
     s->gpu_full = 1;
 #endif
@@ -4916,7 +4477,6 @@ void epd_stream_stats(epd_stream *s, epd_stats *o)
     o->merged = s->e.merged; o->superseded = s->e.superseded;
     o->wait_order = s->e.wait_order; o->wait_pixel = s->e.wait_pixel; o->wait_slot = s->e.wait_slot;
     o->nrun_max = s->e.nrun_max; o->npend_max = s->e.npend_max;
-    o->gpe_deferred = s->e.deferred; o->gpe_settle_waits = s->e.settle_waits;
     pthread_mutex_unlock(&s->mu);
 }
 
@@ -4929,7 +4489,6 @@ void epd_stream_stats_reset(epd_stream *s)
     pthread_mutex_unlock(&s->imu);
     s->e.merged = s->e.superseded = s->e.wait_order = s->e.wait_pixel = s->e.wait_slot = 0;
     s->e.nrun_max = s->e.npend_max = 0;
-    s->e.deferred = s->e.settle_waits = 0;
     pthread_mutex_unlock(&s->mu);
 }
 
@@ -4989,7 +4548,6 @@ void epd_stream_close(epd_stream *s)
     for (int i = 0; i < s->icount; i++) {          /* (submitted after the close began: dropped) */
         struct inmsg *m = &s->in[(s->ihead + i) % INBOX_N];
         if (m->kind == IN_SUBMIT) epd_target_free(m->t);
-        if (m->kind == IN_SUBMIT_GT && m->pv && m->pv->release) m->pv->release(m->pv->ctx, m->gt);
     }
     free(s->in);
     free(s->view);
