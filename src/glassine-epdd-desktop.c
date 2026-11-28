@@ -93,29 +93,20 @@
  * after the read (one frame in flight, the apps at the
  * panel's pace)
  * ahead_ms=N ahead: at most one early DONE per N ms (default 23: <= 43.5 app frames/s, the A2/2 stagger shows a step every 2nd 85 Hz frame = 42.5/s; was 30)
- * ingest=gpu|cpu|check sway on the GPU (GLES, dma-bufs; ): its frames
- * turned into grey by a shader (epd-ingest.c, default gpu) /
- * by the CPU through the buffer's mapping
- * epd_ingest_frame_cpu, the GPU path's bytes, no ring job;
- * the rate depends on the exporter's caching -- msm GBM
- * buffers map write-combined: main_prof ing_read tells) /
- * both, the CPU result used and every
- * difference counted ("stats": ingest). pixman sway (shm)
- * is always the CPU way
- * ingest_kernel=row|tile|scalar ingest=cpu's convert : row =
+ * ingest_kernel=row|tile|scalar the dma-buf ingest's convert: row =
  * today's (default; the WC-safe one), tile = R8 rows with
  * the LUT in registers / XRGB in 64 x 64 tiles + a NEON
  * transpose (for sway-heap's cached buffers), scalar = the
  * tile loop in plain C (the A/B). The same bytes. Also
  * GLASSINE_INGEST_KERNEL; live
- * ingest_bands=N ingest=cpu frames of >= 0.3 Mpx in N parts (1..4; default
+ * ingest_bands=N dma-buf frames of >= 0.3 Mpx in N parts (1..4; default
  * 1) on the ingest's own pool (GLASSINE_INGEST_CPUS, default
  * 1-4); also GLASSINE_INGEST_BANDS; live
- * ingest_sync=off|on|N ingest=cpu's DMA_BUF_IOCTL_SYNC on a helper pinned to
+ * ingest_sync=off|on|N the ingest's DMA_BUF_IOCTL_SYNC on a helper pinned to
  * CPU N (on = 0, a Silver core): START waited for, END
  * not (default off; also GLASSINE_INGEST_SYNC; the helper keeps
  * its first CPU). "stats" prints the three when one is on
- * ingest_partial=on|off ingest=cpu with a switch on: the syncs cover
+ * ingest_partial=on|off with an ingest switch on: the syncs cover
  * only the bytes read (DMA_BUF_IOCTL_SYNC_PARTIAL, GlassineOS
  * linux 9fbb3532981d; a kernel without it: the whole buffer,
  * as off). Default on; also GLASSINE_INGEST_PARTIAL; live
@@ -566,9 +557,8 @@ static epd_stream *eng;
 static int64_t eng_temp_ms;
 static int temp_override = -100;     /* "temp=N": waveform temperature in C; -100 = the adapter's */
 static epd_adapter adapter;             /* /etc/glassine/epd.conf (epd-adapter.h), read at start */
-static int ingest_mode = 1;         /* ingest=cpu|gpu|check (0/1/2), see wl_dma_frame */
 static int ingest_wait = 1;         /* ingwait=on|off: wait for the buffer's producer on the CPU first (the split) */
-static int ingest_view = 1;         /* ingest_view=on|off: read sway's tagged R8 frames in place (ingest=cpu; no copy) */
+static int ingest_view = 1;         /* ingest_view=on|off: read sway's tagged R8 frames in place (no copy) */
 static void wl_view_off(void);
 static void dz_prep_drop(void);
 static int wl_lazy = 1;             /* lazy=on|off: convert a frame only when it is read (epd_wl_set_damage) */
@@ -673,8 +663,8 @@ static void main_sched_apply(void)
  * unless named otherwise; the ingest ones = every frame ingested since the
  * last burst, at dispatch or in the burst's snap when lazy):
  * snap the reads (sway: epd_wl_flush, so the lazy ingest is in here)
- * ing_wait poll on the dma-buf's write fence (ingest=cpu: + SYNC START) ing_gpu the ingest's draw + fence (cpu: 0)
- * ing_read its copy out (memcpy from the cached target / glReadPixels; cpu: the convert from the mapping)
+ * ing_wait poll on the dma-buf's write fence + SYNC START
+ * ing_read the convert from the mapping
  * ing_n frames ingested (count) conv the CPU convert of shm frames (wl_rect / wl_grey)
  * scan scan shift measure_shift (the motion estimate)
  * policy pol_step + the profile lookup + pol_burst dizzy dz_prep (dizzy's dots before the lock)
@@ -688,9 +678,9 @@ static void main_sched_apply(void)
 #include "epd-prof.h"
 enum { MT_RUN, MT_STILL, MT_N };
 static const char *const mt_name[MT_N] = { "burst-run", "burst-still" };
-enum { MF_SNAP, MF_ING_WAIT, MF_ING_GPU, MF_ING_READ, MF_ING_N, MF_CONV, MF_SCAN, MF_SHIFT, MF_POLICY, MF_DIZZY,
+enum { MF_SNAP, MF_ING_WAIT, MF_ING_READ, MF_ING_N, MF_CONV, MF_SCAN, MF_SHIFT, MF_POLICY, MF_DIZZY,
        MF_COMMIT, MF_SEND, MF_TARGET, MF_APPEND, MF_SUBS, MF_TOTAL, MF_N };
-static const char *const mf_name[MF_N] = { "snap", "ing_wait", "ing_gpu", "ing_read", "ing_n", "conv", "scan", "shift",
+static const char *const mf_name[MF_N] = { "snap", "ing_wait", "ing_read", "ing_n", "conv", "scan", "shift",
                                            "policy", "dizzy", "commit", "send", "target", "append", "subs", "total" };
 static int main_prof;                   /* main_prof=on|off */
 static epd_prof *mprof;                 /* (allocated at the first on) */
@@ -855,7 +845,7 @@ static void upd_parse(const char *cmd)
  * eink.conf "@" line, a control line) is ignored, with one log line each */
 static void removed_knobs(const char *cmd)
 {
-    static const char *const gone[] = { "gpe=", "gtarget=" };
+    static const char *const gone[] = { "gpe=", "gtarget=", "ingest=gpu", "ingest=check" };
     for (size_t i = 0; i < sizeof gone / sizeof *gone; i++)
         for (const char *v = cmd; (v = strstr(v, gone[i])); v++)
             if (v == cmd || !(isalnum((unsigned char)v[-1]) || v[-1] == '_'))
@@ -886,9 +876,6 @@ static void apply_cmd(const char *cmd)
     if (strstr(cmd, "ink=apps")) ink_mode = 1;
     if (strstr(cmd, "ink_halo=on")) ink_halo_set(1);
     if (strstr(cmd, "ink_halo=off")) ink_halo_set(0);
-    if (strstr(cmd, "ingest=cpu")) ingest_mode = 0;
-    if (strstr(cmd, "ingest=gpu")) ingest_mode = 1;
-    if (strstr(cmd, "ingest=check")) ingest_mode = 2;
     if (strstr(cmd, "ingest_view=on")) ingest_view = 1;
     if (strstr(cmd, "ingest_view=off")) { ingest_view = 0; wl_view_off(); }
     if (strstr(cmd, "ingwait=on")) ingest_wait = 1;
@@ -1637,7 +1624,6 @@ static void wl_grey(void *ctx, const uint8_t *g, int stride, int x, int y, int w
     double t0 = tsec();
     grey_lut_rect(wlsrc, g, stride, x, y, w, h);
     int px = y, py = PW - x - w, pw = h, ph = w;        /* the portrait rect */
-    if (ing) epd_ingest_stale(ing, (epd_ingest_rect){ px, py, pw, ph });
     if (!wl_lazy) list_add(&wl_dmg, (box){ px, py, px + pw, py + ph });
     double dt = tsec() - t0;
     MADD(MF_CONV, dt * 1e3);
@@ -1652,7 +1638,6 @@ static void wl_rect(void *ctx, const uint32_t *px, int stride, int x, int y, int
     wl_own();
     double t0 = tsec();
     grey_rect(wlsrc, px, stride, x, y, w, h);
-    if (ing) epd_ingest_stale(ing, (epd_ingest_rect){ x, y, w, h });     /* (the mirror's commits: not the ingest's grey) */
     if (!wl_lazy) list_add(&wl_dmg, (box){ x, y, x + w, y + h });   /* lazy: wl_damage had it */
     double dt = tsec() - t0;
     MADD(MF_CONV, dt * 1e3);
@@ -1665,14 +1650,12 @@ static void wl_rect(void *ctx, const uint32_t *px, int stride, int x, int y, int
  * first dma-buf; one that fails to open (or a dead GPU) leaves the CPU way */
 static epd_ingest *ing;
 static int ing_failed;
-static uint8_t *ing_chk;            /* ingest=check: the CPU's grey */
-static struct { unsigned long n, chk, bad; unsigned long long px, badpx; double s, max; } tmg;
-/* where a GPU ingest's time goes, per app (the "ingest" ms were
- * mostly the wait for the app's + sway's GPU work, not our shader):
+static struct { unsigned long n; unsigned long long px; double s, max; } tmg;
+/* where a dma-buf ingest's time goes, per app (the "ingest" ms were
+ * mostly the wait for the app's + sway's GPU work):
  * wait poll(POLLIN) on the dma-buf until its write fences signalled (the
- * app's frame, then sway's composite into this buffer; ingwait=on)
- * gpu our draw calls until their fence (+ the ring's queue ahead of them)
- * read glReadPixels
+ * app's frame, then sway's composite into this buffer; ingwait=on) + SYNC START
+ * read the convert
  * the app: the one whose window has most of the frame's damage ("-": none) */
 /* the visible windows (glassine-swayd's "app" hints, portrait), see hint_cmd */
 #define MAXWL 32
@@ -1687,7 +1670,7 @@ static struct ingapp {
     char cls[48];
     unsigned long n, slow;              /* slow: frames > 20 ms in all */
     unsigned long long px;
-    double wait, gpu, read, wmax, gmax, rmax;
+    double wait, read, wmax, rmax;
 } tmapp[INGAPPS];
 
 static struct ingapp *ingapp_of(const epd_wl_rect *r, int n)
@@ -1718,8 +1701,8 @@ static void ingapp_stats(void)
         struct ingapp *a = &tmapp[i];
         double n = a->n ? a->n : 1;
         fprintf(stderr, "glassine-epdd-desktop: ingest %s: %lu frames (%lu > 20 ms), %.0f kpx avg; wait %.1f ms avg (max %.1f), "
-                "gpu %.1f (max %.1f), read %.1f (max %.1f)\n", a->cls, a->n, a->slow, a->px / n / 1e3,
-                a->wait * 1e3 / n, a->wmax * 1e3, a->gpu * 1e3 / n, a->gmax * 1e3, a->read * 1e3 / n, a->rmax * 1e3);
+                "read %.1f (max %.1f)\n", a->cls, a->n, a->slow, a->px / n / 1e3,
+                a->wait * 1e3 / n, a->wmax * 1e3, a->read * 1e3 / n, a->rmax * 1e3);
     }
     memset(tmapp, 0, sizeof tmapp);
 }
@@ -1755,36 +1738,22 @@ static void wl_dma_drop(void *ctx, epd_wl_dmabuf *b)
     if (ing) epd_ingest_drop(ing, b->handle);
 }
 
-static void chk_rect(void *ctx, const uint32_t *px, int stride, int x, int y, int w, int h)
-{
-    (void)ctx;
-    grey_rect(ing_chk, px, stride, x, y, w, h);
-}
-
-static void chk_grey(void *ctx, const uint8_t *g, int stride, int x, int y, int w, int h)
-{
-    (void)ctx;
-    grey_lut_rect(ing_chk, g, stride, x, y, w, h);
-}
-
-/* the GPU into wlsrc, or (ingest=cpu,) the ingest's
- * mapping of the buffer by the CPU: the same bytes, no job on the GPU's one
- * ring (its draw + fence were ing_gpu ~9 ms an update in front of the drive
- * passes); that works with a dead ingest context too. -1: epd-wl's CPU way
- * (no ingest, or it failed) */
+/* a dma-buf frame into wlsrc through the ingest's mapping of the buffer
+ * (the CPU; works with a dead ingest context too), or (ingest_view) read in
+ * place. -1: epd-wl's CPU way (no ingest, or it failed) */
 static int wl_dma_frame(void *ctx, epd_wl_dmabuf *b, const epd_wl_rect *r, int n)
 {
     (void)ctx;
-    if (ing && ingest_mode && epd_ingest_dead(ing)) {   /* a slow GPU frame, not a hang: back after a while */
+    if (!ing) return -1;
+    if (epd_ingest_dead(ing)) {         /* its GPU (the dizzy) slow, not hung: back after a while */
         static double next, gap = 2;
         double tn = tsec();
         if (tn >= next) {
             next = tn + gap;
             gap = gap < 30 ? gap * 2 : 60;
-            if (epd_ingest_revive(ing)) fprintf(stderr, "glassine-epdd-desktop: ingest on the GPU again (its timed-out frame finished)\n");
+            if (epd_ingest_revive(ing)) fprintf(stderr, "glassine-epdd-desktop: the ingest's GPU context back (its timed-out job finished)\n");
         }
     }
-    if (!ing || (ingest_mode && epd_ingest_dead(ing))) return -1;
     if (ing_lut8 != r8_lut()) ingest_lut();         /* (a new sway announced another formula) */
     double t0 = tsec();
     if (ingest_wait && b->fd >= 0) {    /* the producer's write fences (implicit sync) */
@@ -1798,27 +1767,25 @@ static int wl_dma_frame(void *ctx, epd_wl_dmabuf *b, const epd_wl_rect *r, int n
      * buffer becomes the frame (wl_base), its DONE waits for the next one
      * (epd-wl's keep, answered NEXT now) */
     int kept = 0;
-    if (!ingest_mode && ingest_view && epd_wl_prelut(wl) && b->format == 0x20203852u &&
+    if (ingest_view && epd_wl_prelut(wl) && b->format == 0x20203852u &&
         (epd_wl_caps(wl) & GLASSINE_EPD_CAP_NEXT)) {
         const uint8_t *m;
         int st;
         if (epd_ingest_view(ing, b->handle, 1, &m, &st, &it) == 0) {
             if (wl_vh >= 0 && wl_vh != b->handle) epd_ingest_view(ing, wl_vh, 0, NULL, NULL, NULL);
             wl_vh = b->handle; wl_base = m; wl_st = st;
-            for (int k = 0; k < n; k++) epd_ingest_stale(ing, (epd_ingest_rect){ r[k].x, r[k].y, r[k].w, r[k].h });
             tmv.n++; tmv.sync += it.sync;
             kept = 1;
         }
     }
     if (!kept) {
         wl_own();
-        if ((ingest_mode ? epd_ingest_frame_t(ing, b->handle, (const epd_ingest_rect *)r, n, wlsrc, 500, &it)
-                         : epd_ingest_frame_cpu(ing, b->handle, (const epd_ingest_rect *)r, n, wlsrc, &it)) < 0) return -1;
+        if (epd_ingest_frame_cpu(ing, b->handle, (const epd_ingest_rect *)r, n, wlsrc, &it) < 0) return -1;
     }
     double dt = tsec() - t0;
-    tw += it.sync;                      /* (cpu: the START ioctl's wait is the producer's fence, as the poll) */
+    tw += it.sync;                      /* (the START ioctl's wait is the producer's fence, as the poll) */
     if (MP_ON) {
-        mcur[MF_ING_WAIT] += (float)(tw * 1e3); mcur[MF_ING_GPU] += (float)(it.gpu * 1e3);
+        mcur[MF_ING_WAIT] += (float)(tw * 1e3);
         mcur[MF_ING_READ] += (float)(it.read * 1e3); mcur[MF_ING_N] += 1;
     }
     mo_fence_t = t0 + tw;
@@ -1832,33 +1799,11 @@ static int wl_dma_frame(void *ctx, epd_wl_dmabuf *b, const epd_wl_rect *r, int n
     }
     tmg.px += fpx;
     struct ingapp *a = ingapp_of(r, n);
-    a->n++; a->px += fpx; a->wait += tw; a->gpu += it.gpu; a->read += it.read;
+    a->n++; a->px += fpx; a->wait += tw; a->read += it.read;
     if (tw > a->wmax) a->wmax = tw;
-    if (it.gpu > a->gmax) a->gmax = it.gpu;
     if (it.read > a->rmax) a->rmax = it.read;
     if (dt > 0.020) a->slow++;
-    vlog("ingest %s: wait %.1f gpu %.1f read %.1f ms, %d rects %llu kpx\n", a->cls, tw * 1e3, it.gpu * 1e3,
-         it.read * 1e3, n, fpx / 1000);
-    if (ingest_mode == 2 && (ing_chk || (ing_chk = malloc((size_t)PW * PH)))) {
-        /* the CPU's grey of the same rects; where they differ the CPU's wins */
-        if (epd_wl_cpu_rects(wl, b, r, n, chk_rect, chk_grey, NULL) == 0) {
-            tmg.chk++;
-            unsigned long long bad = 0;
-            for (int k = 0; k < n; k++) {
-                /* the GPU widened the columns to whole texels: compare what the CPU wrote */
-                int c0 = PW - (r[k].y + r[k].h), c1 = PW - r[k].y;
-                for (int row = r[k].x; row < r[k].x + r[k].w; row++) {
-                    uint8_t *g = wlsrc + (size_t)row * PW, *cp = ing_chk + (size_t)row * PW;
-                    for (int col = c0; col < c1; col++) if (g[col] != cp[col]) { bad++; g[col] = cp[col]; }
-                }
-            }
-            if (bad) {
-                for (int k = 0; k < n; k++) epd_ingest_stale(ing, (epd_ingest_rect){ r[k].x, r[k].y, r[k].w, r[k].h });
-                if (tmg.bad < 5) fprintf(stderr, "glassine-epdd-desktop: ingest check: %llu px differ in a frame of %d rects\n", bad, n);
-                tmg.bad++; tmg.badpx += bad;
-            }
-        }
-    }
+    vlog("ingest %s: wait %.1f read %.1f ms, %d rects %llu kpx\n", a->cls, tw * 1e3, it.read * 1e3, n, fpx / 1000);
     return kept;
 }
 
@@ -1932,12 +1877,6 @@ static void snap_wl(frame *f)
     epd_wl_flush(wl);                   /* the newest frame's pixels, if not yet (lazy) */
     f->g = (uint8_t *)wl_base + (size_t)f->b.x0 * wl_st + f->bx0;     /* (read-only when read in place) */
     f->s = wl_st;
-}
-
-/* 1: f is a view of sway's frame (snap_wl), wlsrc or the buffer read in place */
-static int wl_is_view(const frame *f)
-{
-    return wl_base && f->s == wl_st && f->g == wl_base + (size_t)f->b.x0 * wl_st + f->bx0;
 }
 
 static frame snap(Display *dpy, Window root, box b, int use_fb)
@@ -2102,7 +2041,7 @@ static void dither_table(void)
     for (int r = 0; r < 64; r++)
         for (int c = 0; c < PW; c++) dith_row[r][c] = dith[r][c & 63];
 }
-static struct { unsigned long n, serial, gpu, gview; double ms, max, lk; unsigned long long px; } dzs;  /* (stats; lk: the part under buf_mu; gpu: dots made there, gview: of those, from the ingest's own texture) */
+static struct { unsigned long n, serial, gpu; double ms, max, lk; unsigned long long px; } dzs;  /* (stats; lk: the part under buf_mu; gpu: dots made there) */
 
 /* write the frame into shadow + ebuf; C_BW leaves grey targets (visibly changed
  * ones) at their old value. Returns how many were left. (The stock kernel's
@@ -2318,7 +2257,7 @@ static int dz_bands(uint8_t *t, const uint8_t *g, int gs, int w, int h, int x0, 
  * buf_mu, and dizzy takes ~10-50 ms): DZ_PREP frames, by their pixels and
  * place; commit_dizzy takes them, or makes them itself */
 #define DZ_PREP 8
-static struct { const uint8_t *g; box b; int bx0, w, serial, gpu, gview; uint8_t *lv; size_t cap; double ms; } dzp[DZ_PREP];
+static struct { const uint8_t *g; box b; int bx0, w, serial, gpu; uint8_t *lv; size_t cap; double ms; } dzp[DZ_PREP];
 
 /* dizzy_reuse=on (default off, for a feel check): a
  * scroll's dots move with the content. dz_pg / dz_pd: the greys and the
@@ -2455,14 +2394,11 @@ static int dz_make(const frame *f, int k, int locked)
     int serial = !cm_motion && dizzy_still_serial, rntx = 0;
     dzp[k].g = NULL;
     const uint8_t *ru = dz_take(f, dzp[k].lv, locked, &rntx);
-    dzp[k].gpu = dzp[k].gview = 0;
+    dzp[k].gpu = 0;
     if (dizzy_gpu && !serial && !ru && ing && ing_main()) {     /* (the GPU's: the rect whole, no bands) */
         if (!dzj.started) dz_bands(dzp[k].lv, f->g, f->s, 0, 0, 0, 0, 0, NULL, 0);   /* (dz_lv, once) */
-        /* a wlsrc frame (sway: the greys are the ingest's own output, as commit_gpu tells them) needs no upload */
-        int view = wl_is_view(f);
         epd_ingest_dizzy_form(ing, dizzy_form_layered ? EPD_GDZ_LAYERED : EPD_GDZ_BLOCK);
-        dzp[k].gpu = epd_ingest_dizzy_v(ing, f->g, f->s, f->bx0, f->b.x0, w, rows, dz_lv, dzp[k].lv, w, 500, view) == 0;
-        dzp[k].gview = dzp[k].gpu && epd_ingest_dizzy_src(ing);
+        dzp[k].gpu = epd_ingest_dizzy(ing, f->g, f->s, f->bx0, f->b.x0, w, rows, dz_lv, dzp[k].lv, w, 500) == 0;
     }
     if (!dzp[k].gpu && dz_bands(dzp[k].lv, f->g, f->s, w, rows, f->bx0, f->b.x0, serial, ru, rntx) < 0) return -1;
     dzp[k].g = f->g; dzp[k].b = f->b; dzp[k].bx0 = f->bx0; dzp[k].w = w; dzp[k].serial = serial;
@@ -2500,7 +2436,7 @@ static int commit_dizzy(const frame *f, int all)
         }
     }
     double lk = (tsec() - t0) * 1e3, ms = ms0 + lk;
-    dzs.n++; dzs.serial += serial; dzs.gpu += dzp[k].gpu; dzs.gview += dzp[k].gview; dzs.ms += ms; dzs.lk += lk; dzs.px += n;
+    dzs.n++; dzs.serial += serial; dzs.gpu += dzp[k].gpu; dzs.ms += ms; dzs.lk += lk; dzs.px += n;
     if (ms > dzs.max) dzs.max = ms;
     return 0;
 }
@@ -5327,8 +5263,8 @@ int main(int argc, char **argv)
                             epd_stream_jit_size ? "on" : "off", JL(0), JL(1), JL(2), JL(3));
 #undef JL
                 if (dzs.n)
-                    fprintf(stderr, "glassine-epdd-desktop: dizzy: %lu commits (%lu serial, %lu on the GPU, %lu of those without an upload) avg %.2f max %.2f ms (under buf_mu avg %.2f), %.1f Mpx/s; reuse %s: %lu of %lu tiles (%lu shifted)\n",
-                            dzs.n, dzs.serial, dzs.gpu, dzs.gview, dzs.ms / dzs.n, dzs.max, dzs.lk / dzs.n, dzs.ms > 0 ? dzs.px / dzs.ms / 1e3 : 0,
+                    fprintf(stderr, "glassine-epdd-desktop: dizzy: %lu commits (%lu serial, %lu on the GPU) avg %.2f max %.2f ms (under buf_mu avg %.2f), %.1f Mpx/s; reuse %s: %lu of %lu tiles (%lu shifted)\n",
+                            dzs.n, dzs.serial, dzs.gpu, dzs.ms / dzs.n, dzs.max, dzs.lk / dzs.n, dzs.ms > 0 ? dzs.px / dzs.ms / 1e3 : 0,
                             dz_reuse ? "on" : "off", dzr.reused, dzr.tiles, dzr.shifted);
                 memset(&dzs, 0, sizeof dzs);
                 memset(&dzr, 0, sizeof dzr);
@@ -5513,12 +5449,10 @@ int main(int argc, char **argv)
                 unsigned long dg, dc;
                 epd_wl_dmabuf_stats(wl, &dg, &dc);
                 if (dg || dc || ing || ing_failed)
-                    fprintf(stderr, "glassine-epdd-desktop: ingest=%s on %s: dma-buf frames %lu %s (%.1f ms avg, max %.2f, %.2f ns/px), "
-                            "%lu the CPU way; checked %lu, %lu differed (%llu px)\n",
-                            ingest_mode == 2 ? "check" : ingest_mode ? "gpu" : "cpu",
+                    fprintf(stderr, "glassine-epdd-desktop: ingest (%s): dma-buf frames %lu mapped (%.1f ms avg, max %.2f, %.2f ns/px), "
+                            "%lu the CPU way\n",
                             ing ? (epd_ingest_dead(ing) ? "a dead GPU" : epd_ingest_renderer(ing)) : "no GPU",
-                            dg, ingest_mode ? "on the GPU" : "mapped", tmg.n ? tmg.s * 1e3 / tmg.n : 0, tmg.max * 1e3, tmg.px ? tmg.s * 1e9 / tmg.px : 0,
-                            dc, tmg.chk, tmg.bad, tmg.badpx);
+                            dg, tmg.n ? tmg.s * 1e3 / tmg.n : 0, tmg.max * 1e3, tmg.px ? tmg.s * 1e9 / tmg.px : 0, dc);
                 memset(&tmg, 0, sizeof tmg);
                 if (ing) {                      /* totals since start (silent with all three off) */
                     int ik, ib, is;

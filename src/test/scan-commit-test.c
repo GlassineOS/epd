@@ -100,20 +100,16 @@ static uint8_t *dz_pg, *dz_pd;
 static int dizzy_still_serial;          /* glassine-epdd-desktop's dizzy_still= */
 /* (glassine-epdd-desktop's GPU dizzy: no ingest here, so the CPU bands as before) */
 static int dizzy_gpu, dizzy_form_layered;
-static uint8_t *wlsrc;                  /* (glassine-epdd-desktop's view of sway's frame: none here) */
 static void *ing;
 static int ing_main(void) { return 0; }
 enum { EPD_GDZ_BLOCK, EPD_GDZ_LAYERED };
 static int epd_ingest_dizzy_form(void *g, int form) { (void)g; return form; }
-static int epd_ingest_dizzy_src(const void *g) { (void)g; return 0; }
-static int epd_ingest_dizzy_v(void *g, const uint8_t *gr, int gs, int x0, int y0, int w, int h, const uint8_t *lv, uint8_t *out, int os, int ms, int view)
+static int epd_ingest_dizzy(void *g, const uint8_t *gr, int gs, int x0, int y0, int w, int h, const uint8_t *lv, uint8_t *out, int os, int ms)
 {
-    (void)g; (void)gr; (void)gs; (void)x0; (void)y0; (void)w; (void)h; (void)lv; (void)out; (void)os; (void)ms; (void)view;
+    (void)g; (void)gr; (void)gs; (void)x0; (void)y0; (void)w; (void)h; (void)lv; (void)out; (void)os; (void)ms;
     return -1;
 }
 static double tsec(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
-/* glassine-epdd-desktop's wl_is_view: a frame that reads sway's frame (here: wlsrc, rows PW apart) */
-#define wl_is_view(f) (wlsrc && (f)->s == PW && (f)->g == wlsrc + (size_t)(f)->b.x0 * PW + (f)->bx0)
 static int upd_acct;                    /* (epd-upd.h's: the extract's commit_census reads it; off) */
 #include LIVE
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }

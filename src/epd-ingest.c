@@ -84,25 +84,11 @@ struct epd_ingest {
 #define F(t, n) t n;
     GL_FNS
 #undef F
-    PFNGLEGLIMAGETARGETTEXTURE2DOESPROC glEGLImageTargetTexture2DOES;
-    PFNEGLCREATEIMAGEKHRPROC eglCreateImageKHR;
-    PFNEGLDESTROYIMAGEKHRPROC eglDestroyImageKHR;
-    int mods;                           /* EGL_EXT_image_dma_buf_import_modifiers */
-    int pw, ph, tw;                     /* panel grey; target texels per row (pw / 4) */
-    GLuint prog, lut, out, fbo, vao;
-    /* the target in cached memory (a system dma-heap buffer, rendered into
-     * through an EGLImage): the CPU reads it at memory speed. Without, the
-     * target is a GL texture and glReadPixels copies out of the driver's
-     * write-combined staging (~150 MB/s on the A509: 12-25 ms per full frame,
-     * measured). hfd < 0: that way */
-    int hfd, hstride;
-    size_t hsize;
-    uint8_t *hmap;
-    EGLImageKHR himg;
-    /* fd (our dup), stride, off, len, map: the CPU ingest's view of the same
-     * buffer (epd_ingest_map: mapped at its first CPU frame) */
-    struct { EGLImageKHR img; GLuint tex; int w, h, r8, fd, stride, off; size_t len; uint8_t *map; } im[MAXIMG];
-    uint8_t clut[256], clut8[256];      /* the LUTs' copies (lut, lut8) for the CPU ingest */
+    int pw, ph, tw;                     /* panel grey; texels (4 panel pixels) per row (pw / 4) */
+    /* an import: fd (our dup), stride, off, len, map (epd_ingest_map: mapped
+     * at its first frame) */
+    struct { int used, w, h, r8, fd, stride, off; size_t len; uint8_t *map; } im[MAXIMG];
+    uint8_t clut[256], clut8[256];      /* the XRGB frames' LUT, the R8 frames' */
     int copy8;                          /* lut8 is the identity: R8 frames are copied (sway applied the table) */
     uint8_t *bounce;                    /* its cached rows (epd_ingest_frame_cpu) */
     /* (epd-ingest-cpu.h): the bands' pool, the sync helper, the
@@ -111,10 +97,7 @@ struct epd_ingest {
     icpu_sync sy;
     uint8_t *pbnc[ICPU_BANDS_MAX];
     struct { unsigned long frames, banded, ranged; double wait, read, rmax, rbytes; } s3c;
-    GLuint prog8;                       /* R8 frames (sway's grey output): the LUT only, no turn */
-    GLuint progl;                       /* XRGB frames, the luminance q (epd-grey.h) */
-    GLuint sqt, lut8;                   /* epd_grey_sq (unit 6), the R8 frames' LUT (unit 7) */
-    int lum;                            /* XRGB frames: progl, else prog (luma) */
+    int lum;                            /* XRGB frames: the luminance q, else luma (epd-grey.h) */
     int dead;
     GLsync dead_f;                      /* the fence a timeout abandoned (epd_ingest_revive) */
     char name[128];
@@ -146,18 +129,9 @@ struct epd_ingest {
         size_t icap;
         uint8_t *brow;                  /* the upload's row scratch (whole texels) */
         size_t brcap;
-        int bsrc;                       /* the job's grey: 1 = out (the view), 0 = uploaded */
         int bx0, by0, nbxr, nbyr, wpb;  /* the job's blocks: first, count, words a block */
-        unsigned long nview, nup;       /* (stats: jobs read from out / uploaded) */
         int bstage;                     /* GLASSINE_GDZ_BSTAGE (timing only): 1 = fetch + levels, no chain */
-        GLuint pprog, pbuf;             /* epd_ingest_dizzy_peek: the greys as the block shader fetches them */
-        GLint pu_rect;
-        size_t pcap;
     } dz;
-    /* out's texels the GPU drew since the caller last wrote the grey there
-     * (epd_ingest_stale): drawn[row * tw + texel]; the block dizzy reads out
-     * where its rect is all drawn (no upload) */
-    uint8_t *drawn;
 };
 
 #ifndef EGL_PLATFORM_DEVICE_EXT
@@ -170,68 +144,6 @@ struct epd_ingest {
 #define EGL_NO_CONFIG_KHR ((EGLConfig)0)
 #endif
 
-/* one fragment per 4 panel pixels of a row: texel (tx, row) = panel columns
- * 4 tx .. 4 tx + 3 of panel row `row` = buffer pixels (row, pw - 1 - col).
- * The integer math of epd-grey.h: the grey value q (luma, or luminance from
- * the S table with the exact integer square root), then the gamma LUT */
-static const char *vs =
-    "#version 300 es\n"
-    "void main() {\n"
-    "  vec2 p = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0;\n"
-    "  gl_Position = vec4(p, 0.0, 1.0);\n"
-    "}\n";
-#define FS_HEAD \
-    "#version 300 es\n" \
-    "precision highp float; precision highp int; precision highp usampler2D;\n" \
-    "uniform sampler2D src;    /* the frame, w x h (portrait) */\n" \
-    "uniform usampler2D lut;   /* R8UI 256 x 1 */\n" \
-    "uniform int pw;\n" \
-    "out vec4 o;\n"
-#define FS_TAIL \
-    "uint grey(int col, int row) {\n" \
-    "  uvec3 v = uvec3(round(texelFetch(src, ivec2(row, pw - 1 - col), 0).rgb * 255.0));\n" \
-    "  return texelFetch(lut, ivec2(int(q(v)), 0), 0).r;\n" \
-    "}\n" \
-    "void main() {\n" \
-    "  ivec2 c = ivec2(gl_FragCoord.xy);\n" \
-    "  int x = c.x * 4;\n" \
-    "  o = vec4(grey(x, c.y), grey(x + 1, c.y), grey(x + 2, c.y), grey(x + 3, c.y)) / 255.0;\n" \
-    "}\n"
-static const char *fs = FS_HEAD
-    "uint q(uvec3 v) { return (v.r * 77u + v.g * 150u + v.b * 29u) >> 8; }\n"
-    FS_TAIL;
-/* epd_grey_q_lum: S from the table, Y = (W. S^2) >> 15, the rounded square
- * root (a float start, then exact: q^2 - q < Y <= q^2 + q) */
-static const char *fsl = FS_HEAD
-    "uniform usampler2D sq;    /* R8UI 256 x 1: epd_grey_sq */\n"
-    "uint q(uvec3 v) {\n"
-    "  uint r = texelFetch(sq, ivec2(int(v.r), 0), 0).r, g = texelFetch(sq, ivec2(int(v.g), 0), 0).r,\n"
-    "       b = texelFetch(sq, ivec2(int(v.b), 0), 0).r;\n"
-    "  uint y = (6966u * r * r + 23436u * g * g + 2366u * b * b) >> 15;\n"
-    "  uint k = uint(sqrt(float(y)) + 0.5);\n"
-    "  if (y > k * k + k) k++; else if (k > 0u && y <= k * k - k) k--;\n"
-    "  return k;\n"
-    "}\n"
-    FS_TAIL;
-
-/* sway's grey output : an R8 frame already in panel order, its
- * luma before the gamma LUT: texel (tx, row) = LUT of frame pixels (4 tx .. 4 tx + 3, row) */
-static const char *fs8 =
-    "#version 300 es\n"
-    "precision highp float; precision highp int; precision highp usampler2D;\n"
-    "uniform sampler2D src;    /* the frame, pw x ph (panel order), R8 */\n"
-    "uniform usampler2D lut;   /* R8UI 256 x 1 */\n"
-    "out vec4 o;\n"
-    "uint grey(int col, int row) {\n"
-    "  return texelFetch(lut, ivec2(int(round(texelFetch(src, ivec2(col, row), 0).r * 255.0)), 0), 0).r;\n"
-    "}\n"
-    "void main() {\n"
-    "  ivec2 c = ivec2(gl_FragCoord.xy);\n"
-    "  int x = c.x * 4;\n"
-    "  o = vec4(grey(x, c.y), grey(x + 1, c.y), grey(x + 2, c.y), grey(x + 3, c.y)) / 255.0;\n"
-    "}\n";
-
-static GLuint link_fs(epd_ingest *g, const char *fsrc);
 static GLuint shader(epd_ingest *g, GLenum type, const char *src)
 {
     GLuint s = g->glCreateShader(type);
@@ -277,68 +189,6 @@ static EGLDisplay open_display(char *node, size_t len)
     return EGL_NO_DISPLAY;
 }
 
-static void heap_free(epd_ingest *g)
-{
-    if (g->hmap) munmap(g->hmap, g->hsize);
-    if (g->hfd >= 0) close(g->hfd);
-    g->hmap = NULL; g->hfd = -1;
-}
-
-/* the target as a system dma-heap buffer (cached pages; the GPU writes them
- * through its IOMMU, DMA_BUF_IOCTL_SYNC invalidates the CPU's lines before a
- * read), rows of tw RGBA8 texels at a pitch the GPU takes. Quietly the
- * texture way on any failure */
-static void heap_target(epd_ingest *g)
-{
-    int h = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
-    if (h < 0) return;
-    static const int aligns[] = { 64, 256 };
-    for (unsigned a = 0; a < sizeof aligns / sizeof *aligns && g->hfd < 0; a++) {
-        int stride = (g->tw * 4 + aligns[a] - 1) / aligns[a] * aligns[a];
-        struct dma_heap_allocation_data al = { .len = (size_t)stride * g->ph, .fd_flags = O_RDWR | O_CLOEXEC };
-        if (ioctl(h, DMA_HEAP_IOCTL_ALLOC, &al) < 0) break;
-        g->hfd = (int)al.fd; g->hsize = al.len; g->hstride = stride;
-        EGLint at[] = {
-            EGL_WIDTH, g->tw, EGL_HEIGHT, g->ph,
-            EGL_LINUX_DRM_FOURCC_EXT, 0x34324241,          /* DRM_FORMAT_ABGR8888: bytes R G B A */
-            EGL_DMA_BUF_PLANE0_FD_EXT, g->hfd, EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
-            EGL_DMA_BUF_PLANE0_PITCH_EXT, stride,
-            g->mods ? EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT : EGL_NONE, 0,
-            EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, 0,         /* DRM_FORMAT_MOD_LINEAR */
-            EGL_NONE };
-        g->himg = g->eglCreateImageKHR(g->dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, at);
-        if (g->himg != EGL_NO_IMAGE_KHR) {
-            g->glGenTextures(1, &g->out);
-            g->glBindTexture(GL_TEXTURE_2D, g->out);
-            /* an EGLImage texture has one level and is not immutable: with the
-             * default GL_NEAREST_MIPMAP_LINEAR it is mipmap-incomplete, and a
-             * shader sampling it gets Mesa's 1 x 1 fallback texture (0, 0, 0, 1)
-             * instead -- rendering into it and glReadPixels are unaffected, so
-             * the frames were right while the block dizzy's view of out (and
-             * fs_commit's G) read 0 (A509, every texel 0, alpha 255
-             * at texel 0,0). NEAREST makes it complete; the glTexStorage2D way
-             * below is immutable and complete with any filter */
-            g->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            g->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            g->glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, g->himg);
-            g->glBindFramebuffer(GL_FRAMEBUFFER, g->fbo);
-            g->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g->out, 0);
-            if (g->glGetError() == GL_NO_ERROR && g->glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
-                (g->hmap = mmap(NULL, g->hsize, PROT_READ, MAP_SHARED, g->hfd, 0)) != MAP_FAILED)
-                break;                  /* done */
-            g->hmap = NULL;
-            g->glBindFramebuffer(GL_FRAMEBUFFER, 0);
-            g->glDeleteTextures(1, &g->out);
-            g->out = 0;
-            g->eglDestroyImageKHR(g->dpy, g->himg);
-        }
-        g->himg = NULL;
-        while (g->glGetError() != GL_NO_ERROR) ;
-        heap_free(g);
-    }
-    close(h);
-}
-
 /* a 256 x 1 R8UI table on the active unit */
 static GLuint lut_tex(epd_ingest *g, const uint8_t t[256])
 {
@@ -358,8 +208,6 @@ epd_ingest *epd_ingest_open(int pw, int ph, const uint8_t lut[256])
     epd_ingest *g = calloc(1, sizeof *g);
     if (!g) return NULL;
     g->pw = pw; g->ph = ph; g->tw = pw / 4;
-    g->hfd = -1;
-    if (!(g->drawn = calloc((size_t)g->tw * ph, 1))) { free(g); return NULL; }
     char node[64] = "";
     g->dpy = open_display(node, sizeof node);
     if (g->dpy == EGL_NO_DISPLAY || !eglInitialize(g->dpy, NULL, NULL)) {
@@ -368,11 +216,10 @@ epd_ingest *epd_ingest_open(int pw, int ph, const uint8_t lut[256])
         goto fail;
     }
     const char *ex = eglQueryString(g->dpy, EGL_EXTENSIONS);
-    if (!has_ext(ex, "EGL_EXT_image_dma_buf_import") || !has_ext(ex, "EGL_KHR_surfaceless_context")) {
-        fprintf(stderr, "epd-ingest: EGL lacks dma-buf import / surfaceless\n");
+    if (!has_ext(ex, "EGL_KHR_surfaceless_context")) {
+        fprintf(stderr, "epd-ingest: EGL lacks surfaceless contexts\n");
         goto fail;
     }
-    g->mods = has_ext(ex, "EGL_EXT_image_dma_buf_import_modifiers");
     eglBindAPI(EGL_OPENGL_ES_API);
     /* GLASSINE_EPD_INGEST_PRIO=1 or /etc/glassine/gpu-prio-ingest: a high priority context
      * (msm ring 0, beside sway and the drive frames) instead of the apps' ring 2,
@@ -394,76 +241,13 @@ epd_ingest *epd_ingest_open(int pw, int ph, const uint8_t lut[256])
 #define F(t, n) if (!(g->n = (t)eglGetProcAddress(#n))) { fprintf(stderr, "epd-ingest: missing %s\n", #n); goto fail; }
     GL_FNS
 #undef F
-    g->glEGLImageTargetTexture2DOES = (void *)eglGetProcAddress("glEGLImageTargetTexture2DOES");
-    g->eglCreateImageKHR = (void *)eglGetProcAddress("eglCreateImageKHR");
-    g->eglDestroyImageKHR = (void *)eglGetProcAddress("eglDestroyImageKHR");
-    if (!g->glEGLImageTargetTexture2DOES || !g->eglCreateImageKHR || !g->eglDestroyImageKHR) {
-        fprintf(stderr, "epd-ingest: no EGLImage functions\n");
-        goto fail;
-    }
-    GLuint v = shader(g, GL_VERTEX_SHADER, vs), f = shader(g, GL_FRAGMENT_SHADER, fs);
-    if (!v || !f) goto fail;
-    g->prog = g->glCreateProgram();
-    g->glAttachShader(g->prog, v);
-    g->glAttachShader(g->prog, f);
-    g->glLinkProgram(g->prog);
-    GLint ok = 0;
-    g->glGetProgramiv(g->prog, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        char log[1024];
-        g->glGetProgramInfoLog(g->prog, sizeof log, NULL, log);
-        fprintf(stderr, "epd-ingest: link: %s\n", log);
-        goto fail;
-    }
-    g->glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    g->glPixelStorei(GL_PACK_ALIGNMENT, 4);
-    g->glActiveTexture(GL_TEXTURE1);
-    g->lut = lut_tex(g, lut);
-    g->glActiveTexture(GL_TEXTURE2);            /* the target: off units 0 (frames) and 1 */
-    g->glGenFramebuffers(1, &g->fbo);
-    if (!getenv("GLASSINE_INGEST_NO_HEAP")) heap_target(g);
-    if (g->hfd < 0) {
-        g->glGenTextures(1, &g->out);
-        g->glBindTexture(GL_TEXTURE_2D, g->out);
-        g->glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, g->tw, ph);
-        g->glBindFramebuffer(GL_FRAMEBUFFER, g->fbo);
-        g->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g->out, 0);
-        if (g->glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-            fprintf(stderr, "epd-ingest: framebuffer incomplete\n");
-            goto fail;
-        }
-    }
-    g->glUseProgram(g->prog);
-    g->glUniform1i(g->glGetUniformLocation(g->prog, "src"), 0);
-    g->glUniform1i(g->glGetUniformLocation(g->prog, "lut"), 1);
-    g->glUniform1i(g->glGetUniformLocation(g->prog, "pw"), pw);
-    g->glActiveTexture(GL_TEXTURE6);            /* the S table, the R8 LUT: units 6, 7 (stay bound) */
-    g->sqt = lut_tex(g, epd_grey_sq);
-    g->glActiveTexture(GL_TEXTURE7);
-    g->lut8 = lut_tex(g, lut);
+    for (int i = 0; i < MAXIMG; i++) g->im[i].fd = -1;
     memcpy(g->clut, lut, 256);
     memcpy(g->clut8, lut, 256);
-    if (!(g->progl = link_fs(g, fsl))) goto fail;
-    g->glUseProgram(g->progl);
-    g->glUniform1i(g->glGetUniformLocation(g->progl, "src"), 0);
-    g->glUniform1i(g->glGetUniformLocation(g->progl, "lut"), 1);
-    g->glUniform1i(g->glGetUniformLocation(g->progl, "sq"), 6);
-    g->glUniform1i(g->glGetUniformLocation(g->progl, "pw"), pw);
-    if ((g->prog8 = link_fs(g, fs8))) {     /* without: R8 frames go the CPU way */
-        g->glUseProgram(g->prog8);
-        g->glUniform1i(g->glGetUniformLocation(g->prog8, "src"), 0);
-        g->glUniform1i(g->glGetUniformLocation(g->prog8, "lut"), 7);
-    }
-    g->glUseProgram(g->prog);
-    g->glGenVertexArrays(1, &g->vao);
-    g->glBindVertexArray(g->vao);
-    g->glDisable(GL_DITHER);
-    g->glEnable(GL_SCISSOR_TEST);
-    g->glViewport(0, 0, g->tw, ph);
-    g->glPixelStorei(GL_PACK_ROW_LENGTH, g->tw);
+    g->glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    g->glPixelStorei(GL_PACK_ALIGNMENT, 4);
     if (g->glGetError() != GL_NO_ERROR) { fprintf(stderr, "epd-ingest: GL error in setup\n"); goto fail; }
-    snprintf(g->name, sizeof g->name, "%s (%s)%s", (const char *)g->glGetString(GL_RENDERER), node,
-             g->hfd >= 0 ? ", cached target" : "");
+    snprintf(g->name, sizeof g->name, "%s (%s)", (const char *)g->glGetString(GL_RENDERER), node);
     return g;
 fail:
     epd_ingest_close(g);
@@ -474,21 +258,15 @@ void epd_ingest_close(epd_ingest *g)
 {
     if (!g) return;
     if (g->dead) return;                /* abandoned: see epd-ingest.h (the struct leaks, once) */
+    for (int i = 0; i < MAXIMG; i++) epd_ingest_drop(g, i);
     if (g->dpy != EGL_NO_DISPLAY) {
-        if (g->ctx != EGL_NO_CONTEXT && g->glDeleteTextures) {
-            eglMakeCurrent(g->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g->ctx);
-            for (int i = 0; i < MAXIMG; i++) epd_ingest_drop(g, i);
-        }
-        if (g->himg && g->eglDestroyImageKHR) g->eglDestroyImageKHR(g->dpy, g->himg);
         eglMakeCurrent(g->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if (g->ctx != EGL_NO_CONTEXT) eglDestroyContext(g->dpy, g->ctx);
         eglTerminate(g->dpy);           /* our own display (platform device) */
     }
-    heap_free(g);
     icpu_sync_stop(&g->sy);             /* (after the drops: they flushed it) */
     icpu_pool_stop(&g->pool);
     for (int i = 0; i < ICPU_BANDS_MAX; i++) free(g->pbnc[i]);
-    free(g->drawn);
     free(g->bounce);
     free(g->dz.bt);
     free(g->dz.brow);
@@ -514,7 +292,6 @@ int epd_ingest_revive(epd_ingest *g)
     g->glDeleteSync(g->dead_f);
     g->dead_f = NULL;
     g->dead = 0;
-    memset(g->drawn, 0, (size_t)g->tw * g->ph);
     while (g->glGetError() != GL_NO_ERROR) {}
     return 1;
 }
@@ -533,55 +310,30 @@ static void lut_set(epd_ingest *g, GLenum unit, GLuint tex, const uint8_t lut[25
     g->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1, GL_RED_INTEGER, GL_UNSIGNED_BYTE, lut);
 }
 
-void epd_ingest_lut(epd_ingest *g, const uint8_t lut[256]) { memcpy(g->clut, lut, 256); lut_set(g, GL_TEXTURE1, g->lut, lut); }
+void epd_ingest_lut(epd_ingest *g, const uint8_t lut[256]) { memcpy(g->clut, lut, 256); }
 void epd_ingest_lut8(epd_ingest *g, const uint8_t lut[256])
 {
     memcpy(g->clut8, lut, 256);
     g->copy8 = 1;
     for (int i = 0; i < 256 && g->copy8; i++) g->copy8 = lut[i] == i;
-    lut_set(g, GL_TEXTURE7, g->lut8, lut);
 }
 void epd_ingest_mode(epd_ingest *g, int lum) { g->lum = lum != 0; }
 
 int epd_ingest_import(epd_ingest *g, int fd, int w, int h, int stride, int offset, uint32_t fourcc, uint64_t modifier)
 {
     int r8 = fourcc == 0x20203852u;     /* DRM_FORMAT_R8: panel order (pw x ph) */
-    if (!current(g) || (r8 ? w != g->pw || h != g->ph || !g->prog8 : w != g->ph || h != g->pw)) return -1;
+    int xrgb = fourcc == 0x34325258u || fourcc == 0x34325241u;     /* XRGB8888 / ARGB8888 */
+    if (!(r8 || xrgb) || (r8 ? w != g->pw || h != g->ph : w != g->ph || h != g->pw)) return -1;
+    /* the CPU reads the rows as they lie: only a linear layout (DRM_FORMAT_MOD_INVALID: the implicit one) */
+    if (modifier != 0 && modifier != 0x00ffffffffffffffull) {
+        fprintf(stderr, "epd-ingest: dma-buf modifier 0x%llx not linear: refused\n", (unsigned long long)modifier);
+        return -1;
+    }
+    if (stride < (r8 ? w : w * 4) || offset < 0) return -1;
     int i;
-    for (i = 0; i < MAXIMG && g->im[i].img; i++) ;
+    for (i = 0; i < MAXIMG && g->im[i].used; i++) ;
     if (i == MAXIMG) { fprintf(stderr, "epd-ingest: more than %d buffers\n", MAXIMG); return -1; }
-    EGLint a[32], k = 0;
-    a[k++] = EGL_WIDTH; a[k++] = w;
-    a[k++] = EGL_HEIGHT; a[k++] = h;
-    a[k++] = EGL_LINUX_DRM_FOURCC_EXT; a[k++] = (EGLint)fourcc;
-    a[k++] = EGL_DMA_BUF_PLANE0_FD_EXT; a[k++] = fd;
-    a[k++] = EGL_DMA_BUF_PLANE0_OFFSET_EXT; a[k++] = offset;
-    a[k++] = EGL_DMA_BUF_PLANE0_PITCH_EXT; a[k++] = stride;
-    if (g->mods && modifier != 0x00ffffffffffffffull) {        /* DRM_FORMAT_MOD_INVALID: implicit */
-        a[k++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT; a[k++] = (EGLint)(modifier & 0xffffffffu);
-        a[k++] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT; a[k++] = (EGLint)(modifier >> 32);
-    }
-    a[k++] = EGL_NONE;
-    EGLImageKHR img = g->eglCreateImageKHR(g->dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, a);
-    if (img == EGL_NO_IMAGE_KHR) {
-        fprintf(stderr, "epd-ingest: dma-buf import failed (0x%x; %dx%d stride %d format %.4s modifier 0x%llx)\n",
-                eglGetError(), w, h, stride, (const char *)&fourcc, (unsigned long long)modifier);
-        return -1;
-    }
-    GLuint t;
-    g->glActiveTexture(GL_TEXTURE0);
-    g->glGenTextures(1, &t);
-    g->glBindTexture(GL_TEXTURE_2D, t);
-    g->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    g->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    g->glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, img);
-    if (g->glGetError() != GL_NO_ERROR) {
-        fprintf(stderr, "epd-ingest: dma-buf not usable as a 2D texture\n");
-        g->glDeleteTextures(1, &t);
-        g->eglDestroyImageKHR(g->dpy, img);
-        return -1;
-    }
-    g->im[i].img = img; g->im[i].tex = t; g->im[i].w = w; g->im[i].h = h; g->im[i].r8 = r8;
+    g->im[i].used = 1; g->im[i].w = w; g->im[i].h = h; g->im[i].r8 = r8;
     /* our own fd: the CPU ingest maps it, whoever closes theirs */
     g->im[i].fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     g->im[i].stride = stride; g->im[i].off = offset;
@@ -592,7 +344,7 @@ int epd_ingest_import(epd_ingest *g, int fd, int w, int h, int stride, int offse
 
 const uint8_t *epd_ingest_map(epd_ingest *g, int i)
 {
-    if (i < 0 || i >= MAXIMG || !g->im[i].img || g->im[i].fd < 0) return NULL;
+    if (i < 0 || i >= MAXIMG || !g->im[i].used || g->im[i].fd < 0) return NULL;
     if (!g->im[i].map) {
         void *p = mmap(NULL, g->im[i].len, PROT_READ, MAP_SHARED, g->im[i].fd, 0);
         if (p == MAP_FAILED) { perror("epd-ingest: dma-buf mmap"); close(g->im[i].fd); g->im[i].fd = -1; return NULL; }
@@ -603,15 +355,12 @@ const uint8_t *epd_ingest_map(epd_ingest *g, int i)
 
 void epd_ingest_drop(epd_ingest *g, int i)
 {
-    if (i < 0 || i >= MAXIMG || !g->im[i].img) return;
+    if (i < 0 || i >= MAXIMG || !g->im[i].used) return;
     icpu_sync_flush(&g->sy);            /* (an END on this fd may still be queued) */
-    if (g->im[i].map) munmap(g->im[i].map, g->im[i].len);      /* (the CPU side: also with a dead context) */
+    if (g->im[i].map) munmap(g->im[i].map, g->im[i].len);
     if (g->im[i].fd >= 0) close(g->im[i].fd);
     g->im[i].map = NULL; g->im[i].fd = -1;
-    if (!current(g)) return;
-    g->glDeleteTextures(1, &g->im[i].tex);
-    g->eglDestroyImageKHR(g->dpy, g->im[i].img);
-    g->im[i].img = NULL;
+    g->im[i].used = 0;
 }
 
 /* the zero-copy view : an R8 buffer read in place for as long as
@@ -622,8 +371,8 @@ static double ing_now(void);
 
 int epd_ingest_view(epd_ingest *g, int i, int on, const uint8_t **base, int *stride, epd_ingest_times *tm)
 {
-    if (tm) tm->gpu = tm->read = tm->sync = 0;
-    if (i < 0 || i >= MAXIMG || !g->im[i].img || !g->im[i].r8) return -1;
+    if (tm) tm->read = tm->sync = 0;
+    if (i < 0 || i >= MAXIMG || !g->im[i].used || !g->im[i].r8) return -1;
     if (!on) {
         if (g->im[i].fd >= 0 && g->im[i].map) icpu_sync_ioctl(g->im[i].fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ, 0, 0);
         return 0;
@@ -647,7 +396,7 @@ int epd_ingest_owns(const epd_ingest *g, const void *p)
     return 0;
 }
 
-/* a buffer rect -> target texels [t0, t1) x panel rows [r0, r1); 0: empty */
+/* a buffer rect -> panel texels (4 columns) [t0, t1) x panel rows [r0, r1); 0: empty */
 static int texels(const epd_ingest *g, epd_ingest_rect r, int *t0, int *t1, int *r0, int *r1)
 {
     int x0 = r.x < 0 ? 0 : r.x, y0 = r.y < 0 ? 0 : r.y;
@@ -672,80 +421,19 @@ static double ing_now(void)
     return ts.tv_sec + ts.tv_nsec * 1e-9;
 }
 
-int epd_ingest_frame(epd_ingest *g, int buf, const epd_ingest_rect *r, int n, uint8_t *grey, int timeout_ms)
-{
-    return epd_ingest_frame_t(g, buf, r, n, grey, timeout_ms, NULL);
-}
-
-int epd_ingest_frame_t(epd_ingest *g, int buf, const epd_ingest_rect *r, int n, uint8_t *grey, int timeout_ms,
-                       epd_ingest_times *tm)
-{
-    if (tm) tm->gpu = tm->read = tm->sync = 0;
-    if (buf < 0 || buf >= MAXIMG || !g->im[buf].img || !current(g)) return -1;
-    double ta = ing_now();
-    g->glActiveTexture(GL_TEXTURE0);
-    g->glBindTexture(GL_TEXTURE_2D, g->im[buf].tex);
-    g->glBindFramebuffer(GL_FRAMEBUFFER, g->fbo);
-    g->glUseProgram(g->im[buf].r8 ? g->prog8 : g->lum ? g->progl : g->prog);
-    int t0, t1, r0, r1, any = 0;
-    for (int i = 0; i < n; i++) {
-        if (!texels(g, r[i], &t0, &t1, &r0, &r1)) continue;
-        g->glScissor(t0, r0, t1 - t0, r1 - r0);
-        g->glDrawArrays(GL_TRIANGLES, 0, 3);
-        any = 1;
-    }
-    if (!any) return 0;
-    /* a timed wait first: a hung GPU must not block glReadPixels forever */
-    GLsync f = g->glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-    if (f) {
-        GLenum w = g->glClientWaitSync(f, GL_SYNC_FLUSH_COMMANDS_BIT, (GLuint64)timeout_ms * 1000000);
-        if (w == GL_TIMEOUT_EXPIRED || w == GL_WAIT_FAILED) {
-            fprintf(stderr, "epd-ingest: the GPU did not finish a frame in %d ms: ingest abandoned\n", timeout_ms);
-            ing_abandon(g, f);          /* f stays: deleting it may wait too (epd_ingest_revive) */
-            return -1;
-        }
-        g->glDeleteSync(f);
-    }
-    double tb = ing_now();
-    if (g->hmap) {                      /* the cached target: invalidate, then plain copies */
-        struct dma_buf_sync sy = { DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
-        ioctl(g->hfd, DMA_BUF_IOCTL_SYNC, &sy);
-        for (int i = 0; i < n; i++) {
-            if (!texels(g, r[i], &t0, &t1, &r0, &r1)) continue;
-            for (int row = r0; row < r1; row++)
-                memcpy(grey + (size_t)row * g->pw + (size_t)t0 * 4, g->hmap + (size_t)row * g->hstride + (size_t)t0 * 4,
-                       (size_t)(t1 - t0) * 4);
-        }
-        sy.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
-        ioctl(g->hfd, DMA_BUF_IOCTL_SYNC, &sy);
-    } else for (int i = 0; i < n; i++) {
-        if (!texels(g, r[i], &t0, &t1, &r0, &r1)) continue;
-        g->glReadPixels(t0, r0, t1 - t0, r1 - r0, GL_RGBA, GL_UNSIGNED_BYTE, grey + (size_t)r0 * g->pw + (size_t)t0 * 4);
-    }
-    if (tm) { tm->gpu = tb - ta; tm->read = ing_now() - tb; }
-    if (g->glGetError() != GL_NO_ERROR) { fprintf(stderr, "epd-ingest: GL error in a frame\n"); return -1; }
-    for (int i = 0; i < n; i++) {               /* the caller's image = out where a rect covered it */
-        if (!texels(g, r[i], &t0, &t1, &r0, &r1)) continue;
-        for (int row = r0; row < r1; row++) memset(g->drawn + (size_t)row * g->tw + t0, 1, (size_t)(t1 - t0));
-    }
-    return 0;
-}
-
-/* the same rects by the CPU, through the buffer's
- * mapping: no draw, no fence, nothing on the GPU's one ring. The columns are
- * widened as the GPU widens them, so the bytes written are the GPU path's
- * (R8: epd_grey_lut of the LUT8; XRGB: epd_grey_rect_mode, the shaders'
- * integer q; both NEON on arm64, test/epd-ingest-test). START|READ before
- * the reads (it also waits for the producer's write fences: implicit sync;
- * and invalidates where the exporter's pages are cached), END|READ after;
- * the grey is the caller's now, not out's (epd_ingest_stale). No GL: works
- * with a dead context too */
+/* a frame's rects by the CPU, through the buffer's mapping: nothing on the
+ * GPU. The columns are widened to whole groups of 4 (R8: epd_grey_lut of
+ * the LUT8; XRGB: epd_grey_rect_mode, the integer q; both NEON on arm64,
+ * test/epd-ingest-test). START|READ before the reads (it also waits for the
+ * producer's write fences: implicit sync; and invalidates where the
+ * exporter's pages are cached), END|READ after. No GL: works with a dead
+ * context too */
 static int frame_cpu_s3c(epd_ingest *g, int buf, const uint8_t *m, const epd_ingest_rect *r, int n, uint8_t *grey,
                          epd_ingest_times *tm, int kern, int bands, int sync);
 
 int epd_ingest_frame_cpu(epd_ingest *g, int buf, const epd_ingest_rect *r, int n, uint8_t *grey, epd_ingest_times *tm)
 {
-    if (tm) tm->gpu = tm->read = tm->sync = 0;
+    if (tm) tm->read = tm->sync = 0;
     const uint8_t *m = epd_ingest_map(g, buf);
     if (!m) return -1;
     {                                   /* any switch on -> its way; all off: today's below */
@@ -782,7 +470,6 @@ int epd_ingest_frame_cpu(epd_ingest *g, int buf, const epd_ingest_rect *r, int n
                 epd_grey_rect_mode(g->clut, g->lum, grey, g->pw, (const uint32_t *)g->bounce, w, r0, yb, w, bh);
             }
         }
-        epd_ingest_stale(g, (epd_ingest_rect){ r0, g->pw - c0 - cw, r1 - r0, cw });
     }
     sy.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
     ioctl(fd, DMA_BUF_IOCTL_SYNC, &sy);
@@ -877,8 +564,6 @@ static int frame_cpu_s3c(epd_ingest *g, int buf, const uint8_t *m, const epd_ing
                    .lut = g->clut, .lut8 = r8 && g->copy8 ? NULL : g->clut8, .m = m, .grey = grey, .b = b };
     for (int k = 0; k < ICPU_BANDS_MAX; k++) J.bounce[k] = g->pbnc[k];
     icpu_pool_run(&g->pool, parts, icpu_job_part, &J);
-    for (int k = 0; k < nb; k++)
-        epd_ingest_stale(g, (epd_ingest_rect){ b[k].r0, g->pw - b[k].c0 - b[k].cw, b[k].r1 - b[k].r0, b[k].cw });
     sy.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
     if (hs) icpu_sync_op(&g->sy, fd, sy.flags, soff, slen, 0);   /* (not waited for: no dirty line of ours; a later START queues behind) */
     else icpu_sync_ioctl(fd, sy.flags, soff, slen);
@@ -1130,7 +815,7 @@ static int gdz_setup(epd_ingest *g)
     z->u_rect = g->glGetUniformLocation(z->prog, "rect");
     z->u_t0 = g->glGetUniformLocation(z->prog, "t0");
     z->u_ows = g->glGetUniformLocation(z->prog, "ows");
-    g->glUseProgram(g->prog);
+    g->glUseProgram(0);
     if (g->glGetError() != GL_NO_ERROR) { fprintf(stderr, "epd-ingest: dizzy: GL error in setup\n"); return -1; }
     return 0;
 }
@@ -1196,11 +881,9 @@ static void gdz_collect_layered(epd_ingest *g, const uint32_t *b, uint8_t *out, 
  * byte / bit reversed at the end, the seam slots and the sides' indices are
  * address arithmetic. Shares across seams go through the Inc SSBO (32 ints a
  * block: 4 sides x 8), written by the giving pixel as it is visited, read by
- * the receiver's pass after a glMemoryBarrier. The greys: out itself
- * (sampler2D on unit 10: RGBA8, 4 px a texel, 16 fetches a block; the
- * fallback upload goes into btex, the same shape) -- a rect the GPU drew since
- * the caller last wrote it there (drawn[]) needs no upload (2.6 MB, ~9 ms on
- * the A509). Dots: a block's BH rows as bytes, block-major. */
+ * the receiver's pass after a glMemoryBarrier. The greys: uploaded into
+ * btex (sampler2D on unit 10: RGBA8, 4 px a texel, 16 fetches a block).
+ * Dots: a block's BH rows as bytes, block-major. */
 static const char *gdz_sides = "RLDU";
 static int gdz_side_px(int s, int i, int bh) { return s == 0 ? i * 8 + 7 : s == 1 ? i * 8 : s == 2 ? (bh - 1) * 8 + i : i; }
 static void gdz_pass_sides(const epd_dz_btabs *T, int pass, int *gives, int *recv)
@@ -1424,10 +1107,10 @@ static int gdz_block_setup(epd_ingest *g)
         z->bu[b].lim = g->glGetUniformLocation(p, "lim");
         z->bu[b].total = g->glGetUniformLocation(p, "total");
     }
-    g->glUseProgram(g->prog);
+    g->glUseProgram(0);
     if (!z->bits) z->glGenBuffers(1, &z->bits);
     if (!z->inc) z->glGenBuffers(1, &z->inc);
-    if (!z->btex) {                             /* the upload's texture (out's shape); unit 10 = the job's grey */
+    if (!z->btex) {                             /* the upload's texture (tw x ph RGBA8); unit 10 = the job's grey */
         g->glActiveTexture(GL_TEXTURE10);
         g->glGenTextures(1, &z->btex);
         g->glBindTexture(GL_TEXTURE_2D, z->btex);
@@ -1442,20 +1125,9 @@ static int gdz_block_setup(epd_ingest *g)
     return 0;
 }
 
-/* the rect's texels all drawn by the GPU since the caller last wrote them */
-static int gdz_drawn(const epd_ingest *g, int x0, int y0, int w, int h)
-{
-    int t0 = x0 / 4, t1 = (x0 + w + 3) / 4;
-    for (int row = y0; row < y0 + h; row++) {
-        const uint8_t *d = g->drawn + (size_t)row * g->tw;
-        for (int t = t0; t < t1; t++) if (!d[t]) return 0;
-    }
-    return 1;
-}
-
-/* the block form's job: the greys from out (view: the rect drawn there) or
- * uploaded into btex, a dispatch per base order, pass by pass */
-static int gdz_submit_block(epd_ingest *g, const uint8_t *grey, int gs, int x0, int y0, int w, int h, int view)
+/* the block form's job: the greys uploaded into btex, a dispatch per base
+ * order, pass by pass */
+static int gdz_submit_block(epd_ingest *g, const uint8_t *grey, int gs, int x0, int y0, int w, int h)
 {
     struct gdz *z = &g->dz;
     if (!z->bst) {
@@ -1469,10 +1141,7 @@ static int gdz_submit_block(epd_ingest *g, const uint8_t *grey, int gs, int x0, 
     int tx0 = bx0 / T->nbx, tx1 = (bx1 - 1) / T->nbx + 1, ty0 = by0 / T->nby, ty1 = (by1 - 1) / T->nby + 1;
     int ntx = tx1 - tx0, ntiles = ntx * (ty1 - ty0);
     g->glActiveTexture(GL_TEXTURE10);
-    if (view && gdz_drawn(g, x0, y0, w, h)) {
-        g->glBindTexture(GL_TEXTURE_2D, g->out);
-        z->bsrc = 1; z->nview++;
-    } else {                                    /* whole texels: the rect's bytes, the edges' others 0 (fixed) */
+    {                                           /* whole texels: the rect's bytes, the edges' others 0 (fixed) */
         int t0 = x0 / 4, t1 = (x0 + w + 3) / 4;
         size_t rb = (size_t)(t1 - t0) * 4;
         if (rb > z->brcap) { free(z->brow); z->brow = malloc(rb); z->brcap = z->brow ? rb : 0; if (!z->brow) return -1; }
@@ -1482,7 +1151,6 @@ static int gdz_submit_block(epd_ingest *g, const uint8_t *grey, int gs, int x0, 
             memcpy(z->brow + (x0 & 3), grey + (size_t)y * gs, (size_t)w);
             g->glTexSubImage2D(GL_TEXTURE_2D, 0, t0, y0 + y, t1 - t0, 1, GL_RGBA, GL_UNSIGNED_BYTE, z->brow);
         }
-        z->bsrc = 0; z->nup++;
     }
     size_t nb = (size_t)nbxr * nbyr, need = nb * wpb * 4, ineed = nb * 32 * 4;
     z->glBindBuffer(GL_SHADER_STORAGE_BUFFER, z->bits);
@@ -1547,7 +1215,7 @@ int epd_ingest_dizzy_form(epd_ingest *g, int form)
     return form;
 }
 
-int epd_ingest_dizzy_submit_v(epd_ingest *g, const uint8_t *grey, int gs, int x0, int y0, int w, int h, const uint8_t lv[256], int view)
+int epd_ingest_dizzy_submit(epd_ingest *g, const uint8_t *grey, int gs, int x0, int y0, int w, int h, const uint8_t lv[256])
 {
     struct gdz *z = &g->dz;
     if (!g || !current(g) || w <= 0 || h <= 0 || x0 < 0 || y0 < 0 || x0 + w > g->pw || y0 + h > g->ph) return -1;
@@ -1562,20 +1230,15 @@ int epd_ingest_dizzy_submit_v(epd_ingest *g, const uint8_t *grey, int gs, int x0
         if (z->ltex) lut_set(g, GL_TEXTURE9, z->ltex, lv);
         if (z->bst > 0 && !z->lvt && !gdz_lv_canonical(lv)) { z->lvt = 1; z->bst = 0; }   /* (the ALU programs: rebuild) */
     }
-    int rc = z->form == EPD_GDZ_BLOCK ? (z->bst < 0 ? -1 : gdz_submit_block(g, grey, gs, x0, y0, w, h, view))
+    int rc = z->form == EPD_GDZ_BLOCK ? (z->bst < 0 ? -1 : gdz_submit_block(g, grey, gs, x0, y0, w, h))
                                       : (z->st < 0 ? -1 : gdz_submit_layered(g, grey, gs, x0, y0, w, h));
-    if (rc < 0) { g->glUseProgram(g->prog); return -1; }
+    if (rc < 0) { g->glUseProgram(0); return -1; }
     z->glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
     z->f = g->glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     g->glFlush();
-    g->glUseProgram(g->prog);
-    z->on = 1; z->x0 = x0; z->y0 = y0; z->w = w; z->h = h; z->bsrc = z->form == EPD_GDZ_BLOCK ? z->bsrc : 0;
+    g->glUseProgram(0);
+    z->on = 1; z->x0 = x0; z->y0 = y0; z->w = w; z->h = h;
     return z->f ? 0 : -1;
-}
-
-int epd_ingest_dizzy_submit(epd_ingest *g, const uint8_t *grey, int gs, int x0, int y0, int w, int h, const uint8_t lv[256])
-{
-    return epd_ingest_dizzy_submit_v(g, grey, gs, x0, y0, w, h, lv, 0);
 }
 
 int epd_ingest_dizzy_collect(epd_ingest *g, uint8_t *out, int os, int timeout_ms)
@@ -1602,138 +1265,9 @@ int epd_ingest_dizzy_collect(epd_ingest *g, uint8_t *out, int os, int timeout_ms
     return g->glGetError() == GL_NO_ERROR ? 0 : -1;
 }
 
-int epd_ingest_dizzy_src(const epd_ingest *g) { return g ? g->dz.bsrc : 0; }
-
 int epd_ingest_dizzy(epd_ingest *g, const uint8_t *grey, int gs, int x0, int y0, int w, int h, const uint8_t lv[256],
                      uint8_t *out, int os, int timeout_ms)
 {
-    if (epd_ingest_dizzy_submit_v(g, grey, gs, x0, y0, w, h, lv, 0) < 0) return -1;
+    if (epd_ingest_dizzy_submit(g, grey, gs, x0, y0, w, h, lv) < 0) return -1;
     return epd_ingest_dizzy_collect(g, out, os, timeout_ms);
-}
-
-int epd_ingest_dizzy_v(epd_ingest *g, const uint8_t *grey, int gs, int x0, int y0, int w, int h, const uint8_t lv[256],
-                       uint8_t *out, int os, int timeout_ms, int view)
-{
-    if (epd_ingest_dizzy_submit_v(g, grey, gs, x0, y0, w, h, lv, view) < 0) return -1;
-    return epd_ingest_dizzy_collect(g, out, os, timeout_ms);
-}
-
-/* (tests, gdz-probe: a grey image into out as if the GPU had drawn it, so
- * the view path runs without a dma-buf; whole texels: x0 and w multiples of 4) */
-int epd_ingest_dizzy_seed(epd_ingest *g, const uint8_t *grey, int gs, int x0, int y0, int w, int h)
-{
-    if (!g || x0 % 4 || w % 4 || x0 < 0 || y0 < 0 || x0 + w > g->pw || y0 + h > g->ph || !current(g)) return -1;
-    g->glActiveTexture(GL_TEXTURE2);
-    g->glBindTexture(GL_TEXTURE_2D, g->out);
-    g->glPixelStorei(GL_UNPACK_ROW_LENGTH, gs / 4);
-    g->glTexSubImage2D(GL_TEXTURE_2D, 0, x0 / 4, y0, w / 4, h, GL_RGBA, GL_UNSIGNED_BYTE, grey);
-    g->glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    g->glFinish();                              /* (A509: a staged upload into a busy texture can vanish; land it) */
-    if (g->hmap) {
-        /* the cached dma-heap target (heap_target): the driver's CPU copy into the
-         * imported pages sits in the CPU's cache; the GPU reads memory. Nothing
-         * in GL flushes it (the frames never write out from the CPU), so this
-         * does: END + WRITE cleans the buffer's lines to memory (the
-         * device's view runs differed on ~20 % of the pixels with the upload
-         * exact; the seeded greys, not the shader) */
-        struct dma_buf_sync sy = { DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE };
-        ioctl(g->hfd, DMA_BUF_IOCTL_SYNC, &sy);
-        sy.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
-        ioctl(g->hfd, DMA_BUF_IOCTL_SYNC, &sy);
-    }
-    for (int row = y0; row < y0 + h; row++) memset(g->drawn + (size_t)row * g->tw + x0 / 4, 1, (size_t)w / 4);
-    return g->glGetError() == GL_NO_ERROR ? 0 : -1;
-}
-
-/* the greys of a rect (x0 a multiple of 4, w too) as the block shader would
- * fetch them: how 0 = a compute program with the shader's own tx on the
- * texture the next view job would read (unit 10, out); how 1 = glReadPixels
- * of out (the frames' sampled readback path). Into grey (gs apart). Tells a
- * wrong texel apart from a wrong chain. -1: not done */
-int epd_ingest_dizzy_peek(epd_ingest *g, int x0, int y0, int w, int h, uint8_t *grey, int gs, int how)
-{
-    if (!g || x0 % 4 || w % 4 || w <= 0 || h <= 0 || x0 < 0 || y0 < 0 || x0 + w > g->pw || y0 + h > g->ph || !current(g)) return -1;
-    struct gdz *z = &g->dz;
-    if (how == 1) {
-        g->glBindFramebuffer(GL_FRAMEBUFFER, g->fbo);
-        g->glFinish();
-        for (int row = 0; row < h; row++)
-            g->glReadPixels(x0 / 4, y0 + row, w / 4, 1, GL_RGBA, GL_UNSIGNED_BYTE, grey + (size_t)row * gs);
-        return g->glGetError() == GL_NO_ERROR ? 0 : -1;
-    }
-    if (z->bst <= 0 && (gdz_block_setup(g) < 0)) { z->bst = -1; return -1; }
-    z->bst = 1;
-    if (!z->pprog) {
-        static const char *src =
-            "#version 310 es\nprecision highp int; precision highp float; precision highp sampler2D;\n"
-            "layout(local_size_x = 64) in;\n"
-            "layout(std430, binding = 1) writeonly buffer Out { uint o[]; };\n"
-            "uniform sampler2D grey;\nuniform ivec4 rect;  /* tx0, y0, ntx, ntexels */\nuniform ivec2 lim;\n"
-            "uvec4 tx(int x, int y) { return uvec4(round(texelFetch(grey, clamp(ivec2(x, y), ivec2(0), lim), 0) * 255.0)); }\n"
-            "void main() {\n  int id = int(gl_GlobalInvocationID.x);\n  if (id >= rect.w) return;\n"
-            "  uvec4 q = tx(rect.x + id % rect.z, rect.y + id / rect.z);\n"
-            "  o[id] = q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);\n}\n";
-        GLuint c = shader(g, GL_COMPUTE_SHADER, src);
-        if (!c) return -1;
-        GLuint p = g->glCreateProgram();
-        g->glAttachShader(p, c);
-        g->glLinkProgram(p);
-        g->glDeleteShader(c);
-        GLint ok = 0;
-        g->glGetProgramiv(p, GL_LINK_STATUS, &ok);
-        if (!ok) { g->glDeleteProgram(p); return -1; }
-        z->pprog = p;
-        g->glUseProgram(p);
-        g->glUniform1i(g->glGetUniformLocation(p, "grey"), 10);
-        g->glUniform2i(g->glGetUniformLocation(p, "lim"), g->tw - 1, g->ph - 1);
-        z->pu_rect = g->glGetUniformLocation(p, "rect");
-        z->glGenBuffers(1, &z->pbuf);
-    }
-    int ntx = w / 4, n = ntx * h;
-    size_t need = (size_t)n * 4;
-    g->glActiveTexture(GL_TEXTURE10);
-    g->glBindTexture(GL_TEXTURE_2D, g->out);
-    z->glBindBuffer(GL_SHADER_STORAGE_BUFFER, z->pbuf);
-    if (need > z->pcap) { z->glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)need, NULL, GL_STREAM_READ); z->pcap = need; }
-    z->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, z->pbuf);
-    g->glUseProgram(z->pprog);
-    g->glUniform4i(z->pu_rect, x0 / 4, y0, ntx, n);
-    z->glDispatchCompute((GLuint)((n + 63) / 64), 1, 1);
-    z->glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-    g->glFinish();
-    g->glUseProgram(g->prog);
-    const uint32_t *b = z->glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)need, GL_MAP_READ_BIT);
-    if (!b) return -1;
-    for (int row = 0; row < h; row++) memcpy(grey + (size_t)row * gs, b + (size_t)row * ntx, (size_t)ntx * 4);
-    z->glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
-    return g->glGetError() == GL_NO_ERROR ? 0 : -1;
-}
-
-/* ---- helpers ---- */
-static GLuint link_fs(epd_ingest *g, const char *fsrc)
-{
-    GLuint v = shader(g, GL_VERTEX_SHADER, vs), f = shader(g, GL_FRAGMENT_SHADER, fsrc);
-    if (!v || !f) return 0;
-    GLuint p = g->glCreateProgram();
-    g->glAttachShader(p, v);
-    g->glAttachShader(p, f);
-    g->glLinkProgram(p);
-    GLint ok = 0;
-    g->glGetProgramiv(p, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        char log[1024];
-        g->glGetProgramInfoLog(p, sizeof log, NULL, log);
-        fprintf(stderr, "epd-ingest: link: %s\n", log);
-        return 0;
-    }
-    return p;
-}
-
-void epd_ingest_stale(epd_ingest *g, epd_ingest_rect r)
-{
-    int x0 = r.x < 0 ? 0 : r.x, y0 = r.y < 0 ? 0 : r.y;      /* buffer rect -> panel rows x0..x1, cols pw - y1 .. pw - y0 */
-    int x1 = r.x + r.w > g->ph ? g->ph : r.x + r.w, y1 = r.y + r.h > g->pw ? g->pw : r.y + r.h;
-    if (x1 <= x0 || y1 <= y0) return;
-    int c0 = g->pw - y1, c1 = g->pw - y0;
-    for (int row = x0; row < x1; row++) memset(g->drawn + (size_t)row * g->tw + c0 / 4, 0, (size_t)((c1 + 3) / 4 - c0 / 4));
 }

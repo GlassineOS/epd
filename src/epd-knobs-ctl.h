@@ -61,7 +61,7 @@ static void epd_ctl_fn(const epd_knob *k, const char *v, void *ctx)
         if (!strncmp(v, "global", 6)) EPD_KS(epd_stream_qos, -1);
         else if (!strncmp(v, "off", 3)) EPD_KS(epd_stream_qos, -2);
         else if (!strncmp(v, "cpu:", 4)) EPD_KS(epd_stream_qos, atoi(v + 4));
-    } else if (k->p == &epd_ingest_sync) {      /* read by every ingest=cpu frame (epd-ingest.h) */
+    } else if (k->p == &epd_ingest_sync) {      /* read by every dma-buf frame (epd-ingest.h) */
         EPD_KS(epd_ingest_sync, epd_ingest_sync_of(v));
     }
 }
