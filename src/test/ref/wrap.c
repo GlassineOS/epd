@@ -97,6 +97,10 @@ void ref_set(ref_pol *r, int f, int v)
 }
 const char *ref_state_name(const ref_pol *r) { return state_name(r->p.state); }
 
+static int (*ref_busy_fn)(ref_box);
+static int wrap_busy(box b) { return ref_busy_fn(rb(b)); }
+void ref_area_busy(ref_pol *r, int (*fn)(ref_box b)) { ref_busy_fn = fn; r->p.area_busy = fn ? wrap_busy : NULL; }
+
 void ref_config(ref_pol *r, const char *cmd) { pol_config(&r->p, cmd); }
 int ref_cmd(ref_pol *r, const char *cmd, int64_t now, ref_acts *o)
 { actions a = {0}; int w = pol_cmd(&r->p, cmd, now, &a); out_acts(&a, o); return w; }

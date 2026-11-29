@@ -4281,6 +4281,15 @@ static int grab_busy(box b)
     epd_rect r = { PW - b.y1, b.x0, b.y1 - b.y0, b.x1 - b.x0 };      /* portrait -> panel, as send */
     return epd_stream_unclaimed(eng, r);
 }
+/* the policy's area_busy: pixels under b the engine still drives or has not
+ * claimed (a run's lanes, the run end's flash): a popup paint there is the
+ * in-run one, its grab at the cleanup, once they are free (no I10 wait) */
+static int area_busy(box b)
+{
+    if (!eng || box_empty(b)) return 0;
+    epd_rect r = { PW - b.y1, b.x0, b.y1 - b.y0, b.x1 - b.x0 };      /* portrait -> panel, as send */
+    return epd_stream_busy(eng, r);
+}
 /* the area an action touches: a full-panel send and the banner, everything */
 static box dfr_box(const action *a)
 {
@@ -5034,6 +5043,7 @@ int main(int argc, char **argv)
     pol_init(&pol, PH, PW);
     mo_init(&mo, PW);
     pol.log = vlog;
+    pol.area_busy = area_busy;
     if (getenv("GLASSINE_EPDD")) apply_cmd(getenv("GLASSINE_EPDD"));
     /* the frame source: X (the default), or sway's glassine-epd backend (see wl) */
     const char *srcv = getenv("GLASSINE_EPDD_SRC");

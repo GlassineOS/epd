@@ -224,6 +224,7 @@ struct eng_view {
      * stagger's held rects (read when it enters) */
     epd_rect unc[EPD_MAX_PENDING + STG_HOLD + 1];
     int nunc;
+    epd_rect lanes;             /* the lines a stagger run holds (its ldbox; until the takeover) */
 };
 
 struct epd_stream {
@@ -3353,8 +3354,10 @@ static void view_publish(epd_stream *s)
     v->nunc = 0;
     for (int i = 0; i < e->npend; i++) v->unc[v->nunc++] = e->pend[i].r;
     v->stag_on = 0;
+    v->lanes = (epd_rect){ 0, 0, 0, 0 };
 #ifdef EPD_GPU
     v->stag_on = s->stg.state == STG_ON;
+    if (s->stg.state != STG_OFF) v->lanes = s->stg.ldbox;
     for (int k = 0; k < s->stg.nhr; k++) v->unc[v->nunc++] = s->stg.hr[k];
     if (s->stg.wbox.w > 0) v->unc[v->nunc++] = s->stg.wbox;    /* (the direct path's takes not placed yet) */
 #endif
@@ -4212,6 +4215,30 @@ int epd_stream_unclaimed(epd_stream *s, epd_rect r)
     for (int i = 0; i < s->e.npend && !n; i++) n = rects_overlap(s->e.pend[i].r, r);
 #ifdef EPD_GPU
     for (int k = 0; k < s->stg.nhr && !n; k++) n = rects_overlap(s->stg.hr[k], r);
+#endif
+    pthread_mutex_unlock(&s->mu);
+    return n;
+}
+
+int epd_stream_busy(epd_stream *s, epd_rect r)
+{
+    if (!rect_clip(&r)) return 0;
+    if (epd_stream_unclaimed(s, r)) return 1;
+    if (epd_stream_inbox) {
+        static __thread struct eng_view v;
+        view_read(s, &v);
+        if (v.lanes.w > 0 && rects_overlap(v.lanes, r)) return 1;
+        for (int k = 0; k < v.nrun; k++) if (v.run[k].left > 0 && rects_overlap(v.run[k].r, r)) return 1;
+        return 0;
+    }
+    int n = 0;
+    pthread_mutex_lock(&s->mu);
+    for (int k = 0; k < EPD_MAX_UPD && !n; k++) {
+        const epd_run *u = &s->e.run[k];
+        n = u->nframes && !u->payback && u->frame < u->nframes && rects_overlap(u->r, r);
+    }
+#ifdef EPD_GPU
+    if (!n && s->stg.state != STG_OFF && s->stg.ldbox.w > 0) n = rects_overlap(s->stg.ldbox, r);
 #endif
     pthread_mutex_unlock(&s->mu);
     return n;
