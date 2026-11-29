@@ -423,9 +423,10 @@ long epd_line_lost(epd_engine *e, epd_lines *L);
 int epd_line_want_boxes(const epd_lines *L, epd_rect *out);
 void epd_line_want_clear(epd_lines *L, epd_rect r);
 void epd_lines_tick(epd_lines *L);
-/* any line of pr in state st (want: with WANT only); how many */
+/* any line of pr in state st (want: with WANT only); how many in each state
+ * (n[EPD_LN_PARKED] and so on; want: those with WANT only) */
 int epd_line_any(const epd_lines *L, epd_rect pr, unsigned st, int want);
-long epd_line_count(const epd_lines *L, epd_rect pr, unsigned st, int want);
+void epd_line_counts(const epd_lines *L, epd_rect pr, int want, long n[4]);
 
 /* pixels with a step in flight after frame s->f - 1 (tests) */
 long epd_stag_active(const epd_stag *s);

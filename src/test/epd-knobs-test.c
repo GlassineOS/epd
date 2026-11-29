@@ -54,6 +54,10 @@ static void ref_apply(const char *cmd, epd_stream *eng)
         int ms = atoi(v + 10);
         __atomic_store_n(&epd_stream_link_warm_ms, ms < 0 ? 0 : ms, __ATOMIC_RELAXED);
     }
+    if ((v = strstr(cmd, "lane_par_lines="))) {        /* (added with the table: an int, 0..) */
+        int n = atoi(v + 15);
+        __atomic_store_n(&epd_stream_lane_par_lines, n < 0 ? 0 : n, __ATOMIC_RELAXED);
+    }
     if (strstr(cmd, "link_log=on")) epd_stream_link_log = 1;
     if (strstr(cmd, "link_log=off")) epd_stream_link_log = 0;
     /* read by every claim (epd-engine.h epd_claim_kernel) */

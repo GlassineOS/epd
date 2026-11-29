@@ -868,6 +868,29 @@ static int stagger_suite(const char *wbf)
               s1.stag_chk_self_bad == s0.stag_chk_self_bad, "stagger (plane writer): check differences");
         CHECK(ng == 0, "stagger (plane writer): drained, %ld pixels not the plane's", ng);
     }
+    {   /* the target phase's parts (lane_place, lane_par_lines): a
+         * full-window scroll's phases mid-run place lines that are already
+         * ARMED (new targets alone); they count as lines to place, so the
+         * phases go to the pool like the run start's fresh arms. The run's
+         * steps each place ~150k lines (past any threshold): at least as many
+         * pool phases as cut steps after the first */
+        epd_stats s0, s1;
+        epd_stream_stats(s, &s0);
+        scroll(s, 10, 3);
+        epd_stream_wait_idle(s);
+        usleep(300000);
+        epd_stream_wait_idle(s);
+        epd_stream_stats(s, &s1);
+        unsigned long long subs = s1.stag_subs - s0.stag_subs, pool = s1.stag_ph_n[1] - s0.stag_ph_n[1], one = s1.stag_ph_n[0] - s0.stag_ph_n[0];
+        unsigned long long pl = s1.stag_ph_lines[1] - s0.stag_ph_lines[1], ol = s1.stag_ph_lines[0] - s0.stag_ph_lines[0];
+        fprintf(stderr, "epd-stream host: stagger (phase parts): %llu steps; phases on the pool %llu (%llu lines), in one part %llu (%llu lines); "
+                "run starts' phases %llu (%llu lines)\n", subs, pool, pl, one, ol,
+                (unsigned long long)(s1.stag_ph_ent - s0.stag_ph_ent), (unsigned long long)(s1.stag_ph_ent_lines - s0.stag_ph_ent_lines));
+        CHECK(subs >= 4, "stagger (phase parts): %llu steps (the case not reached)", subs);
+        CHECK(pool + 1 >= subs, "stagger (phase parts): %llu of %llu steps' phases on the pool (mid-run new targets not counted as lines to place?)", pool, subs);
+        CHECK(!one || ol / one < (unsigned long long)epd_stream_lane_par_lines, "stagger (phase parts): one-part phases of %llu lines on avg, past lane_par_lines",
+              one ? ol / one : 0);
+    }
     memset(grey, 0xff, sizeof grey);
     epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 0);
     epd_stream_wait_idle(s);

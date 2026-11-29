@@ -400,6 +400,7 @@ struct epd_stream {
          * state moves either way */
         int lrepark;            /* H to be re-parked at the next entry (after a loss) */
         int evd, evf;           /* evd: the evict is in T */
+        int inent;              /* stag_enter's target phase is running (its stats) */
         epd_rect evr;
         double sync0;           /* epd_dmabuf_sync_s at the entry */
     } stg;
@@ -2393,13 +2394,16 @@ static void ln_sync(int fd, unsigned fl, epd_rect r, size_t row)
  * arms and the target changes: rows split in parts, each part's rows of T
  * (and D, for its fresh arms) cleaned by the part itself before the frame can
  * see them (I4); the counters, the owed boxes and the rect noted for the GPU
- * merged here. The parts: one, unless the box holds many PARKED lines to
- * place (the resolve and the D clean, ~4 ms on one CPU over a window: the
- * pool's). Counted, not the box's height: the box is a union, two small
- * updates far apart or a tall narrow one span it with little to arm. Writing T alone is memory-bound: on one thread it costs what a
- * copy costs, and more threads make it slower (the device, 2026-11-28) */
+ * merged here. The parts: one, unless the box holds many lines to place
+ * (lane_par_lines, epd-knobs.h: WANT lines PARKED or ARMED, both a fresh arm's
+ * resolve and D clean and an armed line's new target; counted, not the box's
+ * height: the box is a union, two small updates far apart or a tall narrow
+ * one span it with little to place). The default keeps main's coverage (its
+ * rule: 256 rows or taller on the pool; a Chromium scroll had 329 of 330
+ * phases there and ran faster than with fresh arms alone counted, the device
+ * 2026-11-29); the crossover on the device is to be measured
+ * (test/epd-phase-bench.c, the "stagger phases" stats line), not known yet */
 #define LANE_PAR_ROWS 256       /* (a run end's evict or takeover this tall or taller: on the render pool) */
-#define LANE_PAR_LINES 8192     /* (this many PARKED lines to place or more: the arms on the render pool; ~131 kpx, an estimate) */
 static struct { epd_rect pr; int mark, wopen, all, n; epd_ln_part p[NREND]; } lane_pj;
 static void lane_part_sync(epd_stream *s, const epd_ln_part *o, epd_rect pr)
 {
@@ -2427,9 +2431,13 @@ static void lane_place(epd_stream *s, epd_rect pr, int mark)
      * GPU's; the CPU never writes it until the takeover; a resolve writes D
      * on lines it arms only), all of pr while an evict is out (the whole-box
      * clean was 3.07 ms a frame in a scroll) */
-    long npk = epd_line_count(&s->stg.L, pr, EPD_LN_PARKED, !mark);
-    int fr = npk > 0;
-    int nj = npk >= LANE_PAR_LINES && epd_stream_nwork > 1 ? epd_stream_nwork : 1;
+    double t0 = now();
+    long nst[4];
+    epd_line_counts(&s->stg.L, pr, !mark, nst);
+    long npl = nst[EPD_LN_PARKED] + nst[EPD_LN_ARMED];
+    int fr = nst[EPD_LN_PARKED] > 0;
+    int thr = __atomic_load_n(&epd_stream_lane_par_lines, __ATOMIC_RELAXED);
+    int nj = thr > 0 && npl >= thr && epd_stream_nwork > 1 ? epd_stream_nwork : 1;
     if (nj > NREND) nj = NREND;
     /* (W's rows opened here, once, if a line may be armed and the parts run
      * side by side: a part's resolve then only writes W, and the END below
@@ -2468,6 +2476,17 @@ static void lane_place(epd_stream *s, epd_rect pr, int mark)
     }
     if (armed) rect_union(&s->stg.ldbox, pr);
     s->st.stag_lane_arms++;
+    double ms = (now() - t0) * 1e3;
+    int c = nj > 1;
+    s->st.stag_ph_n[c]++;
+    s->st.stag_ph_lines[c] += (uint64_t)npl;
+    acc(&s->st.stag_ph_ms[c], &s->st.stag_ph_ms_max[c], ms);
+    if (s->stg.inent) {
+        s->st.stag_ph_ent++;
+        s->st.stag_ph_ent_lines += (uint64_t)npl;
+        s->st.stag_ph_ent_parts += (uint64_t)nj;
+        acc(&s->st.stag_ph_ent_ms_sum, &s->st.stag_ph_ent_ms_max, ms);
+    }
 }
 
 /* under the lock: a cut step over r into the lanes: its lines (r padded to
@@ -3083,7 +3102,9 @@ static void stag_enter(epd_stream *s)
         lane_take(s, s->stg.hr[k]);
         s->stg.n = s->stg.hn;
     }
+    s->stg.inent = 1;
     lane_phase(s);                  /* (the held steps armed now: the check's entry below takes T and D) */
+    s->stg.inent = 0;
     s->st.stag_enter_cpu_ms_sum += (now() - t0) * 1e3;
     s->stg.nhr = 0;
     s->stg.arm = 0;
