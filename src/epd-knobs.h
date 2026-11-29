@@ -97,6 +97,7 @@ enum { EPD_KN_LIVE, EPD_KN_OPEN };
     X(epd_stream_link_warm_ms, 30000, 30000, "link_warm", EPD_KN_INT, 0, INT_MAX, "", "", EPD_KN_LIVE) \
     X(epd_stream_qos,         -1, -1, "qos", EPD_KN_FN, 0, 0, "", "", EPD_KN_LIVE) /* (global, off, cpu:N; from the next link-up) */ \
     X(epd_stream_drive_overlap, 0, 0, "drive_overlap", EPD_KN_WORD, EPD_KN_KEEP, 0, "off|on", "GLASSINE_DRIVE_OVERLAP", EPD_KN_LIVE) /* (env: epd-drm.c at open) */ \
+    X(epd_stream_lane_par_lines, 2048, 2048, "lane_par_lines", EPD_KN_INT, 0, INT_MAX, "", "", EPD_KN_LIVE) /* (the target phase on the pool from this many lines to place; 0 = never) */ \
     X(epd_stream_upd_fifo,     0, 0, "", EPD_KN_INT, 0, 1, "", "", EPD_KN_LIVE) /* (the daemon: update_job + update_rt) */ \
     X(epd_stream_worker_rt,    0, 0, "worker_rt", EPD_KN_WORD, EPD_KN_KEEP, 0, "fifo|nice", "GLASSINE_WORKER_RT", EPD_KN_LIVE) /* (env: epd-drm.c at open, and the daemon) */
 

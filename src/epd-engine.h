@@ -207,6 +207,13 @@ typedef struct {
      * claim) */
     int cst;
     struct epd_pk *pk;                      /* packed and check: D/W/T (NULL: arrays) */
+    /* (host builds, EPD_HOST) the drive_overlap job's guard: parked(ctx, r)
+     * = every line of r is the CPU's (PARKED in the stream's line map). The
+     * job writes D/T in place while frames run, outside the window (I8); what
+     * keeps it safe is I3/I5 (it never claims a line the GPU owns), checked
+     * per part. NULL: no check */
+    int (*job_parked)(void *ctx, epd_rect r);
+    void *job_parked_ctx;
 } epd_engine;
 
 /* A claim (an update starting, epd_schedule) in three parts: the plan (run
@@ -393,7 +400,20 @@ typedef struct epd_pk {
      * when epd_advance finishes run s; a set bit for a row without one is only
      * a wasted scan). The finish reads only those rows (finish_mask) */
     uint64_t rows[EPD_MAX_UPD][(EPD_H + 63) / 64];
+    /* the window (I8): 1 while a frame is in flight (epd-drm.c's drive loop,
+     * its unlocked frame section: the upload, the submit and the fence, or the
+     * CPU render). Nothing writes D, W or T then; EPD_WIN checks it at the
+     * write sites in host builds (EPD_HOST), a no-op elsewhere */
+    int flight;
 } epd_pk;
+#ifdef EPD_HOST
+void epd_win_fail(const char *file, int line);      /* (aborts) */
+void epd_job_fail(const char *file, int line);      /* (aborts: the drive_overlap job over a line the GPU owns) */
+#define EPD_WIN(pk) do { const epd_pk *wk_ = (pk); \
+        if (wk_ && __atomic_load_n(&wk_->flight, __ATOMIC_ACQUIRE)) epd_win_fail(__FILE__, __LINE__); } while (0)
+#else
+#define EPD_WIN(pk) ((void)0)
+#endif
 /* claim_prefetch (; epd_claim_prefetch, -1 = GLASSINE_CLAIM_PREFETCH=1
  * at epd_init, default off): the in-place claim prefetches row y + 1's
  * lines of D, W, T and the target before row y (a device A/B: rows are 7.5 KB

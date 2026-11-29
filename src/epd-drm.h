@@ -74,6 +74,12 @@ typedef struct {
     uint64_t stag_lane_arms, stag_lane_ack_frames, stag_lane_ack_late, stag_lane_dskip, stag_lane_finarmed, stag_lane_par;
     /* ... run ends' evicts / takeovers on the pool, the evicts' time (ms) */
     uint64_t stag_lane_xpar, stag_evicts;
+    /* the target phase (lane_place): [0] one part on the drive thread, [1]
+     * in parts on the pool: phases, lines placed (WANT lines PARKED or
+     * ARMED), time (ms, summed, max); the run start's phase alone (stag_enter:
+     * its held steps): phases, lines, parts, ms */
+    uint64_t stag_ph_n[2], stag_ph_lines[2], stag_ph_ent, stag_ph_ent_lines, stag_ph_ent_parts;
+    double stag_ph_ms[2], stag_ph_ms_max[2], stag_ph_ent_ms_sum, stag_ph_ent_ms_max;
     double stag_lane_sync_ms_sum, stag_evict_ms_sum, stag_evict_ms_max;
     double stag_warm_ms_sum, stag_warm_ms_max;
     double stag_enter_ms_sum, stag_enter_ms_max, stag_exit_ms_sum, stag_exit_ms_max, stag_ms_sum, stag_ms_max, stag_sub_ms_sum, stag_sub_ms_max,

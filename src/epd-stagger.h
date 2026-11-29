@@ -345,7 +345,7 @@ void epd_stag_lane_mirror(epd_stag *s, const epd_engine *e, epd_rect r);
  * resolved first), left with WANT if it may not, else WANT cleared (its
  * differing greys owed); EVICTING: WANT kept. wopen: the caller opened W's rows for the
  * resolves (pool parts; else the first resolve does, epd_pk_w_rows). dall:
- * every row of the part's D noted for the clean (GLASSINE_DCLEAN_ALL), else
+ * every row of the part's D noted for the clean (an evict is out), else
  * only rows with a fresh arm. chk: count FIN words on ARMED lines (stays 0).
  * The caller syncs T's rows [ty0, ty1) and D's [dy0, dy1), then notes the
  * rect for the GPU.
@@ -408,6 +408,13 @@ typedef struct {
 } epd_ln_part;
 void epd_line_place(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_rect pr, int y0, int y1, int mark, int wopen, int dall, int chk,
                     epd_ln_part *o);
+/* the target phase's part i of n: rows [*y0, *y1) of pr (the parts cover pr's
+ * rows once, in order; banded == serial bit for bit, epd-line-test) */
+static inline void epd_line_part_rows(epd_rect pr, int i, int n, int *y0, int *y1)
+{
+    *y0 = pr.y + (int)((long)pr.h * i / n);
+    *y1 = pr.y + (int)((long)pr.h * (i + 1) / n);
+}
 epd_rect epd_line_mark(epd_lines *L, epd_rect r);
 epd_rect epd_line_evict(epd_engine *e, epd_lines *L, epd_rect r, const uint8_t *ack, epd_ln_count *c);
 long epd_line_takeover(epd_engine *e, epd_lines *L, epd_rect r, epd_ln_count *c);
@@ -416,8 +423,10 @@ long epd_line_lost(epd_engine *e, epd_lines *L);
 int epd_line_want_boxes(const epd_lines *L, epd_rect *out);
 void epd_line_want_clear(epd_lines *L, epd_rect r);
 void epd_lines_tick(epd_lines *L);
-/* any line of pr in state st (want: with WANT only) */
+/* any line of pr in state st (want: with WANT only); how many in each state
+ * (n[EPD_LN_PARKED] and so on; want: those with WANT only) */
 int epd_line_any(const epd_lines *L, epd_rect pr, unsigned st, int want);
+void epd_line_counts(const epd_lines *L, epd_rect pr, int want, long n[4]);
 
 /* pixels with a step in flight after frame s->f - 1 (tests) */
 long epd_stag_active(const epd_stag *s);

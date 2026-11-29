@@ -276,6 +276,10 @@
  * drive_overlap=on|off big claims go out as a job (its N bands on the workers)
  * and take effect two frames later; the stream thread never
  * waits for one (default off; live, from the next loop)
+ * lane_par_lines=N the stagger's target phase in parts on the worker pool when it
+ * places N lines or more (16-px lines with WANT, fresh arms and
+ * new targets; default 2048; 0 = one part always; live). The
+ * "stagger phases" stats line gives each side's ns per line
  * update_job=pool|main a burst's scan, commit and the levels of its big sends
  * (>= 0.25 Mpx) in parts on a pool, the main thread taking
  * parts too and waiting (default pool; main =
@@ -5527,6 +5531,17 @@ int main(int argc, char **argv)
                             es.stag_exits ? (double)es.stag_lane_ack_frames / es.stag_exits : 0,
                             (unsigned long long)es.stag_lane_ack_late, es.stag_frames ? es.stag_lane_sync_ms_sum / es.stag_frames : 0,
                             epd_dmabuf_partial == 1 ? "range" : "whole buffer");
+                if (es.stag_ph_n[0] + es.stag_ph_n[1])  /* (the target phase: one part vs the pool, per line; the run start's alone) */
+                    fprintf(stderr, "glassine-epdd-desktop: stagger phases: one part %llu (%llu lines, avg %.3f max %.2f ms, %.1f ns a line), "
+                            "pool %llu (%llu lines, avg %.3f max %.2f ms, %.1f ns a line); run start's %llu (avg %llu lines, %.1f parts, avg %.2f max %.2f ms); "
+                            "lane_par_lines=%d\n",
+                            (unsigned long long)es.stag_ph_n[0], (unsigned long long)es.stag_ph_lines[0], es.stag_ph_n[0] ? es.stag_ph_ms[0] / es.stag_ph_n[0] : 0, es.stag_ph_ms_max[0],
+                            es.stag_ph_lines[0] ? es.stag_ph_ms[0] * 1e6 / es.stag_ph_lines[0] : 0,
+                            (unsigned long long)es.stag_ph_n[1], (unsigned long long)es.stag_ph_lines[1], es.stag_ph_n[1] ? es.stag_ph_ms[1] / es.stag_ph_n[1] : 0, es.stag_ph_ms_max[1],
+                            es.stag_ph_lines[1] ? es.stag_ph_ms[1] * 1e6 / es.stag_ph_lines[1] : 0,
+                            (unsigned long long)es.stag_ph_ent, (unsigned long long)(es.stag_ph_ent ? es.stag_ph_ent_lines / es.stag_ph_ent : 0),
+                            es.stag_ph_ent ? (double)es.stag_ph_ent_parts / es.stag_ph_ent : 0, AVG(stag_ph_ent, stag_ph_ent),
+                            __atomic_load_n(&epd_stream_lane_par_lines, __ATOMIC_RELAXED));
                 if (es.stag_evicts)             /* (the run end's row work, the pool's share) */
                     fprintf(stderr, "glassine-epdd-desktop: stagger run ends: %llu evicts avg %.2f max %.2f ms, takeovers avg %.2f max %.2f ms, %llu of their row passes on the pool\n",
                             (unsigned long long)es.stag_evicts, es.stag_evict_ms_sum / es.stag_evicts, es.stag_evict_ms_max,
