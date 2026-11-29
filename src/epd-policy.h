@@ -93,6 +93,7 @@ static inline int shell_owns(box r, box s)
 #define STALL_MS 1000           /* a run whose last frame still moved fast (>= STALL_V) holds this long
                                  * through a pause of the app's frames (stall_ms=; 0 = off;
                                  * a stall must not end the run with a GC16 and a new ramp) */
+#define RUN_END_MERGE 0.9       /* coexist: a dirty box this much (area) inside a run's box joins its end refresh */
 #define STALL_V 0.3             /* screens/s: "still fast" (a fling that ends decays below it first) */
 #define WHEEL_HOLD_MS 1000      /* a wheel / touchpad scroll holds its run this long after a wheel event, as a
                                  * finger down does (wheel_hold_ms=; swipe gaps 0.3-1.2 s) */

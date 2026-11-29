@@ -2009,10 +2009,12 @@ static void scenario_late_video(void)
  * curve=off still=range). Returns the GC16s while the game draws; *cut2 = run
  * bursts sent as A2/2, *other = DUs at any other cut, *end_ms = the cleanup
  * after the last frame (-1: none) */
+static int game_coexist;                 /* the stream's coexist=on for game_run */
 static int game_run(int always, const char *cfg, int *cut2, int *other, int *end_ms)
 {
     policy p; pol_init(&p, W, H);
     p.has_engine = 1;
+    p.coexist = game_coexist;
     pol_config(&p, "quiet_ms=2000 motion=adaptive mmin=gc16 mmax=a2_2 curve=off still=range");
     if (cfg) pol_config(&p, cfg);
     int64_t now = 1000;
@@ -2072,6 +2074,125 @@ static void scenario_always(void)
     /* Clear (mmax=a2_8): its own cut */
     n = game_run(1, "mmax=a2_8", &k2, &ko, &end);
     CHECK(n == 0 && k2 == 0 && ko >= 50, "motion=always, Clear: %d GC16s, %d A2/2, %d A2/8", n, k2, ko);
+    /* coexist: the stall hold (a hiccup holds the run) keeps the end bound */
+    game_coexist = 1;
+    n = game_run(1, NULL, &k2, &ko, &end);
+    game_coexist = 0;
+    CHECK(n == 0 && ko == 0 && k2 >= 50, "motion=always, coexist: %d GC16s, %d A2/2, %d other DUs", n, k2, ko);
+    CHECK(end >= 0 && end <= 1300, "motion=always, coexist: cleanup %d ms after the last frame", end);
+}
+
+/* a motion=always game (SM64: the whole window every 30 ms, nobody touching)
+ * whose frames pause gap ms once (the shell's snapshot: ~500 ms) at 1 s, then
+ * go on for 1 s and stop. Returns the GC16s before the last frame; *runs =
+ * the runs entered (idle -> run), *end_ms = the cleanup after the last frame;
+ * j (optional) gets every action */
+static int hiccup_run(int coexist, int gap, box pwin, box ch2, int *runs, int *end_ms, journal *j)
+{
+    policy p; pol_init(&p, W, H);
+    p.has_engine = 1;
+    p.coexist = coexist;
+    pol_config(&p, "quiet_ms=2000 motion=adaptive mmin=gc16 mmax=a2_2 curve=off still=range");
+    int64_t now = 1000;
+    journal *jj = j ? j : calloc(1, sizeof *jj);
+    idle_until(&p, &now, 2000, jj);
+    jj->n = 0;
+    box ch = { pwin.x0, pwin.y0, pwin.x1, pwin.y1 };
+    int64_t start = now, hic = start + 1000, resume = hic + gap, stop = resume + 1000, first = 0, last_frame = 0, next = start;
+    int pend = 0, gc = 0, st0 = p.state, nf = 0;
+    *runs = 0; *end_ms = -1;
+    while (now < stop + 3000) {
+        now += 1;
+        if (now < stop && now >= next && (now < hic || now >= resume)) {
+            next = now + 30;
+            if (!pend) first = now;
+            pend++; pol_damage(&p, now); last_frame = now;
+        }
+        actions o = {0};
+        int r = pol_step(&p, now, 0, pend, first, &o);
+        if (r == STEP_BURST) {
+            box b = nf++ == 3 && !box_empty(ch2) ? ch2 : ch;    /* (ch2: one frame spans past the window) */
+            burst_in in = { now, one(b), pwin, PM_AUTO, 0, 0, BUSY_AUTO, 0, 1 };
+            pol_burst(&p, &in, &o);
+        }
+        if (r != STEP_NONE) pend = 0;
+        if (p.state == S_RUN && st0 != S_RUN) (*runs)++;
+        st0 = p.state;
+        for (int i = 0; i < o.n; i++)
+            if (o.a[i].kind == A_SEND && o.a[i].wf == WF_GC16) {
+                if (now < stop) gc++;
+                else if (now >= stop && *end_ms < 0) *end_ms = (int)(now - last_frame);
+            }
+        jadd(jj, &o);
+    }
+    if (!j) free(jj);
+    return gc;
+}
+/* every DU the run sent lies inside the GC16s sent after the last of them (nothing left dithered) */
+static int du_covered(const journal *j)
+{
+    int last_du = -1;
+    for (int i = 0; i < j->n; i++)
+        for (int k = 0; k < j->log[i].n; k++)
+            if (j->log[i].a[k].kind == A_SEND && j->log[i].a[k].wf == WF_DU) last_du = i;
+    for (int i = 0; i <= last_du; i++)
+        for (int k = 0; k < j->log[i].n; k++) {
+            const action *a = &j->log[i].a[k];
+            if (a->kind != A_SEND || a->wf != WF_DU) continue;
+            boxlist g = {0};
+            for (int m = last_du + 1; m < j->n; m++)
+                for (int q = 0; q < j->log[m].n; q++)
+                    if (j->log[m].a[q].kind == A_SEND && j->log[m].a[q].wf == WF_GC16) list_add(&g, j->log[m].a[q].b);
+            int in = 0;
+            for (int q = 0; q < g.n && !in; q++) in = box_inside(a->b, g.b[q]);
+            if (!in) return 0;
+        }
+    return 1;
+}
+static void scenario_always_hiccup(void)
+{
+    box win = { 0, 84, W - 2, 1870 };           /* the device's SM64 window (portrait) */
+    int runs, end, n;
+    /* before (coexist off): the hiccup ended the run, its cleanup flashed */
+    n = hiccup_run(0, 500, win, (box){0}, &runs, &end, NULL);
+    printf("always hiccup, coexist off: 500 ms gap: %d GC16 mid-run, %d runs, end %d ms\n", n, runs, end);
+    CHECK(n >= 1 && runs == 2, "always hiccup, coexist off: %d GC16, %d runs (the old behaviour: >= 1, 2)", n, runs);
+    /* coexist: a gap shorter than stall_ms holds the run */
+    n = hiccup_run(1, 500, win, (box){0}, &runs, &end, NULL);
+    printf("always hiccup, coexist on: 500 ms gap: %d GC16 mid-run, %d runs, end %d ms\n", n, runs, end);
+    CHECK(n == 0 && runs == 1, "always hiccup: 500 ms gap: %d GC16, %d runs (want 0, 1)", n, runs);
+    CHECK(end >= 0 && end <= 1300, "always hiccup: cleanup %d ms after the last frame", end);
+    /* a gap past stall_ms: the app is quiet, one cleanup there */
+    n = hiccup_run(1, 1200, win, (box){0}, &runs, &end, NULL);
+    printf("always hiccup, coexist on: 1200 ms gap: %d GC16 mid-run, %d runs, end %d ms\n", n, runs, end);
+    CHECK(n >= 1 && runs == 2, "always hiccup: 1200 ms gap: %d GC16, %d runs (want a cleanup in the gap, 2 runs)", n, runs);
+}
+/* the run end in ONE refresh (coexist): a dirty box mostly inside the run's
+ * box (one frame spanned the strip above the window: the log's 0,13-1402,1870
+ * vs the run's 0,84-1402,1870) joins the end flash; nothing is left dithered */
+static void scenario_run_end_one(void)
+{
+    box win = { 0, 84, W - 2, 1870 }, wide = { 0, 13, W - 2, 1870 };
+    journal *j = calloc(1, sizeof *j);
+    for (int co = 0; co <= 1; co++) {
+        int runs, end;
+        j->n = 0;
+        hiccup_run(co, 0, win, wide, &runs, &end, j);
+        int g = 0, cover = 0;
+        for (int i = 0; i < j->n; i++)
+            for (int k = 0; k < j->log[i].n; k++) {
+                const action *a = &j->log[i].a[k];
+                if (a->kind != A_SEND || a->wf != WF_GC16) continue;
+                g++;
+                cover |= box_inside(wide, a->b);
+            }
+        int ok = du_covered(j);
+        printf("run end, coexist %s: %d GC16 (end %d ms), one covers the union %d, every DU covered %d\n", co ? "on" : "off", g, end, cover, ok);
+        CHECK(ok, "run end, coexist %d: a DU left uncovered", co);
+        if (co) CHECK(g == 1 && cover, "run end, coexist: %d GC16s, union covered %d (want 1, 1)", g, cover);
+        else CHECK(g == 2, "run end, coexist off: %d GC16s (the old behaviour: 2)", g);
+    }
+    free(j);
 }
 
 /* whole frames (sway): in a run the read starts as the damage arrives; X (and
@@ -3276,6 +3397,8 @@ int main(void)
     scenario_paced_anim();
     scenario_late_video();
     scenario_always();
+    scenario_always_hiccup();
+    scenario_run_end_one();
     scenario_whole();
     scenario_rnote_ink();
     scenario_ink_debt();
