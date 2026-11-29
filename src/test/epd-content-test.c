@@ -142,6 +142,14 @@ static void sched(epd_engine *e)
     }
 }
 static void frame(epd_engine *e) { sched(e); epd_advance(e, NULL, NULL); }
+/* the stream's lines_busy (fast first) stood in for: ff_rect's lines busy while ff_on */
+static epd_rect ff_rect;
+static int ff_on;
+static int ff_busy(void *ctx, epd_rect r)
+{
+    (void)ctx;
+    return ff_on && r.x < ff_rect.x + ff_rect.w && ff_rect.x < r.x + r.w && r.y < ff_rect.y + ff_rect.h && ff_rect.y < r.y + r.h;
+}
 static void drain(epd_engine *e) { for (int k = 0; k < 100000 && !epd_idle(e); k++) frame(e); }
 /* the case's end: drained, no owed box, level = plane, the last drivers fit */
 static void finish(epd_engine *e, const char *name)
@@ -524,6 +532,57 @@ int main(int argc, char **argv)
             printf("epd-content: kept: %llu split starts, greys written over a kept rest %d times\n", (unsigned long long)(e->split_starts - ss0), kg);
             CHECK(e->split_starts > ss0, "kept: no update started around payback pixels (the case not reached)");
             CHECK(kg > 0, "kept: no greys written while a kept rest waited (the case not reached)");
+        }
+
+        /* fast first (the stream's lines_busy, coexist=on): an exact update
+         * over a line the lanes hold or want does not claim while it is so
+         * (wait_lines), a DU there is not held by it, the exact one claims
+         * once the line is free; with the pending queue full it claims at
+         * once (the WANT hand-off needs a slot) */
+        {
+            e = fresh(pb);
+            begin();
+            epd_rect g = { 320, 400, 400, 200 }, du = { 1200, 400, 200, 100 };
+            fill(g, 1);
+            ff_rect = (epd_rect){ g.x + 160, g.y + 50, 16, 4 };
+            ff_on = 1;
+            e->lines_busy = ff_busy;
+            e->lines_busy_ctx = NULL;
+            uint64_t w0 = e->wait_lines, w1;
+            sub(e, g, EPD_GC16, 0);
+            fill(du, 0);
+            sub(e, du, EPD_DU, 0);
+            for (int k = 0; k < 4; k++) frame(e);
+            int gc_held = !running(e, EPD_GC16) && e->npend == 1, du_ran = led_mode[EPD_DU] > 0;
+            ff_on = 0;
+            frame(e);
+            int gc_ran = running(e, EPD_GC16);
+            w1 = e->wait_lines - w0;
+            finish(e, "fast first");
+            /* the queue full: the first exact one claims although its line is busy */
+            e = fresh(pb);
+            begin();
+            ff_on = 1;
+            e->lines_busy = ff_busy;
+            ff_rect = (epd_rect){ 0, 0, EPD_W, EPD_H };
+            int nq = 0;
+            for (int k = 0; nq < EPD_MAX_PENDING; k++) {
+                epd_rect q = { 40 + (k % 45) * 40, 40 + (k / 45) * 40, 24, 24 };   /* (two 16-px cells of fill: never all white) */
+                fill(q, 1);
+                if (sub(e, q, EPD_GC16, 0)) nq++;
+            }
+            int full = e->npend == EPD_MAX_PENDING;
+            frame(e);
+            int one = running(e, EPD_GC16) && e->npend == EPD_MAX_PENDING - 1;
+            if (!one) printf("epd-content: fast first (queue full): running %d, %d pending\n", running(e, EPD_GC16), e->npend);
+            ff_on = 0;
+            finish(e, "fast first (queue full)");
+            e->lines_busy = NULL;
+            printf("epd-content: fast first (payback %d): the GC16 held %d, %llu waits for its lines, the DU beside it ran %d, "
+                   "the GC16 ran once free %d; queue full %d: one claimed at once %d\n", pb, gc_held,
+                   (unsigned long long)w1, du_ran, gc_ran, full, one);
+            CHECK(gc_held && du_ran && gc_ran, "fast first (payback %d): held %d, DU ran %d, GC16 ran once free %d", pb, gc_held, du_ran, gc_ran);
+            CHECK(full && one, "fast first (payback %d): queue full %d, the first claimed %d (a wait there would never end)", pb, full, one);
         }
 
         /* random */

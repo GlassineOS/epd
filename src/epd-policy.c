@@ -224,6 +224,7 @@ void pol_init(policy *p, int W, int H)
     p->cut_cur = -1;
     p->last_du = -1000;
     p->last_restack = -100000;
+    p->last_window = -100000;
     p->want_full = 1;
     p->state = S_IDLE;
 }
@@ -503,6 +504,7 @@ void pol_window(policy *p, box b, int64_t now)
     if (!awake(p) || b.x1 - b.x0 < WIN_MIN || b.y1 - b.y0 < WIN_MIN) return;
     list_add(&p->cand, b);
     p->last_restack = now;
+    p->last_window = now;
     if (p->log) p->log("window change %d,%d-%d,%d\n", b.x0, b.y0, b.x1, b.y1);
 }
 
@@ -1090,6 +1092,7 @@ static void gc16_cleans(policy *p, const boxlist *ch)
  * or, waiting for its end, starved it; the card itself is R_POPUP) */
 static int restacked(const policy *p, int64_t t)
 {
+    if (p->coexist) return t - p->last_window < RESTACK_MS;     /* (popups: none, see coexist) */
     int run = p->state == S_RUN;
     return (t - p->last_restack < RESTACK_MS && !(run && p->last_restack == p->last_gone)) ||
            (!run && t - p->last_popup < RESTACK_MS);

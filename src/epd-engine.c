@@ -3939,6 +3939,13 @@ static int pend_blocked_(epd_engine *e, epd_pend *p)
     return 0;
 }
 
+/* GC16, GL16, DU4: the modes a lane cannot stand in for */
+static int lane_exact(int mode)
+{
+    int b = EPD_MODE_BASE(mode);
+    return b == EPD_GC16 || b == EPD_GL16 || b == EPD_DU4;
+}
+
 /* may start around payback pixels (epd_set_nonblock) */
 static int splittable(const epd_engine *e, const epd_pend *p)
 {
@@ -3974,6 +3981,10 @@ int epd_schedule(epd_engine *e)
             e->ink_around++;
         }
         if (ok && blocked && !split) { ok = 0; e->wait_pixel++; }
+        if (ok && e->lines_busy && e->npend < EPD_MAX_PENDING && lane_exact(p->mode) && e->lines_busy(e->lines_busy_ctx, p->r)) {
+            ok = 0;                     /* fast first: the lanes' lines before an exact claim (I5) */
+            e->wait_lines++;
+        }
         for (int s = 0; ok && s < RUN_SLOTS; s++) if (!e->run[s].nframes) { slot = s; break; }
         if (ok && slot < 0) e->wait_slot++;
         if (!ok || slot < 0) { i++; continue; }

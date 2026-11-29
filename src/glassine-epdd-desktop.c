@@ -275,7 +275,14 @@
  * stream thread runs at FIFO 51 (above the workers)
  * drive_overlap=on|off big claims go out as a job (its N bands on the workers)
  * and take effect two frames later; the stream thread never
- * waits for one (default off; live, from the next loop)
+ * waits for one (default off; live, from the next loop).
+ * Refused while coexist=on (a log line)
+ * coexist=on|off lanes and LUT updates side by side (unified step 5a,
+ * default off; live; also GLASSINE_COEXIST): during a stagger
+ * run every black/white partial (DU, a popup's card, a pen
+ * piece) joins it wherever it lands and nothing but an exact
+ * update off the run's lines ends the run; an exact update
+ * does not claim over lines the lanes hold or want (fast first)
  * lane_par_lines=N the stagger's target phase in parts on the worker pool when it
  * places N lines or more (16-px lines with WANT, fresh arms and
  * new targets; default 2048; 0 = one part always; live). The
@@ -5524,11 +5531,12 @@ int main(int argc, char **argv)
                 memset(&dzr, 0, sizeof dzr);
                 if (es.stag_entries || es.stag_frames)
                     fprintf(stderr, "glassine-epdd-desktop: stagger: %llu runs (on avg %.1f max %.1f ms [cpu %.1f], off avg %.1f max %.1f ms), "
-                            "%llu cut steps taken (+%llu held, %llu given back, %llu updates joined, %llu exact ones waited for the end), ended %llu quiet %llu other, %llu frames avg %.2f max %.2f ms (submit avg %.2f max %.2f)\n",
+                            "%llu cut steps taken (+%llu held, %llu given back, %llu updates joined, %llu exact ones waited for the end, %llu for their lines), ended %llu quiet %llu other, %llu frames avg %.2f max %.2f ms (submit avg %.2f max %.2f); coexist=%s\n",
                             (unsigned long long)es.stag_entries, AVG(stag_enter, stag_entries),
                             es.stag_entries ? es.stag_enter_cpu_ms_sum / es.stag_entries : 0, AVG(stag_exit, stag_exits),
                             (unsigned long long)es.stag_subs, (unsigned long long)es.stag_held, (unsigned long long)es.stag_flushed,
-                            (unsigned long long)es.stag_joined, (unsigned long long)es.stag_exact_wait, (unsigned long long)es.stag_end_quiet, (unsigned long long)es.stag_end_other, (unsigned long long)es.stag_frames, AVG(stag, stag_frames), AVG(stag_sub, stag_frames));
+                            (unsigned long long)es.stag_joined, (unsigned long long)es.stag_exact_wait, (unsigned long long)es.wait_lines, (unsigned long long)es.stag_end_quiet, (unsigned long long)es.stag_end_other, (unsigned long long)es.stag_frames, AVG(stag, stag_frames), AVG(stag_sub, stag_frames),
+                            __atomic_load_n(&epd_stream_coexist, __ATOMIC_RELAXED) ? "on" : "off");
                 if (es.stag_warms || es.stag_first)
                     fprintf(stderr, "glassine-epdd-desktop: stagger warm: %llu warms (avg %.2f max %.2f ms, %llu finished pixels resolved), %llu runs started by their first cut (stagger_entry=%s)\n",
                             (unsigned long long)es.stag_warms, AVG(stag_warm, stag_warms), (unsigned long long)es.stag_warm_px,
@@ -5842,6 +5850,7 @@ int main(int argc, char **argv)
         if (!pend.n) ew0 = -2;
         else if (ew0 == -2) ew0 = ew;
         pol_engine(&pol, ew);
+        pol.coexist = __atomic_load_n(&epd_stream_coexist, __ATOMIC_RELAXED) != 0;    /* (live: popups no window change) */
         if (wl_true.n && !inking && !held) true_frames(dpy, root, &pend, &first_dmg, t);
         double tps = MP_ON ? tsec() : 0;
         int st = pol_step(&pol, t, inking, held ? 0 : pend.n, first_dmg, &out);
@@ -6011,6 +6020,7 @@ int main(int argc, char **argv)
         }
         if (ctl < 0) pf[1].fd = -1;
         pol_engine(&pol, eng_wait(&pend));
+        pol.coexist = __atomic_load_n(&epd_stream_coexist, __ATOMIC_RELAXED) != 0;
         /* (held damage waits for the settle: settle_timeout wakes it, not a 0 ms coalesce) */
         int timeout = pol_timeout(&pol, now_ms(), inking, settling ? 0 : pend.n);
         if (tapd.n && (timeout < 0 || timeout > COALESCE_MS)) timeout = COALESCE_MS;
