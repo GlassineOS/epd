@@ -827,13 +827,35 @@ static void cleanup(policy *p, int64_t now, actions *out)
      * every pixel; a partial skips those the controller believes are right) */
     if ((p->run_bursts >= RUN_BURSTS && box_area(p->run_box) / screen > p->du_max) || (p->run_cut && !box_empty(p->run_box))) {
         int flash = p->run_end == RUN_END_FLASH || ghosted(p, p->run_box) || p->run_cut;
-        grab(out, p->run_box);
-        send_gc16(p, out, p->run_box, flash ? M_AREA : M_PART, who, now);
         int k = 0;                      /* DU areas it doesn't cover: partial below */
         for (int i = 0; i < p->dirty.n; i++)
             if (!box_inside(p->dirty.b[i], p->run_box)) p->dirty.b[k++] = p->dirty.b[i];
         p->dirty.n = k;
-        list_drop_inside(&p->ptr_dirty, p->run_box);
+        /* coexist: ONE refresh per run end. A dirty box mostly inside the run's
+         * (>= RUN_END_MERGE of its area: the run's frames plus a strip beside
+         * the window, SM64's 0,13-1402,1870 vs the run's 0,84-1402,1870) that
+         * would get the same mode goes into the run end's refresh (the union,
+         * one grab): sent apart it was a second flash of nearly the same
+         * pixels whose grab waited for the first one's claim */
+        box rb = p->run_box;
+        if (p->coexist && p->dirty.n) {
+            int dmode = p->clean_full || p->run_cut ? M_AREA : M_PART;
+            list_fold(&p->dirty, 2);    /* (as the dirty list's own refresh below folds it) */
+            k = 0;
+            for (int i = 0; i < p->dirty.n; i++) {
+                box d = p->dirty.b[i];
+                if ((flash ? M_AREA : M_PART) == dmode &&
+                    box_area(box_clip(d, p->run_box)) >= RUN_END_MERGE * box_area(d)) {
+                    if (p->log) p->log("run end: %d,%d-%d,%d joins its refresh\n", d.x0, d.y0, d.x1, d.y1);
+                    rb = box_union(rb, d);
+                } else p->dirty.b[k++] = d;
+            }
+            p->dirty.n = k;
+            list_drop_inside(&p->dirty, rb);
+        }
+        grab(out, rb);
+        send_gc16(p, out, rb, flash ? M_AREA : M_PART, who, now);
+        list_drop_inside(&p->ptr_dirty, rb);
     }
     /* ink_clean=damage: the strokes' cleanup is a DU of the app's content (it
      * replaces the pen's previews, no flash); the greys go to the ink debt */
@@ -1306,9 +1328,13 @@ int pol_burst(policy *p, const burst_in *in, actions *out)
         }
     }
     /* Content: a frame moving fast arms the stall hold, a slower or still one
-     * in the run's window (the decay) disarms it; elsewhere (a clock) nothing */
+     * in the run's window (the decay) disarms it; elsewhere (a clock) nothing.
+     * coexist: a motion=always frame arms it too (its speed is "not measured",
+     * 0): a hiccup shorter than stall_ms (SM64 behind the shell's ~500 ms
+     * snapshot) ended the run in two flashes the next frames waited ~1 s
+     * behind; a gap past stall_ms is the app really quiet, its cleanup then */
     if (ch.n) {
-        if (in->moving && in->speed >= STALL_V) p->stall_t = t;
+        if ((in->moving && in->speed >= STALL_V) || (p->coexist && in->always)) p->stall_t = t;
         else {
             int in_run = box_empty(p->run_win);
             for (int i = 0; i < ch.n && !in_run; i++) in_run = !box_empty(box_clip(ch.b[i], p->run_win));
