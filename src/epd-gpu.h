@@ -106,7 +106,10 @@ void epd_gpu_stag_target(epd_gpu *g, epd_rect r);
  * rank order (a wave one group). 1 on, 0 in place (timing), -1: GLASSINE_STAG_CREMAP
  * (default on); the same results either way */
 /* frames straight into the target's image (1, GLASSINE_STAG_DIRECT default) or
- * through the words texture and an emit pass into its framebuffer (0) */
+ * through the words texture and the emit pass into its framebuffer (0): the
+ * composed program (the template | the lanes' words | the LUT term over a
+ * LUT box, empty until mixed frames), over the emit box (this frame's boxes
+ * and what the last frame wrote into that target) */
 void epd_gpu_stag_set_direct(epd_gpu *g, int on);
 void epd_gpu_stag_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, int target);
 void epd_gpu_stag_read(epd_gpu *g, epd_stag *s, epd_rect r, int hot);
@@ -127,7 +130,9 @@ extern double epd_gpu_bp4_ms[4];
  * (GL_EXT_disjoint_timer_query) and adds the pass's and the template pass's
  * GPU ms to epd_gpu_stag_ms[0], [1]; [2] counts the frames. A frame goes
  * straight into its target (image stores, GL_EXT_EGL_image_storage) once the
- * target was drawn whole; GLASSINE_STAG_DIRECT=0: through the template pass */
+ * target was drawn whole; GLASSINE_STAG_DIRECT=0: through the emit pass. A
+ * ctl 4 frame has no timer queries, in the emit pass either, unless
+ * GLASSINE_BP4_TIMER=1 */
 extern double epd_gpu_stag_ms[3];
 
 #endif
