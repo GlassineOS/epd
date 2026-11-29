@@ -119,6 +119,10 @@ c -DEPD_HOST -I/usr/include/libdrm -o $B/epd-stream-test ../epd-drm.c ../epd-eng
 $B/epd-stream-test "$WBF" 1 host > "$V/stream.log" 2>&1 && grep "epd-stream host" "$V/stream.log" || { tail -30 "$V/stream.log"; false; }
 
 # the claim pass: banded, packed and in-place forms == the serial pass, bit for bit
+# the target phase in one part vs on a pool (lane_par_lines' crossover; a smoke run here, the numbers
+# that count come from the device: epd-phase-bench WBF -c 4-7 -n 31)
+c -o $B/epd-phase-bench ../epd-engine.c ../epd-stagger.c epd-phase-bench.c -lpthread
+$B/epd-phase-bench "$WBF" -n 3 > "$V/phase.log" 2>&1 && grep -E 'crossover|ok$' "$V/phase.log" || { tail -20 "$V/phase.log"; false; }
 c -o $B/epd-claim-bench epd-claim-bench.c -lpthread -lm
 $B/epd-claim-bench "$WBF" -t 3 -n 300 > "$V/claim.log" 2>&1 && tail -1 "$V/claim.log" || { tail -20 "$V/claim.log"; false; }
 KERNEL=packed $B/epd-claim-bench "$WBF" -t 3 -n 300 > "$V/claim-packed.log" 2>&1 && tail -1 "$V/claim-packed.log" || { tail -20 "$V/claim-packed.log"; false; }
