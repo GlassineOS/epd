@@ -3981,9 +3981,12 @@ int epd_schedule(epd_engine *e)
             e->ink_around++;
         }
         if (ok && blocked && !split) { ok = 0; e->wait_pixel++; }
-        if (ok && e->lines_busy && e->npend < EPD_MAX_PENDING && lane_exact(p->mode) && e->lines_busy(e->lines_busy_ctx, p->r)) {
-            ok = 0;                     /* fast first: the lanes' lines before an exact claim (I5) */
-            e->wait_lines++;
+        if (ok && e->lines_busy && lane_exact(p->mode)) {
+            int lb = e->lines_busy(e->lines_busy_ctx, p->r);
+            if (lb > 1 || (lb && e->npend < EPD_MAX_PENDING)) {
+                ok = 0;                 /* fast first: the lanes' lines before an exact claim (I5) */
+                e->wait_lines++;
+            }
         }
         for (int s = 0; ok && s < RUN_SLOTS; s++) if (!e->run[s].nframes) { slot = s; break; }
         if (ok && slot < 0) e->wait_slot++;

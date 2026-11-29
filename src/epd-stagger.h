@@ -365,7 +365,10 @@ void epd_stag_lane_mirror(epd_stag *s, const epd_engine *e, epd_rect r);
  * number of boxes); WANT stays
  * epd_line_want_clear: WANT cleared on the lines of r (a box handed to
  * someone else, once it took it)
- * epd_lines_tick: age + 1 on every line (every 4 frames; saturating) */
+ * epd_lines_tick: age + 1 on every line (every 4 frames; saturating)
+ * epd_lines_rest: every line's age at its maximum (a line map whose lines
+ * have not changed for long; the state and counters kept)
+ * epd_line_any_young: any line of pr whose age is below age (0: none) */
 #define EPD_LN_PX 16
 #define EPD_LN_W (EPD_W / EPD_LN_PX)
 #define EPD_LN_N ((size_t)EPD_LN_W * EPD_H)
@@ -423,6 +426,8 @@ long epd_line_lost(epd_engine *e, epd_lines *L);
 int epd_line_want_boxes(const epd_lines *L, epd_rect *out);
 void epd_line_want_clear(epd_lines *L, epd_rect r);
 void epd_lines_tick(epd_lines *L);
+void epd_lines_rest(epd_lines *L);
+int epd_line_any_young(const epd_lines *L, epd_rect pr, unsigned age);
 /* any line of pr in state st (want: with WANT only); how many in each state
  * (n[EPD_LN_PARKED] and so on; want: those with WANT only) */
 int epd_line_any(const epd_lines *L, epd_rect pr, unsigned st, int want);

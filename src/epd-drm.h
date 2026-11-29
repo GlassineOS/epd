@@ -72,6 +72,13 @@ typedef struct {
      * run (a popup's DU, a pen piece), exact ones that waited for its end */
     uint64_t stag_joined, stag_exact_wait;
     uint64_t stag_claim_lanes;              /* (host builds) I5 at the claim: exact updates started over lines not PARKED or with WANT (stays 0) */
+    /* coexist=on, the engine beside the lanes: updates the engine started in
+     * a stagger frame, mixed frames (lanes and LUT updates in one frame),
+     * runs a mixed frame ended (no GPU mixed frames yet: the either/or
+     * path); (host builds) busy W pixels on a line not PARKED after a
+     * stagger frame's claims and place (I5, stays 0), pixels of a mixed frame
+     * driven by both the lanes and a LUT update (stays 0) */
+    uint64_t stag_lut_claims, stag_mixed, stag_end_mixed, stag_busy_np, stag_mixed_both;
     uint64_t stag_lane_arms, stag_lane_ack_frames, stag_lane_ack_late, stag_lane_dskip, stag_lane_finarmed, stag_lane_par;
     /* ... run ends' evicts / takeovers on the pool, the evicts' time (ms) */
     uint64_t stag_lane_xpar, stag_evicts;
@@ -230,6 +237,12 @@ int epd_stream_levels_lost(epd_stream *s);
 extern void (*epd_stream_host_flip)(uint32_t fb, const uint32_t *words, int lines);
 extern void (*epd_stream_host_applied)(uint32_t id, int kind, epd_rect r);
 extern int epd_stream_host_slow_sched_us;
+/* coexist=on: a frame with lanes and LUT updates (a mixed frame) made on the
+ * CPU reference: the lanes' words of the GPU's frame (the stagger check
+ * holds them equal to the twin's) OR the engine's (epd_render_rows), so the
+ * engine runs beside the lanes. 0 (default): a mixed frame ends the run, as
+ * on the device until the GPU makes mixed frames */
+extern int epd_stream_host_mixed;
 #endif
 /* knobs; defaults = the old behaviour (see epd-drm.c) */
 /* epd_stream_nwork: 1..4 threads per frame's render/copy (default 4) */

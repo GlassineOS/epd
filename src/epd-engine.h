@@ -220,8 +220,10 @@ typedef struct {
      * (marked for the lanes, placed after the claims of the same window). An
      * exact update (GC16, GL16, DU4) over such a line does not claim: it
      * waits (wait_lines), so the fast content there goes first and no LUT
-     * pixel lands on a line the lanes take (I5). Never while the pending
-     * queue is full (WANT handed to the engine needs a slot). NULL: none */
+     * pixel lands on a line the lanes take (I5). 1 (a line with WANT, or
+     * one that changed less than the rest time ago) is not honoured while
+     * the pending queue is full (WANT handed to the engine needs a slot); 2
+     * (a line ARMED or EVICTING: the GPU owns its D) always is. NULL: none */
     int (*lines_busy)(void *ctx, epd_rect r);
     void *lines_busy_ctx;
 } epd_engine;
