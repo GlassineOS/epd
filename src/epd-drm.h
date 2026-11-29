@@ -120,6 +120,12 @@ int epd_stream_free_ms(epd_stream *s, epd_rect r);
  * content plane there, not read: a second content written over r now would
  * be the one it shows). glassine-epdd-desktop's grab waits on it (I10) */
 int epd_stream_unclaimed(epd_stream *s, epd_rect r);
+/* whether the pixels of r are busy: an update over r has not claimed, a LUT
+ * update runs over r, or a stagger run's lanes hold lines under r (not every
+ * line PARKED: from the run's first arm to its takeover). A second content
+ * committed over r now would wait (I10). The policy's popup paint asks it
+ * per rect (policy.area_busy) */
+int epd_stream_busy(epd_stream *s, epd_rect r);
 /* the engine's DC record (epd_dc_stats): largest |net drive frames|, pixels beyond limit */
 void epd_stream_dc(epd_stream *s, int limit, int *max_abs, long *over);
 /* the DC record (panel order, EPD_W x EPD_H) and the levels, copied under the lock */

@@ -2609,6 +2609,124 @@ static void scenario_popup_run_ink(void)
     }
 }
 
+/* a popup paint over pixels the engine still drives (area_busy: the run
+ * end's flash, the lanes before their takeover, an earlier paint): the in-run
+ * paint, the DU and the box on the dirty list, no grab (it would wait for the
+ * DU's claim, I10); the cleanup waits until the box is free, then grabs and
+ * GC16s it; a box beside the busy pixels paints as before (DU, grab, GC16);
+ * the same for what a popup uncovered; busy for good: the cleanup after
+ * BUSY_HOLD_MAX_MS. No hook: as before */
+static box busy_box;
+static int64_t busy_until, busy_clock;
+static int busy_fn(box b) { return busy_clock < busy_until && !box_empty(box_clip(b, busy_box)); }
+static int grabs_over(const journal *j, int from, box b)
+{
+    int n = 0;
+    for (int i = from; i < j->n; i++)
+        for (int k = 0; k < j->log[i].n; k++) n += j->log[i].a[k].kind == A_GRAB && !box_empty(box_clip(j->log[i].a[k].b, b));
+    return n;
+}
+static int gc16_over_j(const journal *j, int from, box b)
+{
+    int n = 0;
+    for (int i = from; i < j->n; i++)
+        for (int k = 0; k < j->log[i].n; k++) {
+            const action *a = &j->log[i].a[k];
+            n += a->kind == A_SEND && a->wf == WF_GC16 && !box_empty(box_clip(a->b, b));
+        }
+    return n;
+}
+/* one mode for everything (single): its cleanup drops what waits, so a busy
+ * popup box is not held; the burst is the same with or without area_busy */
+static void popup_busy_single(void)
+{
+    box card = { 676, 103, 1383, 1173 }, hint = { 659, 87, 1399, 1190 };
+    int na[2] = { 0, 0 }, gr[2] = { 0, 0 }, gc[2] = { 0, 0 };
+    for (int h = 0; h < 2; h++) {
+        policy p; pol_init(&p, W, H);
+        p.has_engine = 1;
+        pol_config(&p, "motion=adaptive still=range mmin=a2_4 mmax=a2_4");
+        if (h) p.area_busy = busy_fn;
+        int64_t now = 1000;
+        journal *j = calloc(1, sizeof *j);
+        idle_until(&p, &now, 3000, j);
+        busy_box = (box){ 0, 0, W, H }; busy_until = INT64_MAX; busy_clock = now;
+        int n0 = j->n;
+        pol_popup(&p, hint, now);
+        now += 30;
+        burst(&p, &now, one(card), (box){ 0, 0, W, H }, PM_AUTO, j);
+        na[h] = j->log[j->n - 1].n; gr[h] = grabs_over(j, n0, card); gc[h] = gc16_over_j(j, n0, card);
+        CHECK(!h || !p.busy_held.n, "popup over busy pixels, single mode: %d boxes held", p.busy_held.n);
+        free(j);
+    }
+    CHECK(na[0] == na[1] && gr[0] == gr[1] && gc[0] == gc[1], "popup over busy pixels, single mode: %d actions, %d grabs, %d GC16 (without area_busy %d, %d, %d)",
+          na[1], gr[1], gc[1], na[0], gr[0], gc[0]);
+}
+static void scenario_popup_busy(void)
+{
+    popup_busy_single();
+    box card = { 676, 103, 1383, 1173 }, bar = { 1319, 13, 1386, 71 }, hint = { 659, 87, 1399, 1190 };
+    for (int c = 0; c < 5; c++) {   /* 0 popup over busy, 1 gone over busy, 2 card busy + bar free, 3 busy for good, 4 no hook */
+        static const char *nm[5] = { "popup over busy pixels", "popup gone over busy pixels", "popup: the card busy, the bar not",
+                                     "popup over pixels busy for good", "popup, no area_busy" };
+        policy p; pol_init(&p, W, H);
+        p.has_engine = 1;
+        if (c != 4) p.area_busy = busy_fn;
+        int64_t now = 1000;
+        journal *j = calloc(1, sizeof *j);
+        idle_until(&p, &now, 3000, j);
+        if (c == 1) {                       /* (the popup first, settled) */
+            pol_popup(&p, hint, now);
+            now += 100;
+            burst(&p, &now, one(card), (box){ 0, 0, W, H }, PM_AUTO, j);
+            idle_until(&p, &now, now + 3000, j);
+        }
+        busy_box = (box){ 0, 994, 1402, 1870 };     /* (a run end's flash below; the card reaches into it) */
+        busy_until = c == 3 ? INT64_MAX : now + 700;
+        busy_clock = now;
+        int n0 = j->n;
+        if (c == 1) pol_popup_gone(&p, hint, now); else pol_popup(&p, hint, now);
+        boxlist ch = one(card);
+        if (c == 2) list_add(&ch, bar);
+        now += 30;
+        burst(&p, &now, ch, (box){ 0, 0, W, H }, PM_AUTO, j);
+        const actions *b = &j->log[j->n - 1];
+        int du = kinds(b, A_SEND, WF_DU), grc = grabs_over(j, n0, card), gcc = gc16_over_j(j, n0, card);
+        if (c == 4) {
+            CHECK(du == 1 && grc == 1 && gcc == 1, "%s: %d DU, %d grabs, %d GC16 over the card: not the popup's paint", nm[c], du, grc, gcc);
+            free(j);
+            continue;
+        }
+        CHECK(du == (c == 2 ? 2 : 1) && grc == 0 && gcc == 0 && dirty_has(&p, card),
+              "%s: the burst sent %d DU, %d grabs + %d GC16 over the card (dirty %d): not the DU only, the box held", nm[c], du, grc, gcc,
+              dirty_has(&p, card));
+        if (c == 2)
+            CHECK(grabs_over(j, n0, bar) == 1 && gc16_over_j(j, n0, bar) == 1, "%s: the bar: %d grabs, %d GC16 (want its paint at once)", nm[c],
+                  grabs_over(j, n0, bar), gc16_over_j(j, n0, bar));
+        int64_t free_at = c == 3 ? now + BUSY_HOLD_MAX_MS : busy_until;
+        int n1 = j->n;
+        while (now < free_at - 10) {        /* quiet, but busy: no cleanup of the card */
+            now += 10; busy_clock = now;
+            actions o = {0};
+            pol_step(&p, now, 0, 0, 0, &o);
+            jadd(j, &o);
+        }
+        CHECK(grabs_over(j, n1, card) == 0 && gc16_over_j(j, n1, card) == 0, "%s: the cleanup grabbed the card %d times while busy",
+              nm[c], grabs_over(j, n1, card));
+        int64_t t_free = now;
+        while (now < t_free + 500) {
+            now += 10; busy_clock = now;
+            actions o = {0};
+            pol_step(&p, now, 0, 0, 0, &o);
+            jadd(j, &o);
+        }
+        CHECK(grabs_over(j, n1, card) == 1 && gc16_over_j(j, n1, card) == 1 && p.state == S_IDLE && !p.busy_held.n,
+              "%s: once free: %d grabs, %d GC16 over the card, state %s, %d held (want the cleanup's one each)", nm[c],
+              grabs_over(j, n1, card), gc16_over_j(j, n1, card), state_name(p.state), p.busy_held.n);
+        free(j);
+    }
+}
+
 /* a tooltip closes at a touch-down that starts a scroll (GNOME
  * Software): the stroke's frames are the run's cut A2, not GC16 partials of
  * "what the popup uncovered" */
@@ -3112,6 +3230,7 @@ int main(void)
     scenario_popup_swap();
     scenario_popup_close();
     scenario_popup_run_ink();
+    scenario_popup_busy();
     scenario_popup_over_game();
     scenario_popup_close_scroll();
     scenario_run_wait();

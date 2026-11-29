@@ -177,6 +177,7 @@ enum { BUSY_AUTO = 0, BUSY_ON = 1, BUSY_OFF = 2 };
 #define ENG_HOLD_MAX_MS 1500    /* pace=engine: a run's quiet starts when the engine is free, at most this long after the last damage */
 #define ENG_PACE_MAX_MS 1000    /* pace=engine: the engine's wait holds a read at most this long after the last one */
 #define POPUP_MS 1000           /* a popup mapped this recently paints fast (pol_popup) */
+#define BUSY_HOLD_MAX_MS 2000   /* the cleanup waits at most this long for a popup box's busy pixels (area_busy) */
 #define POPUP_BESIDE 16384      /* px: changes outside the popup that still ride its paint */
 #define GTW ((1404 + GTILE - 1) / GTILE)
 #define GTH ((1872 + GTILE - 1) / GTILE)
@@ -371,6 +372,13 @@ typedef struct {
     int64_t last_popup;
     int64_t popup_cut;          /* the last_popup whose card a burst cut out and DU'd (once a popup) */
     int64_t last_gone;          /* a popup unmapped (pol_popup_gone) */
+    /* the engine: are the pixels under b still busy (a run's lanes, an update
+     * not claimed or still running over b)? NULL: never. A popup paint over
+     * busy pixels is the in-run one (the DU, the box on the dirty list), and
+     * the cleanup waits until those boxes are free (busy_held) */
+    int (*area_busy)(box b);
+    boxlist busy_held;          /* popup paints held because their pixels were busy */
+    int64_t busy_t;             /* the first of them */
     void (*log)(const char *fmt, ...);   /* optional verbose log */
 } policy;
 

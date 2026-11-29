@@ -171,7 +171,7 @@ static void forget(policy *p)
     p->dirty.n = 0; p->inked.n = 0; p->ink_rec.n = 0; p->ink_held = 0;
     p->inkd.n = 0; p->inkr.n = 0; p->ink_debt.n = 0;
     memset(p->ink_tile, 0, sizeof p->ink_tile); p->ink_tiles = 0;
-    p->cand.n = 0; p->stale.n = 0; p->popup.n = 0; p->ptr_dirty.n = 0;
+    p->cand.n = 0; p->stale.n = 0; p->popup.n = 0; p->ptr_dirty.n = 0; p->busy_held.n = 0;
     p->run_bursts = 0; p->run_box = (box){0}; p->run_win = (box){0};
     p->run_cut = 0; p->run_always = 0; p->run_said = 0;
     p->m_w = 0; p->m_level = LV_GC16; p->m_down_since = 0; p->stall_t = 0;
@@ -579,6 +579,25 @@ static int ink_in(const policy *p, box b, int64_t t)
     return 0;
 }
 
+/* a popup paint's rect over pixels the engine still drives or has not
+ * claimed (area_busy: a run's lanes, the run end's flash, an earlier paint):
+ * its grab would wait for its DU's claim (I10) and hold the damage over it,
+ * so it gets the in-run paint, the DU now and the box on the dirty list */
+static int busy_at(const policy *p, box b) { return p->area_busy && p->area_busy(b); }
+static void hold_busy(policy *p, box b, int64_t t)
+{
+    if (!p->busy_held.n) p->busy_t = t;
+    list_add(&p->busy_held, b);
+}
+/* the cleanup waits while a box held so is still busy (its grab would wait
+ * for the DU's claim), BUSY_HOLD_MAX_MS at most */
+static int busy_waits(const policy *p, int64_t now)
+{
+    if (!p->busy_held.n || !p->area_busy || now - p->busy_t >= BUSY_HOLD_MAX_MS) return 0;
+    for (int i = 0; i < p->busy_held.n; i++) if (p->area_busy(p->busy_held.b[i])) return 1;
+    return 0;
+}
+
 /* the changed rects inside what the pen just inked (+- INK_AA_PX), the others
  * small ones (<= du_max: a DU anyway; Rnote its undo button and
  * scrollbar change with every stroke); at least one inside */
@@ -775,7 +794,7 @@ static void cleanup(policy *p, int64_t now, actions *out)
     if (single(p)) {
         if (p->log) p->log("single mode: cleanup dropped (%d dirty, %d stale)\n", p->dirty.n, p->stale.n);
         p->stale.n = 0;
-        p->dirty.n = 0; p->ink_held = 0; p->inkd.n = 0; p->inkr.n = 0; p->ptr_dirty.n = 0;
+        p->dirty.n = 0; p->ink_held = 0; p->inkd.n = 0; p->inkr.n = 0; p->ptr_dirty.n = 0; p->busy_held.n = 0;
         p->run_bursts = 0; p->run_box = (box){0}; p->run_win = (box){0};
         p->run_cut = 0; p->run_always = 0; p->run_said = 0;
         p->m_w = 0; p->m_level = LV_GC16; p->m_down_since = 0;
@@ -862,7 +881,7 @@ static void cleanup(policy *p, int64_t now, actions *out)
         }
         p->ptr_dirty.n = 0;
     }
-    p->dirty.n = 0; p->ink_held = 0;
+    p->dirty.n = 0; p->ink_held = 0; p->busy_held.n = 0;
     p->run_bursts = 0; p->run_box = (box){0}; p->run_win = (box){0};
     p->run_cut = 0; p->run_always = 0; p->run_said = 0;
     p->m_w = 0; p->m_level = LV_GC16; p->m_down_since = 0;
@@ -1018,7 +1037,9 @@ int pol_step(policy *p, int64_t now, int inking, int pend_n, int64_t first_dmg, 
          * superseded) */
         int eng_busy = engine_paced(p) && p->eng_wait > 0 && now - p->last_dmg < ENG_HOLD_MAX_MS;
         if (eng_busy) p->eng_held = now;
-        if (!eng_busy && p->state != S_IDLE && !pend_n && !inking && !p->inked.n && clean_waits(p) && ptr_rested(p, now)) {
+        /* (out of a run: not while a popup box held for busy pixels is still busy) */
+        if (!eng_busy && p->state != S_IDLE && !pend_n && !inking && !p->inked.n && clean_waits(p) && ptr_rested(p, now) &&
+            (p->state == S_RUN || !busy_waits(p, now))) {
             int w = clean_wait(p, now);
             if (w >= 0 && clean_left(p, now, w) <= 0) {
                 if (w > p->idle_ms && p->log) p->log("run end after %d ms quiet (the app's frame gap)\n", w);
@@ -1053,7 +1074,9 @@ int pol_step(policy *p, int64_t now, int inking, int pend_n, int64_t first_dmg, 
  * 250 ms later both went over the stroke: "renders twice") */
 static void gc16_cleans(policy *p, const boxlist *ch)
 {
-    for (int i = 0; i < ch->n; i++) { list_drop_inside(&p->dirty, ch->b[i]); list_drop_inside(&p->ptr_dirty, ch->b[i]); }
+    for (int i = 0; i < ch->n; i++) {
+        list_drop_inside(&p->dirty, ch->b[i]); list_drop_inside(&p->ptr_dirty, ch->b[i]); list_drop_inside(&p->busy_held, ch->b[i]);
+    }
     if (p->state == S_CLEANUP && !clean_waits(p) && !p->inked.n)
         to(p, S_IDLE);                      /* (nothing left to clean) */
 }
@@ -1366,20 +1389,33 @@ int pol_burst(policy *p, const burst_in *in, actions *out)
      * engine it rides the run's lanes), the box on the dirty list: the
      * cleanup's GC16 gives the greys once the area is quiet. A box the pen
      * inked within the rest time (popup=du, ink first: no exact refresh
-     * under an active pen): the same */
+     * under an active pen): the same. And a box over pixels that are still
+     * busy (area_busy: the run end's flash, the lanes before their takeover,
+     * an earlier paint not claimed or still running): its DU claims when
+     * they come free, the grab would wait for that claim (I10, ~0.5 s each
+     * behind a flash, the damage over it held meanwhile); the cleanup brings
+     * its greys once the box is free (busy_waits) */
     case R_POPUP: {
         list_fold(&ch, 3);
-        int run = p->state == S_RUN, held = 0;
+        int run = p->state == S_RUN, held = 0, busy = 0;
         if (p->popup_fast == 2 || run)          /* popup=du: dithered DU first (A2 on the engine) */
             for (int i = 0; i < ch.n; i++) send(p, out, ch.b[i], WF_DU, M_PART, t);
         for (int i = 0; i < ch.n; i++) {
-            if (run || (p->popup_fast == 2 && ink_in(p, ch.b[i], t))) { list_add(&p->dirty, ch.b[i]); held++; continue; }
+            int bz = !run && p->popup_fast == 2 && !single(p) && busy_at(p, ch.b[i]);   /* (single: its cleanup drops dirty) */
+            if (run || bz || (p->popup_fast == 2 && ink_in(p, ch.b[i], t))) {
+                list_add(&p->dirty, ch.b[i]);
+                if (bz) { hold_busy(p, ch.b[i], t); busy++; }
+                held++;
+                continue;
+            }
             if (p->popup_fast == 2) grab(out, ch.b[i]);
             send_gc16(p, out, ch.b[i], M_PART, G_FOREIGN, t);
         }
         if (held) pending(p);
-        if (p->log) p->log(held == ch.n ? "popup paint: DU, the GC16 when quiet (%s)\n" : p->popup_fast == 2 ? "popup paint: DU + GC16\n" : "popup paint: GC16\n",
-                           run ? "a run" : "the pen");
+        const char *why = run ? "a run" : busy ? "busy pixels" : "the pen";
+        if (p->log && held == ch.n) p->log("popup paint: DU, the GC16 when quiet (%s)\n", why);
+        else if (p->log && held) p->log("popup paint: DU + GC16, %d of %d boxes when quiet (%s)\n", held, ch.n, why);
+        else if (p->log) p->log(p->popup_fast == 2 ? "popup paint: DU + GC16\n" : "popup paint: GC16\n");
         return p->popup_fast == 2 || run ? (p->popup_dither ? C_DITHER : C_THRESH) : C_ALL;
     }
     /* what a popup uncovered: a quick repaint (the user's decision: Q13 in
@@ -1389,21 +1425,32 @@ int pol_burst(policy *p, const burst_in *in, actions *out)
      * when the area is quiet (the pen inked there within the rest time: the
      * box on the dirty list). Code note against it: before, this was one
      * GC16 and no DU, because "popup=du's DU there left grey ghosts".
+     * Over busy pixels (the popup's own GC16 still running, a flash): as a
+     * popup's paint there, the GC16 when the box is free.
      * popup=fast: one GC16 partial, as before. No run */
     case R_GONE: {
         list_fold(&ch, 3);
-        int du = p->popup_fast == 2, held = 0;
+        int du = p->popup_fast == 2, held = 0, busy = 0;
         for (int i = 0; i < ch.n; i++) {
             list_drop_inside(&p->stale, ch.b[i]);
             if (du) send(p, out, ch.b[i], WF_DU, M_PART, t);
         }
         for (int i = 0; i < ch.n; i++) {
-            if (du && ink_in(p, ch.b[i], t)) { list_add(&p->dirty, ch.b[i]); held++; continue; }
+            int bz = du && !single(p) && busy_at(p, ch.b[i]);
+            if (bz || (du && ink_in(p, ch.b[i], t))) {
+                list_add(&p->dirty, ch.b[i]);
+                if (bz) { hold_busy(p, ch.b[i], t); busy++; }
+                held++;
+                continue;
+            }
             if (du) grab(out, ch.b[i]);
             send_gc16(p, out, ch.b[i], M_PART, G_FOREIGN, t);
         }
         if (held) pending(p);
-        if (p->log) p->log(!du ? "popup gone paint: GC16\n" : held == ch.n ? "popup gone paint: DU, the GC16 when the pen is quiet\n" : "popup gone paint: DU + GC16\n");
+        if (p->log && !du) p->log("popup gone paint: GC16\n");
+        else if (p->log && held == ch.n) p->log("popup gone paint: DU, the GC16 when %s\n", busy ? "its pixels are free" : "the pen is quiet");
+        else if (p->log && held) p->log("popup gone paint: DU + GC16, %d of %d boxes when quiet (%s)\n", held, ch.n, busy ? "busy pixels" : "the pen");
+        else if (p->log) p->log("popup gone paint: DU + GC16\n");
         return du ? (p->popup_dither ? C_DITHER : C_THRESH) : C_ALL;
     }
     case R_INK_RE:

@@ -63,7 +63,14 @@ if $CC -o "$V/x" "$V/x.c" $xlibs 2>/dev/null; then
         ../epd-motion.c ../epd-engine.c ../epd-comp.c ../epd-brush.c epd-stream-stub.c $xlibs -lm -lpthread 2>"$V/dw" ||
         { cat "$V/dw"; false; }
     $B/epdd-defer-test
-else echo "epd-stream-stub, epdd-defer-test: skipped (no X11 / EGL to link the daemon)"; fi
+    # a popup right behind a run's end (its flash still running): the in-run paint, no grab
+    # waiting behind the flash, the greys at the quiet cleanup, nothing lost (virtual clock)
+    $CC -O2 -Wall -o $B/epdd-popbusy-test epdd-popbusy-test.c ../epd-wl.c ../epd-ingest.c ../epd-policy.c \
+        ../epd-motion.c ../epd-engine.c ../epd-comp.c ../epd-brush.c epd-stream-stub.c $xlibs -lm -lpthread \
+        -Wl,--wrap=epd_wl_flush 2>"$V/pw" || { cat "$V/pw"; false; }
+    $B/epdd-popbusy-test 2>"$V/pb" || { cat "$V/pb"; false; }
+    grep '^epdd-popbusy' "$V/pb"
+else echo "epd-stream-stub, epdd-defer-test, epdd-popbusy-test: skipped (no X11 / EGL to link the daemon)"; fi
 
 # the device adapter (epd.conf) all the programs read: the waveform path, glassine-epdd's old
 # parser, the old battery reader, pen and touch names, the sample conf
