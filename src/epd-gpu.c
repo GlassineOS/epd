@@ -197,7 +197,7 @@ struct epd_gpu {
         int lr, lwarn;
         GLuint lp;
         GLint lm_box, lm_fid;
-        GLint e_pw, e_box;
+        GLint e_pw, e_box, e_lbox;
         int direct;                             /* frames written straight into the target (GLASSINE_STAG_DIRECT, default 1) */
         /* timer queries (epd_gpu_stag_timer): the pass, the template pass */
         GLuint tq[2];
@@ -239,7 +239,12 @@ struct epd_gpu {
  * columns 8 * (word - DATA_COL0) .. + 7, the first in the top bits.
  * Per pixel state: a 16-bit code, slot << 10 | target << 5 | level (IDLE for
  * a pixel no update drives), two per 32-bit component, the 8 pixels of a word
- * in one RGBA32UI texel: one fetch per word, then one LUT fetch per pixel. */
+ * in one RGBA32UI texel: one fetch per word, then one LUT fetch per pixel.
+ * With STAG (and HEAPW) it is the emit program of the staggered steps, the
+ * composed pass of a mixed frame (unified step 5, doc 15 §4.4): the template
+ * ORed with the lanes' words WD everywhere and with the LUT term of the codes
+ * in W inside the LUT box lbox only; an empty lbox is the old template pass
+ * (tpl | WD), bit for bit. */
 #define STR_(x) #x
 #define STR(x) STR_(x)
 static const char *vs =
@@ -252,7 +257,6 @@ static const char *fs =
     "#version 300 es\n"
     "precision highp float; precision highp int; precision highp usampler2D;\n"
     "uniform usampler2D tpl;   /* R32UI EPD_LINE x EPD_LINES: control template */\n"
-    "#ifndef STAG\n"            /* (the stagger's template pass reads WD alone) */
     "uniform highp sampler2D W; /* the codes in shared memory, unorm (HEAPW 16:\n"
     "                              ABGR16161616 EPD_W/4 x EPD_H, 4 px a texel; 8: ABGR8888 EPD_W/2, 2) */\n"
     "#if HEAPW == 16\n"
@@ -263,14 +267,14 @@ static const char *fs =
     "  return uvec4(a.x | a.y << 8, a.z | a.w << 8, b.x | b.y << 8, b.z | b.w << 8);\n"
     "}\n"
     "#endif\n"
-    "#endif\n"
     "uniform usampler2D lut;   /* R8UI 1024 x EPD_MAX_UPD: each run's current frame */\n"
     "uniform int pw;           /* flat view: words per wire line; 0 = 2D */\n"
     "uniform ivec4 box;        /* words [x, y) x lines [z, w) to draw */\n"
     "out vec4 o;\n"
     "uint ph(uint v) { return texelFetch(lut, ivec2(int(v & 1023u), int(v >> 10)), 0).r & 3u; }\n"
-    "#ifdef STAG\n"
+    "#ifdef STAG\n"            /* (the emit program: the composed one, epd_gpu_stag_frame) */
     "uniform usampler2D WD;    /* staggered steps: the frame's data words (EPD_W/8 x EPD_H) */\n"
+    "uniform ivec4 lbox;       /* words [x, y) x lines [z, w) of the LUT term (empty: none) */\n"
     "#endif\n"
     "void main() {\n"
     "  ivec2 c = ivec2(gl_FragCoord.xy);\n"
@@ -282,10 +286,13 @@ static const char *fs =
     "  if (y >= 0 && y < " STR(EPD_H) " && gx >= 0 && gx < " STR(EPD_W) " / 8) {\n"
     "#if defined(STAG)\n"
     "    w |= texelFetch(WD, ivec2(gx, y), 0).r;\n"
-    "#else\n"
+    "    if (c.x >= lbox.x && c.x < lbox.y && c.y >= lbox.z && c.y < lbox.w) {\n"
+    "#endif\n"
     "    uvec4 a = cd(gx * 2, y), b = cd(gx * 2 + 1, y);\n"
     "    w |= ph(a.x) << 14 | ph(a.y) << 12 | ph(a.z) << 10 | ph(a.w) << 8 |\n"
     "         ph(b.x) << 6 | ph(b.y) << 4 | ph(b.z) << 2 | ph(b.w);\n"
+    "#if defined(STAG)\n"
+    "    }\n"
     "#endif\n"
     "  }\n"
     "  o = vec4(uvec4(w, w >> 8, w >> 16, w >> 24) & 255u) / 255.0;\n"
@@ -746,6 +753,29 @@ int epd_gpu_starts(epd_gpu *g, const epd_engine *e, const uint32_t *was, epd_rec
     return merge_rects(out, n);
 }
 
+/* The emit box (unified step 5, doc 15-unified-finish-design "Step 5 in
+ * cuts"): a target (a scanout buffer, or the own texture) remembers one box,
+ * the words [x0, x1) x lines [y0, y1) whose drive bits the last frame written
+ * into it may have set (tg->prev). A frame draws the union of its lanes box,
+ * its LUT box and that remembered box (else old drive words stay on the wire
+ * outside it) and leaves lanes box | LUT box remembered. Boxes are words x
+ * lines; empty = EMIT_EMPTY (inverted, so the min/max union ignores it). A
+ * direct frame (image stores over the whole data area) leaves the data area
+ * remembered. Returns 0 when u is empty (nothing to draw). */
+#define EMIT_EMPTY { EPD_LINE, 0, EPD_LINES, 0 }
+static int emit_box(struct target *tg, const int lanes[4], const int lutb[4], int u[4])
+{
+    int now[4] = { lanes[0] < lutb[0] ? lanes[0] : lutb[0], lanes[1] > lutb[1] ? lanes[1] : lutb[1],
+                   lanes[2] < lutb[2] ? lanes[2] : lutb[2], lanes[3] > lutb[3] ? lanes[3] : lutb[3] };
+    const int *pv = tg->prev;
+    u[0] = now[0] < pv[0] ? now[0] : pv[0];
+    u[1] = now[1] > pv[1] ? now[1] : pv[1];
+    u[2] = now[2] < pv[2] ? now[2] : pv[2];
+    u[3] = now[3] > pv[3] ? now[3] : pv[3];
+    memcpy(tg->prev, now, sizeof now);
+    return u[0] < u[1] && u[2] < u[3];
+}
+
 void epd_gpu_render(epd_gpu *g, const epd_engine *e, int target)
 {
     struct target *tg = &g->t[target];
@@ -772,12 +802,11 @@ void epd_gpu_render(epd_gpu *g, const epd_engine *e, int target)
         bind(g, 2, g->lut);     /* (its own: the stagger's units overlap 0-2, AT on 2) */
         g->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1024, n, GL_RED_INTEGER, GL_UNSIGNED_BYTE, g->lutrows);
     }
-    /* draw what runs now and what this target got last time (its data bits go) */
-    int *pv = tg->prev;
-    int u[4] = { b[0] < pv[0] ? b[0] : pv[0], b[1] > pv[1] ? b[1] : pv[1],
-                 b[2] < pv[2] ? b[2] : pv[2], b[3] > pv[3] ? b[3] : pv[3] };
-    memcpy(pv, b, sizeof b);
-    if (u[0] >= u[1] || u[2] >= u[3]) return;
+    /* draw what runs now and what this target got last time (its data bits go):
+     * the emit box of a frame with no lanes, the LUT box b */
+    int u[4];
+    static const int none[4] = EMIT_EMPTY;
+    if (!emit_box(tg, none, b, u)) return;
     g->glBindFramebuffer(GL_FRAMEBUFFER, tg->fbo);
     g->glViewport(0, 0, tg->w, tg->h);
     /* the main shader's units bound each draw: the stagger binds its own
@@ -1631,12 +1660,12 @@ int epd_gpu_stag_open(epd_gpu *g)
         if (g->sg.gen_q && g->sg.begin_q && g->sg.end_q && g->sg.get_q && ex && strstr(ex, "GL_EXT_disjoint_timer_query"))
             g->sg.gen_q(2, g->sg.tq);
     }
-    {                                           /* the template pass: fs with STAG defined */
+    {                                           /* the emit program: fs with HEAPW and STAG defined (the composed pass) */
         static const char ver3[] = "#version 300 es\n";
-        size_t n = strlen(fs) + 32;
+        size_t n = strlen(fs) + 64;
         char *src = malloc(n);
         if (!src) return -2;
-        snprintf(src, n, "%s#define STAG 1\n%s", ver3, fs + strlen(ver3));
+        snprintf(src, n, "%s#define HEAPW %d\n#define STAG 1\n%s", ver3, g->hfmt, fs + strlen(ver3));
         GLuint v = shader(g, GL_VERTEX_SHADER, vs), f = shader(g, GL_FRAGMENT_SHADER, src);
         free(src);
         if (!v || !f) return -2;
@@ -1650,9 +1679,12 @@ int epd_gpu_stag_open(epd_gpu *g)
         g->sg.pemit = p;
         g->glUseProgram(p);
         g->glUniform1i(g->glGetUniformLocation(p, "tpl"), 0);
+        g->glUniform1i(g->glGetUniformLocation(p, "W"), 1);    /* (as the main program's: not unit 0, tpl's type) */
+        g->glUniform1i(g->glGetUniformLocation(p, "lut"), 2);
         g->glUniform1i(g->glGetUniformLocation(p, "WD"), GS_WD);
         g->sg.e_pw = g->glGetUniformLocation(p, "pw");
         g->sg.e_box = g->glGetUniformLocation(p, "box");
+        g->sg.e_lbox = g->glGetUniformLocation(p, "lbox");
     }
     stag_lanes_park(g);
     g->glUseProgram(g->prog);
@@ -2443,7 +2475,8 @@ void epd_gpu_stag_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, int targe
              * see freedreno/msm) */
             static int bt = -1;
             if (bt < 0) bt = getenv("GLASSINE_BP4_TIMER") && atoi(getenv("GLASSINE_BP4_TIMER")) > 0;
-            b4_frame(g, p, f, tg, direct, tm && bt);
+            tm = tm && bt;              /* (and none in the emit pass of such a frame either) */
+            b4_frame(g, p, f, tg, direct, tm);
             b4 = 1;
             goto emit;
         }
@@ -2630,9 +2663,13 @@ void epd_gpu_stag_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, int targe
     g->glMemoryBarrier(GL_ALL_BARRIER_BITS);
     prof(g, EPD_GPU_PROF_CLAIM);
 emit:;
-    int b[4] = { DATA_COL0, DATA_COL0 + GW, DATA_LINE0, DATA_LINE0 + EPD_H }, *pv = tg->prev;
+    /* the emit box: the lanes' words cover the whole data area (WD is written
+     * whole); the LUT box is empty until mixed frames (step 5.3: the box of
+     * the engine's running updates, its rows and W uploaded before the first
+     * dispatch, Wt and lut bound for the draw below) */
+    int b[4] = { DATA_COL0, DATA_COL0 + GW, DATA_LINE0, DATA_LINE0 + EPD_H }, lb[4] = EMIT_EMPTY, u[4];
     if (direct) {                       /* (written whole: a slot frame after it redraws the data area) */
-        memcpy(pv, b, sizeof b);
+        memcpy(tg->prev, b, sizeof b);
         g->glUseProgram(g->prog);
         if (tm && !b4) {
             GLuint64 ns = 0;
@@ -2642,16 +2679,17 @@ emit:;
         }
         return;
     }
-    /* the words into the target: the whole data area (+ what it got last) */
-    int u[4] = { b[0] < pv[0] ? b[0] : pv[0], b[1] > pv[1] ? b[1] : pv[1],
-                 b[2] < pv[2] ? b[2] : pv[2], b[3] > pv[3] ? b[3] : pv[3] };
-    memcpy(pv, b, sizeof b);
+    /* the words into the target: the composed pass over the emit box (the
+     * whole data area + what it got last); one writer per scanout word, no
+     * image store into it in this frame */
+    emit_box(tg, b, lb, u);
     bind(g, GS_WD, g->sg.WD);
     g->glBindFramebuffer(GL_FRAMEBUFFER, tg->fbo);
     g->glViewport(0, 0, tg->w, tg->h);
     g->glUseProgram(g->sg.pemit);
     g->glUniform1i(g->sg.e_pw, tg->pw);
     g->glUniform4i(g->sg.e_box, u[0], u[1], u[2], u[3]);
+    g->glUniform4i(g->sg.e_lbox, lb[0], lb[1], lb[2], lb[3]);
     if (tg->pw) {
         int r0 = (u[2] * tg->pw + u[0]) / FLAT_W, r1 = ((u[3] - 1) * tg->pw + u[1] + FLAT_W - 1) / FLAT_W;
         g->glScissor(0, r0, FLAT_W, r1 - r0);

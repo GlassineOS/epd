@@ -199,6 +199,11 @@ if [ $have_gl = 1 ]; then
     STAG_HASH=1 STAG_GPU_ONLY=1 STAG_CTL4=1 GLASSINE_CLAIM_STATE=packed \
         $B/epd-stagger-gpu "$RW" 120 > "$RD/15-stag" 2>&1 &
     rp="$rp $!:15-stag"
+    # the same with stagger_direct=0: every stagger frame through the emit program (the composed
+    # pass, unified step 5) instead of image stores; its values == the direct run's, line for line
+    STAG_HASH=1 STAG_GPU_ONLY=1 STAG_CTL4=1 GLASSINE_CLAIM_STATE=packed GLASSINE_STAG_DIRECT=0 \
+        $B/epd-stagger-gpu "$RW" 120 > "$V/stag-nd" 2>&1 &
+    rp="$rp $!:stag-nd"
 fi
 rbad=0; rgpu=0; rwhy="no EGL/gbm"
 for j in $rp; do
@@ -207,11 +212,19 @@ for j in $rp; do
         rwhy=$(sed -n -e 's/^skip: //p' -e 's/^\(no GPU\): part 2 skipped$/\1/p' -e 's/^\(no GLES 3.1\): part 2 skipped$/\1/p' "$RD/15-stag" | head -1)
         rm -f "$RD/15-stag"; continue
     fi
+    if [ "${j#*:}" = stag-nd ]; then [ $r = 77 ] && { rm -f "$V/stag-nd"; continue; }
+        echo "unified-ref: FAIL: stagger_direct=0 exited $r"; tail -20 "$V/stag-nd"; rbad=1; continue; fi
     echo "unified-ref: FAIL: ${j#*:} exited $r"; tail -20 "$RD/${j#*:}"*; rbad=1
 done
 [ -f "$RD/15-stag" ] && rgpu=1
 [ $rgpu = 1 ] || echo "unified-ref: stag lines skipped (${rwhy:-the test exited 77 without a reason})"
 [ $rbad = 0 ] || false
+if [ -f "$V/stag-nd" ]; then
+    grep '^ref stag/' "$RD/15-stag" | sort > "$V/stag-d.ref"; grep '^ref stag/' "$V/stag-nd" | sort > "$V/stag-nd.ref"
+    if [ -s "$V/stag-d.ref" ] && cmp -s "$V/stag-d.ref" "$V/stag-nd.ref"; then
+        echo "unified-ref: stagger_direct=0: $(wc -l < "$V/stag-nd.ref") stag values equal to the direct run's"
+    else echo "unified-ref: FAIL: stagger_direct=0 differs from the direct run"; diff "$V/stag-d.ref" "$V/stag-nd.ref" | head; false; fi
+fi
 cat "$RD"/[0-9][0-9]-* | grep '^ref ' > "$V/ref-now"
 if [ -n "${UNIFIED_REF_WRITE:-}" ]; then
     [ $rgpu = 1 ] || { echo "unified-ref: FAIL: UNIFIED_REF_WRITE needs a GPU (the ctl 4 lines)"; false; }
