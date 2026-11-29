@@ -2487,8 +2487,10 @@ static int dirty_has(const policy *p, box b)
  * the card 368,128-1300,1848, the game's visible pieces around it. The card's
  * hint comes first, then its first frame (card + game), then game frames,
  * 2 s, then the hint of its close: 4 times. Every game burst stays a run step
- * (cut A2) and none paints over the card; the card's first frame sends its DU
- * (the box on the dirty list); no GC16 and no uncut DU while the run goes.
+ * (cut A2); the card's first frame sends its DU once (the box on the dirty
+ * list), no run step over the card in that burst (later ones may cover it:
+ * its pixels don't change); no GC16, no other uncut DU, no grab (it would
+ * wait for the claim of what is under it, I10) while the run goes.
  * Before: each popup or gone made the game's bursts for RESTACK_MS window
  * repaints (fixed first), and the merged box's centre in the card made every
  * game frame calm (R_CALM_LARGE: a GC16 of the window, the run quiet) */
@@ -2515,15 +2517,14 @@ static void popup_over_game(int centre_only, int open_in_run)
         idle_until(&p, &now, now + 3000, j);
         CHECK(p.state != S_RUN, "%s: still a run (the case not reached)", nm);
     }
-    int bad_gc = 0, plain = 0, over = 0, left = 0, steps = 0, card_du = 0, opens = 0;
+    int bad_gc = 0, plain = 0, over = 0, left = 0, steps = 0, card_du = 0, opens = 0, grabs = 0;
     for (int k = 0; k < 4; k++) {
         int open = 0, fresh = 0;
-        int64_t t_open = 0;
         int o = open_in_run ? 10 : 0;
         if (!open_in_run && p.state == S_RUN) idle_until(&p, &now, now + 3000, j);   /* the game paused a moment: the run over */
         boxlist acc = {0};                  /* the damage since the last burst (the daemon's pend) */
         for (int i = 0; i < 150; i++) {    /* a frame every 33 ms: open 2 s, 3 s gap */
-            if (i == o) { pol_popup(&p, card, now); t_open = now; open = fresh = 1; opens++; list_add(&acc, card); }  /* its first frame */
+            if (i == o) { pol_popup(&p, card, now); open = fresh = 1; opens++; list_add(&acc, card); }  /* its first frame */
             if (i == o + 60) { pol_popup_gone(&p, card, now); open = 0; }
             if (open) for (int m = 0; m < 4; m++) list_add(&acc, piece[m]);
             else list_add(&acc, win);
@@ -2543,19 +2544,20 @@ static void popup_over_game(int centre_only, int open_in_run)
             for (int q = n0; q < j->n; q++)
                 for (int m = 0; m < j->log[q].n; m++) {
                     const action *a = &j->log[q].a[m];
+                    if (a->kind == A_GRAB || a->kind == A_GRAB_ALL) grabs++;   /* (one would wait for the claim of what is under it: I10) */
                     if (a->kind != A_SEND) continue;
                     if (a->wf == WF_GC16) { bad_gc++; continue; }
                     if (a->wf != WF_DU) continue;
-                    if (box_inside(a->b, card) && !a->n && now - t_open < POPUP_MS) { card_du += fresh; continue; }   /* its paint (each burst of its first second, as R_POPUP) */
+                    if (box_inside(a->b, card) && !a->n) { card_du++; continue; }   /* its paint: once */
                     if (!a->n) plain++;
-                    if (open && now - t_open < POPUP_MS && !box_empty(box_clip(a->b, (box){ card.x0 + 1, card.y0 + 1, card.x1 - 1, card.y1 - 1 }))) over++;
+                    if (fresh && !box_empty(box_clip(a->b, (box){ card.x0 + 1, card.y0 + 1, card.x1 - 1, card.y1 - 1 }))) over++;
                 }
             fresh = 0;
         }
     }
-    CHECK(!bad_gc && !plain && !over && !left && card_du == opens,
-          "%s%s: %d GC16s, %d uncut DUs, %d run steps over the card, %d of %d game bursts out of the run, the card's DU %d of %d opens",
-          nm, centre_only ? " (calm by the box's centre)" : "", bad_gc, plain, over, left, steps, card_du, opens);
+    CHECK(!bad_gc && !plain && !over && !left && card_du == opens && !grabs,
+          "%s%s: %d GC16s, %d uncut DUs, %d run steps over the card at its paint, %d of %d game bursts out of the run, the card's DU %d for %d opens, %d grabs",
+          nm, centre_only ? " (calm by the box's centre)" : "", bad_gc, plain, over, left, steps, card_du, opens, grabs);
     free(j);
 }
 static void scenario_popup_over_game(void)

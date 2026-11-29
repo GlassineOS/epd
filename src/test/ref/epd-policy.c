@@ -1235,10 +1235,17 @@ int pol_burst(policy *p, const burst_in *in, actions *out)
      * carries both, and the game's changes around the card merge into the
      * window's box, so the burst is no popup's paint (in_popup). Cut at the
      * popup: what changed inside it is its paint as R_POPUP in a run (the DU,
-     * the box on the dirty list), the rest stays the game's run */
+     * the box on the dirty list), the rest stays the game's run. Once a
+     * popup, its first frame: the box around it changes every frame, the
+     * card not (a DU each burst was a non-cut update each frame; while the
+     * stream waited for an idle engine each gave its held steps back to the
+     * engine, behind the run end's flash: 17 given back, grabs over the
+     * window waiting ~0.9 s for their claim). Later changes of the card ride
+     * the run, its box stays on the dirty list */
     int split = 0;
     if (p->state == S_RUN && ch.n && p->popup_fast && auto_paint(p, pm) && !engaged_popup(p, t) &&
-        p->popup.n && t - p->last_popup < POPUP_MS && p->last_gone < p->last_popup && !in_popup(p, &ch, t)) {
+        p->popup.n && t - p->last_popup < POPUP_MS && p->last_gone < p->last_popup && p->popup_cut != p->last_popup &&
+        !in_popup(p, &ch, t)) {
         boxlist pc = {0}, rest = {0};
         if (popup_cut(p, &ch, &pc, &rest) && pc.n && rest.n) {
             list_fold(&pc, 3);
@@ -1251,6 +1258,7 @@ int pol_burst(policy *p, const burst_in *in, actions *out)
             if (p->log) p->log("popup paint: DU, the GC16 when quiet (a run, %d pieces beside it)\n", rest.n);
             ch = rest;
             split = 1;
+            p->popup_cut = p->last_popup;
         }
     }
     if (ch.n) {                                 /* the motion area (small_motion) */

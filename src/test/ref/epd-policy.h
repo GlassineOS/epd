@@ -369,6 +369,7 @@ typedef struct {
     int tap_x, tap_y, tap_on;   /* the last contact (pol_tap, portrait px); on: tap_up not reached */
     int64_t tap_up;             /* when it lifted */
     int64_t last_popup;
+    int64_t popup_cut;          /* the last_popup whose card a burst cut out and DU'd (once a popup) */
     int64_t last_gone;          /* a popup unmapped (pol_popup_gone) */
     void (*log)(const char *fmt, ...);   /* optional verbose log */
 } policy;
