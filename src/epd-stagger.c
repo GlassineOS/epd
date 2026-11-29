@@ -732,6 +732,25 @@ void epd_lines_tick(epd_lines *L)
         if (EPD_LN_AGE(L->l[i]) < EPD_LN_AGEMAX) L->l[i] = (uint8_t)(L->l[i] + 8u);
 }
 
+void epd_lines_rest(epd_lines *L)
+{
+    for (size_t i = 0; i < EPD_LN_N; i++) L->l[i] |= (uint8_t)(EPD_LN_AGEMAX << 3);   /* (the age only: no counter changes) */
+}
+
+int epd_line_any_young(const epd_lines *L, epd_rect pr, unsigned age)
+{
+    int l0, l1;
+    if (!age) return 0;
+    pr = clip(pr);
+    if (!ln_cols(pr, &l0, &l1)) return 0;
+    for (int y = pr.y; y < pr.y + pr.h; y++) {
+        const uint8_t *lr = L->l + (size_t)y * EPD_LN_W;
+        for (int lx = l0; lx < l1; lx++)
+            if (EPD_LN_AGE(lr[lx]) < age) return 1;
+    }
+    return 0;
+}
+
 int epd_line_any(const epd_lines *L, epd_rect pr, unsigned st, int want)
 {
     int l0, l1;

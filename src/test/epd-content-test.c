@@ -144,11 +144,11 @@ static void sched(epd_engine *e)
 static void frame(epd_engine *e) { sched(e); epd_advance(e, NULL, NULL); }
 /* the stream's lines_busy (fast first) stood in for: ff_rect's lines busy while ff_on */
 static epd_rect ff_rect;
-static int ff_on;
+static int ff_on;               /* the answer over ff_rect: 1 WANT (or young), 2 ARMED or EVICTING */
 static int ff_busy(void *ctx, epd_rect r)
 {
     (void)ctx;
-    return ff_on && r.x < ff_rect.x + ff_rect.w && ff_rect.x < r.x + r.w && r.y < ff_rect.y + ff_rect.h && ff_rect.y < r.y + r.h;
+    return r.x < ff_rect.x + ff_rect.w && ff_rect.x < r.x + r.w && r.y < ff_rect.y + ff_rect.h && ff_rect.y < r.y + r.h ? ff_on : 0;
 }
 static void drain(epd_engine *e) { for (int k = 0; k < 100000 && !epd_idle(e); k++) frame(e); }
 /* the case's end: drained, no owed box, level = plane, the last drivers fit */
@@ -577,12 +577,30 @@ int main(int argc, char **argv)
             if (!one) printf("epd-content: fast first (queue full): running %d, %d pending\n", running(e, EPD_GC16), e->npend);
             ff_on = 0;
             finish(e, "fast first (queue full)");
+            /* the same with the lines ARMED (2, the GPU owns them: lanes beside
+             * the engine): nothing claims, the queue full or not */
+            e = fresh(pb);
+            begin();
+            ff_on = 2;
+            e->lines_busy = ff_busy;
+            nq = 0;
+            for (int k = 0; nq < EPD_MAX_PENDING; k++) {
+                epd_rect q = { 40 + (k % 45) * 40, 40 + (k / 45) * 40, 24, 24 };
+                fill(q, 1);
+                if (sub(e, q, EPD_GC16, 0)) nq++;
+            }
+            int hfull = e->npend == EPD_MAX_PENDING;
+            for (int k = 0; k < 4; k++) frame(e);
+            int hnone = !running(e, EPD_GC16) && e->npend == EPD_MAX_PENDING;
+            ff_on = 0;
+            finish(e, "fast first (queue full, armed)");
             e->lines_busy = NULL;
             printf("epd-content: fast first (payback %d): the GC16 held %d, %llu waits for its lines, the DU beside it ran %d, "
-                   "the GC16 ran once free %d; queue full %d: one claimed at once %d\n", pb, gc_held,
-                   (unsigned long long)w1, du_ran, gc_ran, full, one);
+                   "the GC16 ran once free %d; queue full %d: one claimed at once %d; armed, queue full %d: none claimed %d\n", pb, gc_held,
+                   (unsigned long long)w1, du_ran, gc_ran, full, one, hfull, hnone);
             CHECK(gc_held && du_ran && gc_ran, "fast first (payback %d): held %d, DU ran %d, GC16 ran once free %d", pb, gc_held, du_ran, gc_ran);
             CHECK(full && one, "fast first (payback %d): queue full %d, the first claimed %d (a wait there would never end)", pb, full, one);
+            CHECK(hfull && hnone, "fast first (payback %d): armed lines, queue full %d, none claimed %d", pb, hfull, hnone);
         }
 
         /* random */
