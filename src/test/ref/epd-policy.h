@@ -68,6 +68,15 @@ int box_inside(box a, box c);
 long box_area(box b);
 void list_add(boxlist *l, box b);       /* add, merging with everything near it */
 void list_fold(boxlist *l, int max);    /* merge cheapest pairs until <= max */
+/* the shell's surface s owns a burst's rect r (the burst is calm): r inside s,
+ * give or take a merge. A rect around s is the app's: under sway one frame
+ * carries a shell popup and the app below it, and the app's changes around
+ * the popup merge into one box whose centre can lie in the popup (the quick
+ * settings over a game: every game frame was calm, GC16s and DUs, no run) */
+static inline int shell_owns(box r, box s)
+{
+    return box_inside(r, (box){ s.x0 - MERGE_PX, s.y0 - MERGE_PX, s.x1 + MERGE_PX, s.y1 + MERGE_PX });
+}
 
 /* ---- tuning -------------------------------------------------------------- */
 /* damage -> read: wait this long for the rest of a repaint. 30 -> 10;
@@ -360,6 +369,7 @@ typedef struct {
     int tap_x, tap_y, tap_on;   /* the last contact (pol_tap, portrait px); on: tap_up not reached */
     int64_t tap_up;             /* when it lifted */
     int64_t last_popup;
+    int64_t popup_cut;          /* the last_popup whose card a burst cut out and DU'd (once a popup) */
     int64_t last_gone;          /* a popup unmapped (pol_popup_gone) */
     void (*log)(const char *fmt, ...);   /* optional verbose log */
 } policy;
