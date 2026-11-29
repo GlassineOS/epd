@@ -372,6 +372,11 @@ typedef struct {
     int64_t last_popup;
     int64_t popup_cut;          /* the last_popup whose card a burst cut out and DU'd (once a popup) */
     int64_t last_gone;          /* a popup unmapped (pol_popup_gone) */
+    int64_t last_window;        /* a window change (pol_window only: no popup) */
+    /* (the daemon: the stream's coexist=on, epd-knobs.h) a popup mapped or
+     * gone is no window change for any burst: what follows it classifies as
+     * it would without the popup (restacked); its card is still R_POPUP */
+    int coexist;
     /* the engine: are the pixels under b still busy (a run's lanes, an update
      * not claimed or still running over b)? NULL: never. A popup paint over
      * busy pixels is the in-run one (the DU, the box on the dirty list), and

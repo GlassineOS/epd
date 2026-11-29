@@ -5850,6 +5850,7 @@ int main(int argc, char **argv)
         if (!pend.n) ew0 = -2;
         else if (ew0 == -2) ew0 = ew;
         pol_engine(&pol, ew);
+        pol.coexist = __atomic_load_n(&epd_stream_coexist, __ATOMIC_RELAXED) != 0;    /* (live: popups no window change) */
         if (wl_true.n && !inking && !held) true_frames(dpy, root, &pend, &first_dmg, t);
         double tps = MP_ON ? tsec() : 0;
         int st = pol_step(&pol, t, inking, held ? 0 : pend.n, first_dmg, &out);
@@ -6019,6 +6020,7 @@ int main(int argc, char **argv)
         }
         if (ctl < 0) pf[1].fd = -1;
         pol_engine(&pol, eng_wait(&pend));
+        pol.coexist = __atomic_load_n(&epd_stream_coexist, __ATOMIC_RELAXED) != 0;
         /* (held damage waits for the settle: settle_timeout wakes it, not a 0 ms coalesce) */
         int timeout = pol_timeout(&pol, now_ms(), inking, settling ? 0 : pend.n);
         if (tapd.n && (timeout < 0 || timeout > COALESCE_MS)) timeout = COALESCE_MS;
