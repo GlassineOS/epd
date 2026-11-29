@@ -275,8 +275,9 @@ elif [ $r = 0 ] && grep -q 'stagger_ctl 4: bit planes' "$sl" && grep -q 'epd-str
         { tail -30 "$V/stream-stagger-ov.log"; echo "epd-stream stagger (drive_overlap): FAIL"; false; }
 else tail -30 "$sl"; echo "epd-stream stagger: FAIL"; false; fi
 # coexist=on, the LUT engine beside the lanes (the same device configuration on the fake device;
-# mixed frames on the CPU reference): a GC16 beside a scroll (in its run, past its end), a clock tick
-# every 85 frames, a GC16 whose lines arm before its claim, the GPU's either/or path, coexist=off
+# mixed frames on the GPU, each compared whole with the CPU reference): a GC16 beside a scroll (in its
+# run, past its end), a clock tick every 85 frames, a GC16 whose lines arm before its claim, the
+# inversion case, no mixed frames (the either/or path), coexist=off, the tick on the CPU reference
 c -DEPD_HOST -DEPD_GPU -I/usr/include/libdrm -o $B/epd-coexist-test ../epd-drm.c ../epd-engine.c ../epd-gpu.c ../epd-stagger.c epd-coexist-test.c -lEGL -lpthread
 r=0; $B/epd-coexist-test "$WBF" > "$V/coexist.log" 2>&1 || r=$?
 if [ $r = 77 ]; then echo "epd-coexist: skipped ($(sed -n 's/^skip: //p' "$V/coexist.log" | head -1))"

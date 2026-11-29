@@ -277,12 +277,19 @@
  * and take effect two frames later; the stream thread never
  * waits for one (default off; live, from the next loop).
  * Refused while coexist=on (a log line)
- * coexist=on|off lanes and LUT updates side by side (unified step 5a,
+ * coexist=on|off lanes and LUT updates side by side (unified step 5,
  * default off; live; also GLASSINE_COEXIST): during a stagger
  * run every black/white partial (DU, a popup's card, a pen
- * piece) joins it wherever it lands and nothing but an exact
- * update off the run's lines ends the run; an exact update
- * does not claim over lines the lanes hold or want (fast first)
+ * piece) joins it wherever it lands; an exact update waits
+ * for quiet lines (never over lines the lanes hold or want:
+ * fast first), then runs beside the lanes in mixed frames
+ * (stagger_ctl 4 on the GPU; elsewhere it ends the run, the
+ * log says "mixed frame: ending the run"). The "stagger
+ * mixed" stats line counts them; drive_prof has a "mixed" row
+ * mixtick=X,Y,W,H|off a test: a full GC16 over that panel rect once a second
+ * (an exact update that drives every pixel of it, the
+ * content unchanged; beside a scroll it makes mixed frames
+ * with coexist=on). Default off; not kept by a reexec
  * lane_par_lines=N the stagger's target phase in parts on the worker pool when it
  * places N lines or more (16-px lines with WANT, fresh arms and
  * new targets; default 2048; 0 = one part always; live). The
@@ -550,6 +557,8 @@ static int ebc = -1, verbose;
  * and copies them at submit, like SEND_UPDATE does (was an XRGB
  * ebuf in RAM, copied to a grey buffer per update) */
 static epd_stream *eng;
+static epd_rect mixtick_r;              /* (mixtick=: w 0 off) */
+static int64_t mixtick_at;
 static int64_t eng_temp_ms;
 static int temp_override = -100;     /* "temp=N": waveform temperature in C; -100 = the adapter's */
 static epd_adapter adapter;             /* /etc/glassine/epd.conf (epd-adapter.h), read at start */
@@ -771,13 +780,13 @@ static void drive_prof_apply(void)
  * key=value of a ctl line is kept (the newest per key, in order), handed to the
  * new image in GLASSINE_EPDD_LIVE and applied after its first eink.conf. Not kept:
  * what reexecs or runs once by itself (gpu= bench= src=
- * gpu_hang_test=, any =check) and the CSV paths. */
+ * gpu_hang_test=, any =check), the mixtick= test and the CSV paths. */
 #define LIVE_MAX 64
 static char live_kv[LIVE_MAX][96];
 static int live_n;
 static void live_note(const char *line)
 {
-    static const char *skip[] = { "gpu", "bench", "src", "gpu_hang_test", "drive_prof_csv", "main_prof_csv" };
+    static const char *skip[] = { "gpu", "bench", "src", "gpu_hang_test", "drive_prof_csv", "main_prof_csv", "mixtick" };
     const char *t = line;
     while (*t) {
         while (*t == ' ' || *t == '\t' || *t == '\n') t++;
@@ -848,6 +857,7 @@ static void removed_knobs(const char *cmd)
                 fprintf(stderr, "glassine-epdd-desktop: %.*s: removed (its code path is gone), ignored\n", (int)strcspn(v, " \t\n"), v);
 }
 
+static int64_t now_ms(void);
 static void apply_cmd(const char *cmd)
 {
     const char *v;
@@ -954,6 +964,13 @@ static void apply_cmd(const char *cmd)
     if ((v = strstr(cmd, "dizzy_still="))) {
         dizzy_still_serial = !strncmp(v + 12, "serial", 6);
         fprintf(stderr, "glassine-epdd-desktop: dizzy_still=%s\n", dizzy_still_serial ? "serial" : "layered");
+    }
+    if ((v = strstr(cmd, "mixtick="))) {
+        epd_rect r;
+        if (sscanf(v + 8, "%d,%d,%d,%d", &r.x, &r.y, &r.w, &r.h) == 4 && r.w > 0 && r.h > 0) { mixtick_r = r; mixtick_at = now_ms(); }
+        else mixtick_r.w = 0;
+        if (mixtick_r.w) fprintf(stderr, "glassine-epdd-desktop: mixtick: a full GC16 over %d,%d %dx%d once a second\n", r.x, r.y, r.w, r.h);
+        else fprintf(stderr, "glassine-epdd-desktop: mixtick off\n");
     }
     if (strstr(cmd, "stagger"))
         fprintf(stderr, "glassine-epdd-desktop: stagger=%s ctl %d%s pay %s%d cap %d k %d linger %d ms direct %s stripe %d%s%.0d%s%.0d (needs gpu=on; from the next motion run)\n",
@@ -5537,6 +5554,12 @@ int main(int argc, char **argv)
                             (unsigned long long)es.stag_subs, (unsigned long long)es.stag_held, (unsigned long long)es.stag_flushed,
                             (unsigned long long)es.stag_joined, (unsigned long long)es.stag_exact_wait, (unsigned long long)es.wait_lines, (unsigned long long)es.stag_end_quiet, (unsigned long long)es.stag_end_other, (unsigned long long)es.stag_frames, AVG(stag, stag_frames), AVG(stag_sub, stag_frames),
                             __atomic_load_n(&epd_stream_coexist, __ATOMIC_RELAXED) ? "on" : "off");
+                if (es.stag_mixed || es.stag_end_mixed || es.stag_lut_claims)
+                    fprintf(stderr, "glassine-epdd-desktop: stagger mixed: %llu mixed frames (%llu into a buffer after a direct frame), %llu LUT claims in stagger frames, "
+                            "%llu runs ended by one (none made); stagger=check: %llu frames compared whole, %llu differ, %llu pixels driven twice\n",
+                            (unsigned long long)es.stag_mixed, (unsigned long long)es.stag_mixed_pdirect, (unsigned long long)es.stag_lut_claims,
+                            (unsigned long long)es.stag_end_mixed, (unsigned long long)es.stag_mixed_chk, (unsigned long long)es.stag_mixed_bad,
+                            (unsigned long long)es.stag_mixed_both);
                 if (es.stag_warms || es.stag_first)
                     fprintf(stderr, "glassine-epdd-desktop: stagger warm: %llu warms (avg %.2f max %.2f ms, %llu finished pixels resolved), %llu runs started by their first cut (stagger_entry=%s)\n",
                             (unsigned long long)es.stag_warms, AVG(stag_warm, stag_warms), (unsigned long long)es.stag_warm_px,
@@ -6027,6 +6050,14 @@ int main(int argc, char **argv)
         if (timeout < 0 || timeout > 5000) timeout = 5000;
         int bt = boost_tick();
         if (bt >= 0 && bt < timeout) timeout = bt;
+        if (mixtick_r.w && eng) {           /* (mixtick=, a test) */
+            int64_t t = now_ms();
+            if (t >= mixtick_at) {
+                epd_stream_submit(eng, mixtick_r, EPD_GC16, 1);
+                mixtick_at = mixtick_at + 1000 > t ? mixtick_at + 1000 : t + 1000;
+            }
+            if (mixtick_at - t < timeout) timeout = (int)(mixtick_at - t);
+        }
         if (imp_check.n) {
             int64_t dt = imp_check_at - now_ms();
             if (dt < timeout) timeout = dt < 0 ? 0 : (int)dt;

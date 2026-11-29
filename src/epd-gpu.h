@@ -108,10 +108,22 @@ void epd_gpu_stag_target(epd_gpu *g, epd_rect r);
 /* frames straight into the target's image (1, GLASSINE_STAG_DIRECT default) or
  * through the words texture and the emit pass into its framebuffer (0): the
  * composed program (the template | the lanes' words | the LUT term over a
- * LUT box, empty until mixed frames), over the emit box (this frame's boxes
+ * LUT box, empty but in mixed frames), over the emit box (this frame's boxes
  * and what the last frame wrote into that target) */
 void epd_gpu_stag_set_direct(epd_gpu *g, int on);
-void epd_gpu_stag_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, int target);
+/* Mixed frames (lanes and LUT updates in one frame, coexist): mixed_ok: 1
+ * when this GPU makes them (the composed emit program and the ctl 4 planes;
+ * a frame of another ctl makes none). mix: the next epd_gpu_stag_frame is a
+ * mixed frame of e's running updates: their LUT rows uploaded now, before
+ * any dispatch of that frame, and W cleaned; that frame (ctl 4 only) writes
+ * the drive's words into WD (never into the target by image store), then
+ * the composed pass over the emit box, its LUT term over their box; no
+ * timer query in it. 0, or -1 (not mixed_ok: nothing done). frame returns 1
+ * for a mixed frame into a target whose last frame was a direct one (the
+ * emit box rule's case; tests count it), else 0 */
+int epd_gpu_stag_mixed_ok(epd_gpu *g);
+int epd_gpu_stag_mix(epd_gpu *g, const epd_engine *e);
+int epd_gpu_stag_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, int target);
 void epd_gpu_stag_read(epd_gpu *g, epd_stag *s, epd_rect r, int hot);
 /* lanes_park: H all parked, every ack 1 (the open does it; after a loss).
  * acks: rows [y0, y1) of the acks (a byte a word, EPD_W / 8 a row, 1 | tog

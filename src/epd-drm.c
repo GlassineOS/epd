@@ -427,6 +427,12 @@ struct epd_stream {
         epd_rect evr;
         double sync0;           /* epd_dmabuf_sync_s at the entry */
         int mlog;               /* "mixed frame: ending the run" said this run */
+        /* stagger=check at ctl 4, mixed frames made by the GPU: mw the CPU
+         * reference of the frame (the twin's words OR the engine's), cmix: the
+         * lanes check reads it (gw holds the LUT updates' words too), mtail:
+         * stagger frames left to compare whole after the last mixed one */
+        uint32_t *mw;
+        int cmix, mtail;
     } stg;
 #endif
 };
@@ -537,10 +543,11 @@ static uint32_t apply_msg(epd_stream *s, struct inmsg *m);
  * heal an engine GPU frame whose runs are all heal/payback slots
  * cpu an engine frame the CPU rendered (no GPU, or it failed)
  * raw an epd_stream_raw frame idle an iteration that rendered nothing (flip waits, idle waits)
+ * mixed a stagger frame with LUT updates beside the lanes (coexist=on)
  * Fields (ms unless named otherwise):
  * inbox inbox_drain (all of the iteration's; incl. its view_publish) msgs messages drained (count)
  * jit time asleep in the JIT wait lead its predicted render lead (the first prediction)
- * sched epd_schedule (0 on stagger/raw frames: not called there)
+ * sched epd_schedule (0 on raw frames, and on stagger frames but where mixed frames are made)
  * pix its pixel passes (epd_claim_pixels) ser claim_plan + claim_start blocked pend_blocked passes
  * claims claims started (count) ckpx their rects, kpx
  * publish the loop's own view_publish calls
@@ -564,8 +571,8 @@ static uint32_t apply_msg(epd_stream *s, struct inmsg *m);
  * schedule of the frame whose run started it; stagger: that frame's start), sched_flip (to its flip),
  * app_flip, arr_flip (0 where a stamp is unknown). Merged submits keep the first one's stamps;
  * superseded/absorbed ones expire after 5 s ("lost"). */
-enum { DT_STAG, DT_ENG, DT_PEN, DT_HEAL, DT_CPU, DT_RAW, DT_IDLE, DT_N };
-static const char *const dt_name[DT_N] = { "stagger", "engine", "pen", "heal", "cpu", "raw", "idle" };
+enum { DT_STAG, DT_ENG, DT_PEN, DT_HEAL, DT_CPU, DT_RAW, DT_IDLE, DT_MIX, DT_N };
+static const char *const dt_name[DT_N] = { "stagger", "engine", "pen", "heal", "cpu", "raw", "idle", "mixed" };
 enum { DF_INBOX, DF_MSGS, DF_JIT, DF_LEAD, DF_SCHED, DF_PIX, DF_SER, DF_BLOCK, DF_CLAIMS, DF_CKPX, DF_PUBLISH, DF_UPLOAD,
        DF_PACK, DF_SUBMIT, DF_FENCE, DF_CPUR, DF_ADV, DF_FIN, DF_FKPX, DF_FLIPW, DF_FLIP, DF_SLACK, DF_LAG, DF_TOTAL,
        DF_WAIT, DF_N };
@@ -587,7 +594,7 @@ struct dprof {
     epd_prof tab, upd;
     float cur[DF_N];
     double it0;                 /* the iteration's start */
-    int rendered, stg, raw, gpu_done, cls, ev;
+    int rendered, stg, raw, gpu_done, cls, ev, mix;
     int every;                  /* s */
     FILE *csv;
     char *dump;                 /* a dump asked for (path; "" = the default) */
@@ -853,7 +860,7 @@ static void prof_apply(epd_stream *s, struct inmsg *m)
         epd_prof_init(&d->upd, UT_N, ut_name, UF_N, uf_name);
         memset(d->cur, 0, sizeof d->cur);
         d->it0 = now();
-        d->rendered = d->stg = d->raw = d->gpu_done = d->ev = 0;
+        d->rendered = d->stg = d->raw = d->gpu_done = d->ev = d->mix = 0;
         d->cls = -1;
         d->tid = (int)syscall(SYS_gettid);
         if (!d->every) d->every = 5;
@@ -934,7 +941,7 @@ static void prof_close(epd_stream *s)
     v[DF_TOTAL] = (float)((t - d->it0) * 1e3) - v[DF_WAIT];
     int ty;
     if (!d->rendered) ty = DT_IDLE;
-    else if (d->stg) ty = DT_STAG;
+    else if (d->stg) ty = d->mix ? DT_MIX : DT_STAG;
     else if (d->raw) ty = DT_RAW;
     else if (!d->gpu_done) ty = DT_CPU;
     else if (d->ev & EV_HEAL) ty = DT_HEAL;
@@ -960,7 +967,7 @@ static void prof_close(epd_stream *s)
         epd_prof_csv_row(&d->tab, d->csv, d->it0, ty, ex, v);
     }
     memset(d->cur, 0, sizeof d->cur);
-    d->rendered = d->stg = d->raw = d->gpu_done = d->ev = 0;
+    d->rendered = d->stg = d->raw = d->gpu_done = d->ev = d->mix = 0;
     d->cls = -1;
     d->it0 = t;
 }
@@ -2824,7 +2831,8 @@ static void stag_check_enter(epd_stream *s)
     if (!epd_stream_stag_check || s->stg.cgl < 0) return;
     if (!s->stg.cgl) {
         if (epd_stag_init(&s->stg.C) || epd_stag_init(&s->stg.X) || !(s->stg.cw = malloc(sizeof(uint32_t) * EPD_WORDS)) ||
-            !(s->stg.gw = malloc(sizeof(uint32_t) * EPD_WORDS)) || !(s->stg.xw = malloc(sizeof(uint32_t) * EPD_WORDS))) {
+            !(s->stg.gw = malloc(sizeof(uint32_t) * EPD_WORDS)) || !(s->stg.xw = malloc(sizeof(uint32_t) * EPD_WORDS)) ||
+            !(s->stg.mw = malloc(sizeof(uint32_t) * EPD_WORDS))) {
             fprintf(stderr, "epd: stagger check: no memory\n");
             s->stg.cgl = -1;
             return;
@@ -2858,6 +2866,7 @@ static void stag_check_enter(epd_stream *s)
     s->stg.f0 = s->stg.f;
     s->stg.cok = 1;
     s->stg.cread = 0;
+    s->stg.cmix = s->stg.mtail = 0;
     s->stg.clog = 0;
     s->st.stag_chk_runs++;
 }
@@ -2944,6 +2953,8 @@ static int stag_phase(const uint32_t *w, int x, int y)
 /* under the lock (stag_advance): this frame's GPU words against the CPU's */
 static void stag_check_frame(epd_stream *s)
 {
+    const uint32_t *cw = s->stg.cmix ? s->stg.mw : s->stg.cw;   /* (a mixed frame: the reference with the LUT updates' words) */
+    s->stg.cmix = 0;
     if (!s->stg.cok || !s->stg.cread) return;
     s->stg.cread = 0;
     s->st.stag_chk_frames++;
@@ -2983,7 +2994,7 @@ static void stag_check_frame(epd_stream *s)
     int ex = -1, ey = -1, eg = 0, ec = 0;
     for (int y = b.y; y < b.y + b.h; y++)
         for (int x = b.x; x < b.x + b.w; x++) {
-            int g = stag_phase(s->stg.gw, x, y), c = stag_phase(s->stg.cw, x, y);
+            int g = stag_phase(s->stg.gw, x, y), c = stag_phase(cw, x, y);
             if (g == c) continue;
             if (!n++) { ex = x; ey = y; eg = g; ec = c; }
         }
@@ -3222,15 +3233,73 @@ static void stag_upload(epd_stream *s)
     stag_check_render(s);
 }
 
+static uint64_t fnv64(uint64_t h, const uint32_t *w, size_t n)
+{
+    for (size_t i = 0; i < n; i++) h = (h ^ w[i]) * 0x100000001b3ull;
+    return h;
+}
+
+/* unlocked, stagger=check at ctl 4, the GPU's words of this frame read back
+ * (gw): a mixed frame, or one of the NBUF stagger frames after one (each
+ * scanout buffer once), compared whole, every word, against the CPU
+ * reference mw: the twin's words (cw: the lanes) OR, in a mixed frame, the
+ * engine's (render, epd_render_rows: its running updates). Each pixel has
+ * one driver (I5): the pixels driven by both counted (stag_mixed_both, 0).
+ * The hashes of both frames chained (stag_mixed_hgpu, _href: equal while
+ * every frame is) */
+static void stag_mixed_check(epd_stream *s, int mix)
+{
+    uint32_t *m = s->stg.mw;
+    memcpy(m, s->stg.cw, sizeof(uint32_t) * EPD_WORDS);
+    if (mix) {
+        render(s);
+        uint64_t both = 0;
+        for (int l = s->fdirty[0]; l < s->fdirty[1]; l++)
+            for (int i = l * EPD_LINE; i < (l + 1) * EPD_LINE; i++) {
+                uint32_t lut = s->frame[i] & 0xFFFFu, ln = m[i] & 0xFFFFu;
+                both += (uint64_t)__builtin_popcount((lut | lut >> 1) & (ln | ln >> 1) & 0x5555u);
+                m[i] |= s->frame[i];
+            }
+        s->st.stag_mixed_both += both;
+        s->stg.cmix = 1;
+    }
+    s->st.stag_mixed_hgpu = fnv64(s->st.stag_mixed_hgpu ^ 0xcbf29ce484222325ull, s->stg.gw, EPD_WORDS);
+    s->st.stag_mixed_href = fnv64(s->st.stag_mixed_href ^ 0xcbf29ce484222325ull, m, EPD_WORDS);
+    s->st.stag_mixed_chk++;
+    long n = 0;
+    int fl = -1, fw = 0;
+    for (int i = 0; i < EPD_WORDS; i++)
+        if (s->stg.gw[i] != m[i] && !n++) { fl = i / EPD_LINE; fw = i % EPD_LINE; }
+    if (!n) return;
+    s->st.stag_mixed_bad++;
+    stag_check_log(s, "epd: stagger check: %s frame %u: %ld words differ from the CPU reference (first wire line %d word %d: GPU %08x, "
+                   "reference %08x)\n", mix ? "mixed" : "after a mixed", s->stg.C.f - 1, n, fl, fw,
+                   s->stg.gw[(size_t)fl * EPD_LINE + fw], m[(size_t)fl * EPD_LINE + fw]);
+}
+
+static int stag_host_ref(void);
+
 /* unlocked: the stagger's next frame into buffer nb. 0 = done; -1 = the GPU
- * is gone (stag_lost after relocking; the CPU renders the engine's frame) */
+ * is gone (stag_lost after relocking; the CPU renders the engine's frame).
+ * With LUT updates running it is a mixed frame (coexist): the GPU makes it
+ * whole, their LUT rows uploaded first (host builds, epd_stream_host_mixed
+ * 1: the CPU reference adds them, stag_mixed_ref) */
 static int stag_frame(epd_stream *s, int nb)
 {
     epd_stag_par p = s->stg.fp;
     if (p.n + (p.ctl >= 2) > s->stg.nmax) s->stg.nmax = p.n + (p.ctl >= 2);
     double t0 = now();
     if (epd_stream_stag_direct >= 0) epd_gpu_stag_set_direct(s->gpu, epd_stream_stag_direct);
-    epd_gpu_stag_frame(s->gpu, &p, s->stg.f, s->gtarget[nb]);
+    int mix = s->e.nrun && !stag_host_ref();
+    if (mix && (p.ctl != 4 || epd_gpu_stag_mix(s->gpu, &s->e))) {
+        /* (not planned: the claim asked stag_mixed_ok, and a run's ctl and
+         * the planes do not change. Its LUT part must not go out without
+         * the lanes' nor the other way round: the CPU renders the engine's
+         * frame, the lanes are lost) */
+        fprintf(stderr, "epd: mixed frame: the GPU makes none (ctl %d): the CPU renders the engine's part\n", p.ctl);
+        return -1;
+    }
+    s->st.stag_mixed_pdirect += (uint64_t)epd_gpu_stag_frame(s->gpu, &p, s->stg.f, s->gtarget[nb]);
     double tsub = now();
     acc(&s->st.stag_sub_ms_sum, &s->st.stag_sub_ms_max, (tsub - t0) * 1e3);
     PADD(s, DF_SUBMIT, (tsub - t0) * 1e3);
@@ -3252,11 +3321,14 @@ static int stag_frame(epd_stream *s, int nb)
         return -1;
     }
     double ms = (now() - t0) * 1e3;
-    /* (C.f: this frame's + 1; a mixed frame: every one, its lanes' words are the reference's) */
-    if (s->stg.cok && (s->stg.C.f % STG_CHECK_EVERY == 0 || s->stg.xread || s->e.nrun)) {
+    /* (C.f: this frame's + 1; a mixed frame: every one, its lanes' words are
+     * the reference's; and the NBUF after one: each buffer's next frame) */
+    if (s->stg.cok && (s->stg.C.f % STG_CHECK_EVERY == 0 || s->stg.xread || s->e.nrun || s->stg.mtail)) {
         scan_read(s, nb, s->stg.gw);
         s->stg.cread = 1;
+        if ((mix || s->stg.mtail) && s->stg.c4 && s->stg.mw) stag_mixed_check(s, mix);
     }
+    s->stg.mtail = mix ? NBUF : s->stg.mtail > 0 ? s->stg.mtail - 1 : 0;
     s->st.stag_frames++;
     acc(&s->st.stag_ms_sum, &s->st.stag_ms_max, ms);
     s->buf[nb].dirty[0] = 0;            /* (the whole data area: a CPU frame after it clears it) */
@@ -3271,10 +3343,11 @@ static int stag_frame(epd_stream *s, int nb)
  * lines (stag_take let it wait for the run's end; ldbox holds every line
  * the run armed). coexist=on: an exact one never does where mixed frames
  * are made (stag_mixed_ok: the engine claims it beside the lanes once its
- * lines are quiet); elsewhere (the GPU, until it makes mixed frames) one
- * that could claim now (lines_busy 0) ends the run, said once per run */
+ * lines are quiet); where none are (a GPU without the ctl 4 planes, a run of
+ * another ctl) one that could claim now (lines_busy 0) ends the run, said
+ * once per run */
 static int lines_busy(void *ctx, epd_rect r);
-static int stag_mixed_ok(void);
+static int stag_mixed_ok(const epd_stream *s);
 static int stag_pend_ends(epd_stream *s)
 {
     int cx = __atomic_load_n(&epd_stream_coexist, __ATOMIC_RELAXED) != 0;
@@ -3285,8 +3358,9 @@ static int stag_pend_ends(epd_stream *s)
             if (!rects_overlap(p->r, s->stg.ldbox)) return 1;
             continue;
         }
-        if (stag_mixed_ok() || lines_busy(s, p->r)) continue;
-        if (!s->stg.mlog) fprintf(stderr, "epd: mixed frame: ending the run (no GPU mixed frames yet)\n");
+        if (stag_mixed_ok(s) || lines_busy(s, p->r)) continue;
+        if (!s->stg.mlog) fprintf(stderr, "epd: mixed frame: ending the run (none made here: %s)\n",
+                                  s->stg.p.ctl != 4 ? "the run is not at stagger_ctl 4" : "this GPU makes none");
         s->stg.mlog = 1;
         s->st.stag_end_mixed++;
         s->st.stag_end_other++;
@@ -3731,16 +3805,30 @@ static int lines_busy(void *ctx, epd_rect r)
     return s->stg.state != STG_OFF && epd_line_any_young(&s->stg.L, pr, stag_rest_age());
 }
 
-/* coexist=on: may a stagger frame hold LUT updates (a mixed frame: the
- * engine schedules and advances beside the lanes)? On the CPU reference
- * only (host builds, epd_stream_host_mixed) until the GPU makes them */
-static int stag_mixed_ok(void)
+/* host builds, epd_stream_host_mixed 1: the CPU reference makes the mixed
+ * frames (stag_mixed_ref), the GPU the lanes alone */
+static int stag_host_ref(void)
 {
 #ifdef EPD_HOST
-    return epd_stream_host_mixed && __atomic_load_n(&epd_stream_coexist, __ATOMIC_RELAXED);
+    return epd_stream_host_mixed > 0;
 #else
     return 0;
 #endif
+}
+
+/* coexist=on: may a stagger frame hold LUT updates (a mixed frame: the
+ * engine schedules and advances beside the lanes)? Where the GPU makes them:
+ * a run at ctl 4 on a GPU with its planes and the composed program
+ * (epd_gpu_stag_mixed_ok). The GPU lost or abandoned takes the run with it
+ * (stag_lost); lanes not available: no run. Host builds: also on the CPU
+ * reference (epd_stream_host_mixed 1), and none (-1: the either/or path) */
+static int stag_mixed_ok(const epd_stream *s)
+{
+    if (!__atomic_load_n(&epd_stream_coexist, __ATOMIC_RELAXED)) return 0;
+#ifdef EPD_HOST
+    if (epd_stream_host_mixed) return epd_stream_host_mixed > 0;
+#endif
+    return s->gpu && s->stg.p.ctl == 4 && epd_gpu_stag_mixed_ok(s->gpu);
 }
 
 #ifdef EPD_HOST
@@ -3868,7 +3956,7 @@ static void *thread(void *arg)
         stg = s->stg.state != STG_OFF;
         /* (coexist=on with mixed frames: the engine claims beside the lanes,
          * quiet lines only (lines_busy); not in the drain or the evict) */
-        lclaim = stg && s->stg.state == STG_ON && stag_mixed_ok();
+        lclaim = stg && s->stg.state == STG_ON && stag_mixed_ok(s);
 #endif
         if (s->raw_fn && !s->raw_on && !stg && !s->e.nrun && !s->e.npend) s->raw_on = 1;   /* epd_stream_raw */
         if (epd_stream_jit && !ready && pending && exp_evt > 0 && (s->e.nrun + s->e.npend || stg || s->raw_on)) {
@@ -3931,7 +4019,7 @@ static void *thread(void *arg)
 #endif
         double ts1 = now();
         if (PF(s) && !ready) {
-            if (!stg && !s->raw_on) s->dp->cur[DF_SCHED] += (float)((ts1 - ts0) * 1e3);
+            if ((!stg || lclaim) && !s->raw_on) s->dp->cur[DF_SCHED] += (float)((ts1 - ts0) * 1e3);
             prof_take_sched(s);
             prof_started(s, ts0, stg);
         }
@@ -3940,6 +4028,7 @@ static void *thread(void *arg)
             if (PF(s)) {
                 struct dprof *d = s->dp;
                 d->rendered = 1; d->stg = stg; d->raw = raw; d->cls = jc;
+                d->mix = stg && s->e.nrun;      /* (a mixed frame: lanes and LUT updates; its own row) */
                 int heal = !stg && !raw;
                 for (int k = 0; heal && k < EPD_RUN_SLOTS; k++) if (s->e.run[k].nframes) heal = 0;
                 if (heal) d->ev |= EV_HEAL;
@@ -3975,7 +4064,7 @@ static void *thread(void *arg)
             if (stg) gpu_done = !stag_frame(s, nb);
             else if (!raw) gpu_done = s->gpu && !gpu_frame(s, nb, was);
 #ifdef EPD_HOST
-            if (stg && gpu_done && s->e.nrun) mboth = stag_mixed_ref(s, b);     /* (only with stag_mixed_ok: else no run beside the lanes) */
+            if (stg && gpu_done && s->e.nrun && stag_host_ref()) mboth = stag_mixed_ref(s, b);  /* (the CPU reference's mixed frame) */
 #endif
 #endif
             (void)mboth;
