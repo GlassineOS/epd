@@ -148,6 +148,7 @@ typedef struct {
      * overlapping pending one / a pixel in flight elsewhere / no free run slot */
     uint64_t wait_order, wait_pixel, wait_slot;
     uint64_t ink_around;                    /* pen pieces started around busy pixels (epd_submit_ink) */
+    uint64_t wait_lines;                    /* exact updates that waited for their lines (lines_busy, fast first) */
     int nrun_max, npend_max;                /* peaks since epd_stats_reset */
     int cut;                                /* DU frame cut, see epd_set_cut */
     uint8_t *lutcache[2][16][64][EPD_LUT_CUTS];      /* [full][mode][temp][cut] */
@@ -214,6 +215,15 @@ typedef struct {
      * per part. NULL: no check */
     int (*job_parked)(void *ctx, epd_rect r);
     void *job_parked_ctx;
+    /* fast first (the stream sets it with coexist=on): lines_busy(ctx, r) =
+     * a 16-px line of r is not PARKED in the stream's line map or has WANT
+     * (marked for the lanes, placed after the claims of the same window). An
+     * exact update (GC16, GL16, DU4) over such a line does not claim: it
+     * waits (wait_lines), so the fast content there goes first and no LUT
+     * pixel lands on a line the lanes take (I5). Never while the pending
+     * queue is full (WANT handed to the engine needs a slot). NULL: none */
+    int (*lines_busy)(void *ctx, epd_rect r);
+    void *lines_busy_ctx;
 } epd_engine;
 
 /* A claim (an update starting, epd_schedule) in three parts: the plan (run

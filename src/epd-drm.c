@@ -207,6 +207,24 @@ struct inmsg {
     double org[EPD_ORG_N];      /* (drive_prof) the submitter's stamps for the update's end-to-end record: epd_stream_set_origin */
 };
 
+/* quiet(box)'s summary (design 4.3: every line under the box PARKED, no
+ * WANT, no busy W, age at least the rest time), per 64-row band of the line
+ * map: its lines not quiet (ARMED, EVICTING, WANT: L's counters) and when a
+ * line in it last changed (an arm or new lane targets, a pen piece's lines);
+ * every running update's rect (payback and heal runs too: their pixels are
+ * busy in W). A band is coarser than a line, so the summary only errs toward
+ * "not quiet". The lines' own age bits (epd_lines_tick) are not advanced
+ * before rest replaces the run's end (step 6): the band's last change is a
+ * lower bound of every line's age in it */
+#define QV_BAND 64
+#define QV_NB ((EPD_H + QV_BAND - 1) / QV_BAND)
+struct qsum {
+    int ln[QV_NB];
+    double lt[QV_NB];
+    epd_rect wr[EPD_MAX_UPD];
+    int nwr;
+};
+
 /* the engine as epd_frames_until_free sees it, for epd_stream_free_ms without
  * the lock: the runs (payback ones left out) with the frames they have left,
  * the pendings (kept ones left out) with their length once started, and the
@@ -225,6 +243,7 @@ struct eng_view {
     epd_rect unc[EPD_MAX_PENDING + STG_HOLD + 1];
     int nunc;
     epd_rect lanes;             /* the lines a stagger run holds (its ldbox; until the takeover) */
+    struct qsum q;              /* epd_stream_quiet */
 };
 
 struct epd_stream {
@@ -290,6 +309,8 @@ struct epd_stream {
     pthread_cond_t ucv;
     unsigned long long ujobs, uwparts, ucparts, userial;    /* (atomic) */
     int prio, overlap_on;       /* the stream thread's FIFO priority; drive_overlap as applied */
+    int co_refused;             /* drive_overlap refused for coexist (logged once per change) */
+    double qlt[QV_NB];          /* struct qsum's lt: under mu, the drive thread (and the direct path's submitter) */
     pthread_mutex_t mu;
     pthread_cond_t wake, idle;
     int quit, busy;
@@ -2405,6 +2426,7 @@ static void ln_sync(int fd, unsigned fl, epd_rect r, size_t row)
  * 2026-11-29); the crossover on the device is to be measured
  * (test/epd-phase-bench.c, the "stagger phases" stats line), not known yet */
 #define LANE_PAR_ROWS 256       /* (a run end's evict or takeover this tall or taller: on the render pool) */
+static void qsum_age0(epd_stream *s, epd_rect r);
 static struct { epd_rect pr; int mark, wopen, all, n; epd_ln_part p[NREND]; } lane_pj;
 static void lane_part_sync(epd_stream *s, const epd_ln_part *o, epd_rect pr)
 {
@@ -2476,6 +2498,7 @@ static void lane_place(epd_stream *s, epd_rect pr, int mark)
         if (s->stg.cok && s->stg.c4) bp4_lane_pack(&s->stg.C4, k->T, tr);
     }
     if (armed) rect_union(&s->stg.ldbox, pr);
+    if (armed || ty1 > ty0) qsum_age0(s, pr);     /* (arms, new targets: quiet counts from now) */
     s->st.stag_lane_arms++;
     double ms = (now() - t0) * 1e3;
     int c = nj > 1;
@@ -2693,19 +2716,23 @@ static int stag_on_run(const epd_stream *s, epd_rect r)
  * id), or 0: the engine takes it. While armed (the
  * stagger waits for the engine to get idle) cut steps are held; anything
  * else gives them to the engine first. While the stagger runs: a black/white
- * partial on its lines joins it, an exact update on its lines waits in the
- * engine for its end (stag_advance), anything else ends it (the drain) */
+ * partial on its lines joins it (coexist=on: wherever it lands, its parked
+ * lines arm: a popup's card or a pen piece beside the motion ends nothing),
+ * an exact update on its lines waits in the engine for its end
+ * (stag_advance), anything else ends it (the drain) */
 static uint32_t stag_take(epd_stream *s, epd_rect r, int mode, int full)
 {
     int cut = epd_stream_stagger && stag_cut(mode, full);
-    if (!cut && s->stg.state == STG_ON && stag_on_run(s, r)) {
-        if (stag_bw_partial(mode, full)) {      /* (the run's own n and mode stay: its next cut sets them) */
+    if (!cut && s->stg.state == STG_ON) {
+        int bw = stag_bw_partial(mode, full), co = bw && __atomic_load_n(&epd_stream_coexist, __ATOMIC_RELAXED);
+        int on = co || stag_on_run(s, r);
+        if (on && bw) {                         /* (the run's own n and mode stay: its next cut sets them) */
             lane_take(s, r);
             s->stg.quiet = 0;
             s->st.stag_joined++;
             return stag_id(s);
         }
-        if (stag_exact(mode)) {
+        if (on && stag_exact(mode)) {
             s->st.stag_exact_wait++;
             return 0;                           /* (the engine queues it; nothing is scheduled during a run) */
         }
@@ -3367,6 +3394,31 @@ static int inbox_pending(const epd_stream *s)
     return __atomic_load_n(&s->icount, __ATOMIC_SEQ_CST);
 }
 
+/* under mu: the summary from the live state */
+static void qsum_fill(const epd_stream *s, struct qsum *q)
+{
+    memset(q->ln, 0, sizeof q->ln);
+#ifdef EPD_GPU
+    _Static_assert(QV_NB == EPD_LN_NB && QV_BAND == EPD_LN_BAND, "the summary's bands are the line map's");
+    if (s->stg.L.l)
+        for (int b = 0; b < QV_NB; b++) q->ln[b] = s->stg.L.c.armed[b] + s->stg.L.c.evicting[b] + s->stg.L.c.want[b];
+#endif
+    memcpy(q->lt, s->qlt, sizeof q->lt);
+    q->nwr = 0;
+    for (int k = 0; k < EPD_MAX_UPD; k++)
+        if (s->e.run[k].nframes) q->wr[q->nwr++] = s->e.run[k].r;
+}
+
+/* under mu: the lines of r's rows changed now (their age 0) */
+static void qsum_age0(epd_stream *s, epd_rect r)
+{
+    if (r.h <= 0) return;
+    int b0 = r.y < 0 ? 0 : r.y / QV_BAND, b1 = (r.y + r.h - 1) / QV_BAND;
+    if (b1 >= QV_NB) b1 = QV_NB - 1;
+    double t = now();
+    for (int b = b0; b <= b1; b++) s->qlt[b] = t;
+}
+
 /* the engine's view published (under mu, the drive thread) */
 static void view_publish(epd_stream *s)
 {
@@ -3403,6 +3455,7 @@ static void view_publish(epd_stream *s)
     if (s->stg.wbox.w > 0) v->unc[v->nunc++] = s->stg.wbox;    /* (the direct path's takes not placed yet) */
 #endif
     v->hz = s->mode.vrefresh ? s->mode.vrefresh : 85;
+    qsum_fill(s, &v->q);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     __atomic_store_n(&s->vseq, s->vseq + 1, __ATOMIC_RELAXED);     /* even: done */
 }
@@ -3511,6 +3564,7 @@ static uint32_t apply_msg(epd_stream *s, struct inmsg *m)
         took_stag = id != 0;
         if (m->ink && s->stg.L.l) epd_line_touch(&s->stg.L, m->r);     /* (ink: its lines' age 0; quiet counts from it) */
 #endif
+        if (m->ink) qsum_age0(s, m->r);
         if (!id) id = m->ink ? epd_submit_ink(&s->e, m->r, m->mode, m->full) : epd_submit(&s->e, m->r, m->mode, m->full);
         break;
     case IN_CUT: epd_set_cut(&s->e, m->a); break;
@@ -3620,12 +3674,42 @@ static void knob(epd_stream *s, int kind, int a, int b)
     pthread_mutex_unlock(&s->mu);
 }
 
+#ifdef EPD_GPU
+/* the engine's lines_busy (fast first, coexist=on; under mu, epd_schedule):
+ * a line of r (padded to 16 px) not PARKED or with WANT */
+static int lines_busy(void *ctx, epd_rect r)
+{
+    const epd_stream *s = ctx;
+    if (!s->stg.L.l) return 0;
+    epd_rect pr = epd_stag_lane_pad(r);
+    return epd_line_any(&s->stg.L, pr, EPD_LN_ARMED, 0) || epd_line_any(&s->stg.L, pr, EPD_LN_EVICTING, 0) ||
+           epd_line_any(&s->stg.L, pr, EPD_LN_PARKED, 1);
+}
+#endif
+
 /* switches, at the loop top (under mu): drive_overlap into the engine
  * (off: a job out applied first); the stream thread at FIFO 51 while a band
- * switch is on, 50 (today) else */
+ * switch is on, 50 (today) else. coexist: the engine's fast first on;
+ * drive_overlap refused beside it (its claim job writes D and T in place
+ * during a frame, safe only while no lane is loaded: design step 5) */
 static void band_switches(epd_stream *s)
 {
     int ov = __atomic_load_n(&epd_stream_drive_overlap, __ATOMIC_RELAXED) != 0;
+    int co = __atomic_load_n(&epd_stream_coexist, __ATOMIC_RELAXED) != 0;
+    if (co && ov) {
+#ifdef EPD_HOST
+        fprintf(stderr, "epd: coexist=on with drive_overlap=on (host build: abort)\n");
+        abort();
+#endif
+        if (!s->co_refused) fprintf(stderr, "epd: drive_overlap=on refused while coexist=on: the claim job stays off\n");
+        s->co_refused = 1;
+        ov = 0;
+    } else
+        s->co_refused = 0;
+#ifdef EPD_GPU
+    s->e.lines_busy = co ? lines_busy : NULL;
+    s->e.lines_busy_ctx = s;
+#endif
     int nb = __atomic_load_n(&epd_claim_bands, __ATOMIC_RELAXED);
     if (ov != s->overlap_on) { epd_set_overlap(&s->e, ov); s->overlap_on = ov; }
     int prio = ov || nb > 1 || __atomic_load_n(&epd_stream_upd_fifo, __ATOMIC_RELAXED) ? 51 : 50;   /* (above FIFO update jobs too) */
@@ -3677,6 +3761,10 @@ static void *thread(void *arg)
         else if (epd_stream_stag_warm && !s->stg.warm && s->stg.gl > 0 && !s->stg.nhr && s->e.pk) stag_warm(s);
         if (s->stg.state == STG_OFF && s->stg.arm && s->stg.nhr && !s->e.nrun && !s->e.npend) stag_enter(s);
         if (s->stg.state != STG_OFF && !s->gpu) stag_lost(s);
+        /* (fast first: an exact update over a WANT line the full queue refused
+         * waits for it, so the box is handed on before the schedule; a frame
+         * need not run for it) */
+        if (s->stg.wfull && s->stg.state == STG_OFF && s->e.lines_busy) lane_want_flush(s);
         stg = s->stg.state != STG_OFF;
 #endif
         if (s->raw_fn && !s->raw_on && !stg && !s->e.nrun && !s->e.npend) s->raw_on = 1;   /* epd_stream_raw */
@@ -3725,7 +3813,17 @@ static void *thread(void *arg)
 #endif
         double ts0 = now();
         int sch = 0;
+#if defined(EPD_HOST) && defined(EPD_GPU)
+        uint32_t i5[EPD_MAX_UPD];       /* (I5 at the claim: the runs before the schedule) */
+        for (int k = 0; k < EPD_MAX_UPD; k++) i5[k] = s->e.run[k].nframes ? s->e.run[k].id : 0;
+#endif
         if (!ready && !stg && !s->raw_on) sch = epd_schedule(&s->e);      /* (as the || below did: only then) */
+#if defined(EPD_HOST) && defined(EPD_GPU)
+        for (int k = 0; k < EPD_MAX_UPD; k++) {
+            const epd_run *u = &s->e.run[k];
+            if (u->nframes && u->id != i5[k] && stag_exact(u->mode) && lines_busy(s, u->r)) s->st.stag_claim_lanes++;
+        }
+#endif
         double ts1 = now();
         if (PF(s) && !ready) {
             if (!stg && !s->raw_on) s->dp->cur[DF_SCHED] += (float)((ts1 - ts0) * 1e3);
@@ -4028,6 +4126,8 @@ epd_stream *epd_stream_open(const char *wbf_path, int celsius, int hv)
     pthread_mutex_unlock(&s->wmu);
     const char *ov = getenv("GLASSINE_DRIVE_OVERLAP");     /* (as the ctl's drive_overlap=on; tests) */
     if (ov) epd_stream_drive_overlap = !strcmp(ov, "on") || atoi(ov) > 0;
+    const char *cx = getenv("GLASSINE_COEXIST");           /* (as the ctl's coexist=on; tests) */
+    if (cx) epd_stream_coexist = !strcmp(cx, "on") || atoi(cx) > 0;
     s->bops = (epd_band_ops){ band_run, band_start, band_wait, band_done, s };
 #if defined(EPD_HOST) && defined(EPD_GPU)
     s->e.job_parked = job_parked;       /* (the drive_overlap job: only over the CPU's lines) */
@@ -4294,6 +4394,85 @@ int epd_stream_busy(epd_stream *s, epd_rect r)
     return n;
 }
 
+/* quiet(box) on a summary; unc: the updates not claimed yet over it count
+ * as not quiet too (their pixels busy from the next window) */
+static int qsum_quiet(const struct qsum *q, const epd_rect *unc, int nunc, epd_rect r, double t)
+{
+    int rest = __atomic_load_n(&epd_stream_stag_linger, __ATOMIC_RELAXED);
+    double rs = rest > 0 ? rest / 1e3 : 0;
+    for (int b = r.y / QV_BAND; b <= (r.y + r.h - 1) / QV_BAND; b++)
+        if (q->ln[b] || t - q->lt[b] < rs) return 0;
+    for (int k = 0; k < q->nwr; k++) if (rects_overlap(q->wr[k], r)) return 0;
+    for (int i = 0; i < nunc; i++) if (rects_overlap(unc[i], r)) return 0;
+    return 1;
+}
+
+int epd_stream_quiet(epd_stream *s, epd_rect r)
+{
+    if (!rect_clip(&r)) return 1;
+    if (epd_stream_inbox) {
+        static __thread struct eng_view v;
+        struct inmsg in[INBOX_N];
+        pthread_mutex_lock(&s->imu);           /* the ring first, then the view (see inbox_drain) */
+        int nin = s->icount;
+        for (int i = 0; i < nin; i++) in[i] = s->in[(s->ihead + i) % INBOX_N];
+        pthread_mutex_unlock(&s->imu);
+        view_read(s, &v);
+        for (int i = 0; i < nin; i++) {
+            epd_rect q = in[i].r;
+            if (in[i].kind == IN_SUBMIT && rect_clip(&q) && rects_overlap(q, r)) return 0;
+        }
+        return qsum_quiet(&v.q, v.unc, v.nunc, r, now());
+    }
+    static __thread struct qsum q;
+    epd_rect unc[EPD_MAX_PENDING + STG_HOLD + 1];
+    int nunc = 0;
+    pthread_mutex_lock(&s->mu);
+    qsum_fill(s, &q);
+    for (int i = 0; i < s->e.npend; i++) unc[nunc++] = s->e.pend[i].r;
+#ifdef EPD_GPU
+    for (int k = 0; k < s->stg.nhr; k++) unc[nunc++] = s->stg.hr[k];
+    if (s->stg.wbox.w > 0) unc[nunc++] = s->stg.wbox;
+#endif
+    pthread_mutex_unlock(&s->mu);
+    return qsum_quiet(&q, unc, nunc, r, now());
+}
+
+#ifdef EPD_HOST
+void epd_stream_line_counts(epd_stream *s, epd_rect r, int want, long n[4])
+{
+    n[0] = n[1] = n[2] = n[3] = 0;
+#ifdef EPD_GPU
+    pthread_mutex_lock(&s->mu);
+    if (s->stg.L.l) epd_line_counts(&s->stg.L, epd_stag_lane_pad(r), want, n);
+    pthread_mutex_unlock(&s->mu);
+#else
+    (void)s; (void)r; (void)want;
+#endif
+}
+
+int epd_stream_quiet_exact(epd_stream *s, epd_rect r)
+{
+    if (!rect_clip(&r)) return 1;
+    int ok = 1, rest = __atomic_load_n(&epd_stream_stag_linger, __ATOMIC_RELAXED);
+    double t = now(), rs = rest > 0 ? rest / 1e3 : 0;
+    pthread_mutex_lock(&s->mu);
+#ifdef EPD_GPU
+    if (s->stg.L.l) {
+        epd_rect pr = epd_stag_lane_pad(r);
+        ok = !epd_line_any(&s->stg.L, pr, EPD_LN_ARMED, 0) && !epd_line_any(&s->stg.L, pr, EPD_LN_EVICTING, 0) &&
+             !epd_line_any(&s->stg.L, pr, EPD_LN_PARKED, 1);
+    }
+#endif
+    for (int b = r.y / QV_BAND; ok && b <= (r.y + r.h - 1) / QV_BAND; b++) ok = t - s->qlt[b] >= rs;
+    for (int y = r.y; ok && y < r.y + r.h; y++)
+        for (int x = r.x; ok && x < r.x + r.w; x++)
+            ok = !epd_px_busy(&s->e, (size_t)y * EPD_W + x);
+    pthread_mutex_unlock(&s->mu);
+    return ok;
+}
+#endif
+
 void epd_stream_assume(epd_stream *s, int level5)
 {
     pthread_mutex_lock(&s->mu);
@@ -4451,6 +4630,7 @@ void epd_stream_stats(epd_stream *s, epd_stats *o)
     pthread_mutex_unlock(&s->imu);
     o->merged = s->e.merged; o->superseded = s->e.superseded;
     o->wait_order = s->e.wait_order; o->wait_pixel = s->e.wait_pixel; o->wait_slot = s->e.wait_slot; o->ink_around = s->e.ink_around;
+    o->wait_lines = s->e.wait_lines;
     o->nrun_max = s->e.nrun_max; o->npend_max = s->e.npend_max;
     pthread_mutex_unlock(&s->mu);
 }
@@ -4462,7 +4642,7 @@ void epd_stream_stats_reset(epd_stream *s)
     pthread_mutex_lock(&s->imu);
     s->ifull = 0;
     pthread_mutex_unlock(&s->imu);
-    s->e.merged = s->e.superseded = s->e.wait_order = s->e.wait_pixel = s->e.wait_slot = s->e.ink_around = 0;
+    s->e.merged = s->e.superseded = s->e.wait_order = s->e.wait_pixel = s->e.wait_slot = s->e.ink_around = s->e.wait_lines = 0;
     s->e.nrun_max = s->e.npend_max = 0;
     pthread_mutex_unlock(&s->mu);
 }

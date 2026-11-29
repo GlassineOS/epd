@@ -71,6 +71,7 @@ typedef struct {
     /* updates on the run's armed lines: black/white partials that joined the
      * run (a popup's DU, a pen piece), exact ones that waited for its end */
     uint64_t stag_joined, stag_exact_wait;
+    uint64_t stag_claim_lanes;              /* (host builds) I5 at the claim: exact updates started over lines not PARKED or with WANT (stays 0) */
     uint64_t stag_lane_arms, stag_lane_ack_frames, stag_lane_ack_late, stag_lane_dskip, stag_lane_finarmed, stag_lane_par;
     /* ... run ends' evicts / takeovers on the pool, the evicts' time (ms) */
     uint64_t stag_lane_xpar, stag_evicts;
@@ -85,7 +86,7 @@ typedef struct {
     double stag_enter_ms_sum, stag_enter_ms_max, stag_exit_ms_sum, stag_exit_ms_max, stag_ms_sum, stag_ms_max, stag_sub_ms_sum, stag_sub_ms_max,
            stag_enter_cpu_ms_sum;
     /* the engine's (epd-engine.h) */
-    uint64_t merged, superseded, wait_order, wait_pixel, wait_slot, ink_around;
+    uint64_t merged, superseded, wait_order, wait_pixel, wait_slot, ink_around, wait_lines;
     int nrun_max, npend_max;
     /* the hand-off inbox (epd_stream_inbox): messages the drive
      * thread applied, the most in one drain, appends that waited for a slot
@@ -126,6 +127,20 @@ int epd_stream_unclaimed(epd_stream *s, epd_rect r);
  * committed over r now would wait (I10). The policy's popup paint asks it
  * per rect (policy.area_busy) */
 int epd_stream_busy(epd_stream *s, epd_rect r);
+/* quiet(box) (design 4.3): every 16-px line under r PARKED with no WANT, no
+ * pixel of r busy in W (a LUT update running there, payback too), and no line
+ * under r changed for the rest time (stagger_linger: an arm, new lane
+ * targets, a pen piece); an update over r not claimed yet counts as busy.
+ * 1 = quiet: an exact update over r would claim at once. From the drive
+ * thread's view without the stream lock (handoff=inbox): per 64-row band, so
+ * it errs only toward "not quiet". Not used by the policy yet (it replaces
+ * epd_stream_busy in step 5). epd_stream_quiet_exact (host builds): the same
+ * per line and pixel, under the lock, without the unclaimed updates (tests) */
+int epd_stream_quiet(epd_stream *s, epd_rect r);
+int epd_stream_quiet_exact(epd_stream *s, epd_rect r);
+/* (host builds) how many 16-px lines of r are in each state (L's
+ * EPD_LN_PARKED...; want: only those with WANT); zeros without the lanes */
+void epd_stream_line_counts(epd_stream *s, epd_rect r, int want, long n[4]);
 /* the engine's DC record (epd_dc_stats): largest |net drive frames|, pixels beyond limit */
 void epd_stream_dc(epd_stream *s, int limit, int *max_abs, long *over);
 /* the DC record (panel order, EPD_W x EPD_H) and the levels, copied under the lock */

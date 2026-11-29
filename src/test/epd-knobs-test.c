@@ -71,6 +71,8 @@ static void ref_apply(const char *cmd, epd_stream *eng)
     }
     if (strstr(cmd, "drive_overlap=on")) __atomic_store_n(&epd_stream_drive_overlap, 1, __ATOMIC_RELAXED);
     if (strstr(cmd, "drive_overlap=off")) __atomic_store_n(&epd_stream_drive_overlap, 0, __ATOMIC_RELAXED);
+    if (strstr(cmd, "coexist=on")) __atomic_store_n(&epd_stream_coexist, 1, __ATOMIC_RELAXED);     /* (added with the table) */
+    if (strstr(cmd, "coexist=off")) __atomic_store_n(&epd_stream_coexist, 0, __ATOMIC_RELAXED);
     /* (upd_parse's) */
     if (strstr(cmd, "worker_rt=fifo")) __atomic_store_n(&epd_stream_worker_rt, 0, __ATOMIC_RELAXED);
     if (strstr(cmd, "worker_rt=nice")) __atomic_store_n(&epd_stream_worker_rt, 1, __ATOMIC_RELAXED);

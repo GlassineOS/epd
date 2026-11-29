@@ -250,10 +250,10 @@ if [ $r = 77 ] || grep -q 'stagger: no GPU drive frames (skipped)' "$sl"; then e
 elif ! grep -q 'stagger_ctl 4: bit planes' "$sl" && grep -q -e 'staggered steps not available (no lanes' -e 'no dma-buf for D/T' "$sl"; then
     echo "epd-stream stagger: skipped (no device configuration: $(grep -m1 -e 'staggered steps not available (no lanes' -e 'no dma-buf for D/T' "$sl"))"
 elif [ $r = 0 ] && grep -q 'stagger_ctl 4: bit planes' "$sl" && grep -q 'epd-stream host: stagger (lanes): ' "$sl" &&
-    grep -q 'epd-stream host: ok' "$sl"; then grep 'epd-stream host: stagger (' "$sl"
+    grep -q 'epd-stream host: ok' "$sl"; then grep -e 'epd-stream host: stagger (' -e 'epd-stream host: coexist' "$sl"
     # the direct path (handoff=lock): the submitter marks WANT, the upload places
     GLASSINE_CLAIM_STATE=packed STAG_CTL4=1 STAG_STRIPE=0 STAG_DIRECT=1 $B/epd-stream-stagger "$WBF" 1 stagger > "$V/stream-stagger-direct.log" 2>&1 &&
-        grep -q 'epd-stream host: ok' "$V/stream-stagger-direct.log" && grep 'epd-stream host: stagger (lanes' "$V/stream-stagger-direct.log" ||
+        grep -q 'epd-stream host: ok' "$V/stream-stagger-direct.log" && grep -e 'epd-stream host: stagger (lanes' -e 'epd-stream host: coexist' "$V/stream-stagger-direct.log" | sed 's/^/direct: /' ||
         { tail -30 "$V/stream-stagger-direct.log"; echo "epd-stream stagger (direct): FAIL"; false; }
     # drive_overlap on: its claim job writes D/T outside the window (I8 does not cover it); the
     # job's guard (host builds) aborts if a part's rows hold a line the GPU owns (I3/I5)
