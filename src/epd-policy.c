@@ -1195,6 +1195,33 @@ static void du_dirty(policy *p, actions *out, boxlist *ch, int fold, int64_t t)
     pending(p);
 }
 
+/* a burst's rects cut at the popups' boxes: what lies inside one to pc, the
+ * rest (up to 4 pieces a rect and box) to rest, unmerged (merged, they are the
+ * box around the popup again). 0: too many pieces */
+static int popup_cut(const policy *p, const boxlist *ch, boxlist *pc, boxlist *rest)
+{
+    boxlist a = *ch, b;
+    for (int k = 0; k < p->popup.n; k++) {
+        box q = p->popup.b[k];
+        b.n = 0;
+        for (int i = 0; i < a.n; i++) {
+            box r = a.b[i], c = box_clip(r, q);
+            box o[4] = { { r.x0, r.y0, r.x1, c.y0 }, { r.x0, c.y1, r.x1, r.y1 },
+                         { r.x0, c.y0, c.x0, c.y1 }, { c.x1, c.y0, r.x1, c.y1 } };
+            if (box_empty(c)) { o[0] = r; o[1] = o[2] = o[3] = (box){0}; }
+            else list_add(pc, c);
+            for (int m = 0; m < 4; m++) {
+                if (box_empty(o[m])) continue;
+                if (b.n == MAXBOX) return 0;
+                b.b[b.n++] = o[m];
+            }
+        }
+        a = b;
+    }
+    *rest = a;
+    return 1;
+}
+
 int pol_burst(policy *p, const burst_in *in, actions *out)
 {
     const double screen = (double)p->W * p->H;
@@ -1204,6 +1231,28 @@ int pol_burst(policy *p, const burst_in *in, actions *out)
     p->dith = in->dither ? in->dither > 0 : p->dither_runs;
     if (!awake(p)) return C_ALL;
     p->last_burst = t;
+    /* a popup mapped over a run (the quick settings over a game): sway's frame
+     * carries both, and the game's changes around the card merge into the
+     * window's box, so the burst is no popup's paint (in_popup). Cut at the
+     * popup: what changed inside it is its paint as R_POPUP in a run (the DU,
+     * the box on the dirty list), the rest stays the game's run */
+    int split = 0;
+    if (p->state == S_RUN && ch.n && p->popup_fast && auto_paint(p, pm) && !engaged_popup(p, t) &&
+        p->popup.n && t - p->last_popup < POPUP_MS && p->last_gone < p->last_popup && !in_popup(p, &ch, t)) {
+        boxlist pc = {0}, rest = {0};
+        if (popup_cut(p, &ch, &pc, &rest) && pc.n && rest.n) {
+            list_fold(&pc, 3);
+            for (int i = 0; i < pc.n; i++) {
+                send(p, out, pc.b[i], WF_DU, M_PART, t);
+                list_add(&p->dirty, pc.b[i]);
+                list_drop_inside(&p->stale, pc.b[i]);
+            }
+            pending(p);
+            if (p->log) p->log("popup paint: DU, the GC16 when quiet (a run, %d pieces beside it)\n", rest.n);
+            ch = rest;
+            split = 1;
+        }
+    }
     if (ch.n) {                                 /* the motion area (small_motion) */
         int64_t bt = t - t % MV_BUCKET_MS;
         int bi = (int)((t / MV_BUCKET_MS) % MV_N);
@@ -1399,7 +1448,7 @@ int pol_burst(policy *p, const burst_in *in, actions *out)
             int lv = motion_step(p, t, in->speed);
             if (!p->m_curve || in->always) lv = top_step(p);    /* curve=off, motion=always: the fast end */
             p->lvl_n[lv]++;
-            list_fold(&ch, p->run_fold);
+            list_fold(&ch, split ? MAXBOX : p->run_fold);    /* (cut at a popup: kept apart) */
             for (int i = 0; i < ch.n; i++) {
                 if (lv == LV_GC16) { send_gc16(p, out, ch.b[i], M_PART, G_NONE, t); continue; }   /* exact: nothing to clean */
                 send_n(p, out, ch.b[i], lv == LV_DU4 ? WF_DU4 : WF_DU, M_PART, a2n(p, lv), t);
@@ -1409,7 +1458,7 @@ int pol_burst(policy *p, const burst_in *in, actions *out)
             pending(p);
             return lv == LV_GC16 ? C_ALL : lv == LV_DU4 ? C_Q4 : p->dith ? C_DITHER : C_THRESH;
         }
-        du_dirty(p, out, &ch, p->run_fold, t);
+        du_dirty(p, out, &ch, split ? MAXBOX : p->run_fold, t);
         return p->dith ? C_DITHER : C_BW;
     case R_PRESS:
         /* a press with a cut floor (mmin above A2, e.g. fixed A2/2): the run's own

@@ -3413,11 +3413,12 @@ static void ink_line_cmd(const char *l)
     ia_line(&ink_nblk, l, (box){ 0, 0, PH, PW });
 }
 
-static const profile *wl_profile_at(int x, int y, box *win)
+static const profile *wl_profile_at(box r, box *win)
 {
+    int x = (r.x0 + r.x1) / 2, y = (r.y0 + r.y1) / 2;
     *win = (box){ 0, 0, PH, PW };
-    for (int i = nshell - 1; i >= 0; i--)    /* the shell is above every app */
-        if (x >= shellr[i].x0 && x < shellr[i].x1 && y >= shellr[i].y0 && y < shellr[i].y1) {
+    for (int i = nshell - 1; i >= 0; i--)    /* the shell is above every app (what it owns: shell_owns) */
+        if (x >= shellr[i].x0 && x < shellr[i].x1 && y >= shellr[i].y0 && y < shellr[i].y1 && shell_owns(r, shellr[i])) {
             *win = shellr[i];
             return &shellprof;
         }
@@ -5858,7 +5859,7 @@ int main(int argc, char **argv)
                 for (int i = 1; i < in.ch.n; i++) if (box_area(in.ch.b[i]) > box_area(big)) big = in.ch.b[i];
                 const profile *pr = &defprof;
                 if (dpy) pr = profile_at(dpy, root, (big.x0 + big.x1) / 2, (big.y0 + big.y1) / 2, &in.pwin);
-                else pr = wl_profile_at((big.x0 + big.x1) / 2, (big.y0 + big.y1) / 2, &in.pwin);
+                else pr = wl_profile_at(big, &in.pwin);
                 /* the motion estimate (epd-motion): moving = a run; the app's
                  * "touch" mode when the finger is part of it; a finger down
                  * with nothing moving = a press (a tap, or the moment before a
