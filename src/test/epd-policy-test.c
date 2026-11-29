@@ -2636,8 +2636,35 @@ static int gc16_over_j(const journal *j, int from, box b)
         }
     return n;
 }
+/* one mode for everything (single): its cleanup drops what waits, so a busy
+ * popup box is not held; the burst is the same with or without area_busy */
+static void popup_busy_single(void)
+{
+    box card = { 676, 103, 1383, 1173 }, hint = { 659, 87, 1399, 1190 };
+    int na[2] = { 0, 0 }, gr[2] = { 0, 0 }, gc[2] = { 0, 0 };
+    for (int h = 0; h < 2; h++) {
+        policy p; pol_init(&p, W, H);
+        p.has_engine = 1;
+        pol_config(&p, "motion=adaptive still=range mmin=a2_4 mmax=a2_4");
+        if (h) p.area_busy = busy_fn;
+        int64_t now = 1000;
+        journal *j = calloc(1, sizeof *j);
+        idle_until(&p, &now, 3000, j);
+        busy_box = (box){ 0, 0, W, H }; busy_until = INT64_MAX; busy_clock = now;
+        int n0 = j->n;
+        pol_popup(&p, hint, now);
+        now += 30;
+        burst(&p, &now, one(card), (box){ 0, 0, W, H }, PM_AUTO, j);
+        na[h] = j->log[j->n - 1].n; gr[h] = grabs_over(j, n0, card); gc[h] = gc16_over_j(j, n0, card);
+        CHECK(!h || !p.busy_held.n, "popup over busy pixels, single mode: %d boxes held", p.busy_held.n);
+        free(j);
+    }
+    CHECK(na[0] == na[1] && gr[0] == gr[1] && gc[0] == gc[1], "popup over busy pixels, single mode: %d actions, %d grabs, %d GC16 (without area_busy %d, %d, %d)",
+          na[1], gr[1], gc[1], na[0], gr[0], gc[0]);
+}
 static void scenario_popup_busy(void)
 {
+    popup_busy_single();
     box card = { 676, 103, 1383, 1173 }, bar = { 1319, 13, 1386, 71 }, hint = { 659, 87, 1399, 1190 };
     for (int c = 0; c < 5; c++) {   /* 0 popup over busy, 1 gone over busy, 2 card busy + bar free, 3 busy for good, 4 no hook */
         static const char *nm[5] = { "popup over busy pixels", "popup gone over busy pixels", "popup: the card busy, the bar not",

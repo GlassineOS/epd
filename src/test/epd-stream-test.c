@@ -463,8 +463,9 @@ static int host_suite(const char *wbf)
     CHECK(wmax < 20, "wake: a submit waited %.2f ms for the drive thread (a lost wakeup = its 50 ms timed wait)", wmax);
     epd_stream_close(s);
 
-    /* free_ms: right after a submit (the message still in the inbox), mid-run, idle */
-    int fm[2][3];
+    /* free_ms: right after a submit (the message still in the inbox), mid-run, idle;
+     * epd_stream_busy at the same points (and beside the rect: free) */
+    int fm[2][3], bz[2][4];
     for (int inbox = 1; inbox >= 0; inbox--) {
         s = hopen(wbf, inbox);
         epd_rect r = { 300, 300, 200, 200 };
@@ -474,10 +475,14 @@ static int host_suite(const char *wbf)
         hfill(r, 0xff);
         epd_stream_submit(s, r, EPD_DU, 0);
         fm[inbox][0] = epd_stream_free_ms(s, r);
+        bz[inbox][0] = epd_stream_busy(s, r);
+        bz[inbox][3] = epd_stream_busy(s, (epd_rect){ 600, 300, 200, 200 });
         usleep(120000);
         fm[inbox][1] = epd_stream_free_ms(s, r);
+        bz[inbox][1] = epd_stream_busy(s, r);
         epd_stream_wait_idle(s);
         fm[inbox][2] = epd_stream_free_ms(s, r);
+        bz[inbox][2] = epd_stream_busy(s, r);
         epd_stream_close(s);
     }
     fprintf(stderr, "epd-stream host: free_ms: after the submit %d / %d ms, 120 ms in %d / %d, idle %d / %d (inbox / lock)\n",
@@ -485,6 +490,10 @@ static int host_suite(const char *wbf)
     CHECK(fm[1][0] > 0 && fm[1][0] == fm[0][0], "free_ms right after the submit: inbox %d vs lock %d ms", fm[1][0], fm[0][0]);
     CHECK(fm[1][1] > 0 && fm[1][1] < fm[1][0] && abs(fm[1][1] - fm[0][1]) <= 24, "free_ms mid-run: inbox %d vs lock %d ms", fm[1][1], fm[0][1]);
     CHECK(fm[1][2] == 0 && fm[0][2] == 0, "free_ms idle: %d / %d", fm[1][2], fm[0][2]);
+    for (int inbox = 0; inbox < 2; inbox++)
+        CHECK(bz[inbox][0] == 1 && bz[inbox][1] == 1 && bz[inbox][2] == 0 && bz[inbox][3] == 0,
+              "busy (%s): after the submit %d, mid-run %d, idle %d, beside %d (want 1 1 0 0)", inbox ? "inbox" : "lock",
+              bz[inbox][0], bz[inbox][1], bz[inbox][2], bz[inbox][3]);
 
     /* idle: wait_idle right after the submit */
     s = hopen(wbf, 1);

@@ -1401,7 +1401,7 @@ int pol_burst(policy *p, const burst_in *in, actions *out)
         if (p->popup_fast == 2 || run)          /* popup=du: dithered DU first (A2 on the engine) */
             for (int i = 0; i < ch.n; i++) send(p, out, ch.b[i], WF_DU, M_PART, t);
         for (int i = 0; i < ch.n; i++) {
-            int bz = !run && p->popup_fast == 2 && busy_at(p, ch.b[i]);
+            int bz = !run && p->popup_fast == 2 && !single(p) && busy_at(p, ch.b[i]);   /* (single: its cleanup drops dirty) */
             if (run || bz || (p->popup_fast == 2 && ink_in(p, ch.b[i], t))) {
                 list_add(&p->dirty, ch.b[i]);
                 if (bz) { hold_busy(p, ch.b[i], t); busy++; }
@@ -1436,7 +1436,7 @@ int pol_burst(policy *p, const burst_in *in, actions *out)
             if (du) send(p, out, ch.b[i], WF_DU, M_PART, t);
         }
         for (int i = 0; i < ch.n; i++) {
-            int bz = du && busy_at(p, ch.b[i]);
+            int bz = du && !single(p) && busy_at(p, ch.b[i]);
             if (bz || (du && ink_in(p, ch.b[i], t))) {
                 list_add(&p->dirty, ch.b[i]);
                 if (bz) { hold_busy(p, ch.b[i], t); busy++; }
