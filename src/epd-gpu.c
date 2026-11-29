@@ -241,7 +241,7 @@ struct epd_gpu {
  * a pixel no update drives), two per 32-bit component, the 8 pixels of a word
  * in one RGBA32UI texel: one fetch per word, then one LUT fetch per pixel.
  * With STAG (and HEAPW) it is the emit program of the staggered steps, the
- * composed pass of a mixed frame (unified step 5, doc 15 §4.4): the template
+ * composed pass of a mixed frame (unified step 5): the template
  * ORed with the lanes' words WD everywhere and with the LUT term of the codes
  * in W inside the LUT box lbox only; an empty lbox is the old template pass
  * (tpl | WD), bit for bit. */
@@ -753,15 +753,15 @@ int epd_gpu_starts(epd_gpu *g, const epd_engine *e, const uint32_t *was, epd_rec
     return merge_rects(out, n);
 }
 
-/* The emit box (unified step 5, doc 15-unified-finish-design "Step 5 in
- * cuts"): a target (a scanout buffer, or the own texture) remembers one box,
- * the words [x0, x1) x lines [y0, y1) whose drive bits the last frame written
- * into it may have set (tg->prev). A frame draws the union of its lanes box,
- * its LUT box and that remembered box (else old drive words stay on the wire
- * outside it) and leaves lanes box | LUT box remembered. Boxes are words x
- * lines; empty = EMIT_EMPTY (inverted, so the min/max union ignores it). A
- * direct frame (image stores over the whole data area) leaves the data area
- * remembered. Returns 0 when u is empty (nothing to draw). */
+/* The emit box (unified step 5, mixed frames): a target (a scanout
+ * buffer, or the own texture) remembers one box, the words [x0, x1) x lines
+ * [y0, y1) whose drive bits the last frame written into it may have set
+ * (tg->prev). A frame draws the union of its lanes box, its LUT box and that
+ * remembered box (else old drive words stay on the wire outside it) and
+ * leaves lanes box | LUT box remembered. Boxes are words x lines; empty =
+ * EMIT_EMPTY (inverted, so the min/max union ignores it). A direct frame
+ * (image stores over the whole data area) leaves the data area remembered.
+ * Returns 0 when u is empty (nothing to draw). */
 #define EMIT_EMPTY { EPD_LINE, 0, EPD_LINES, 0 }
 static int emit_box(struct target *tg, const int lanes[4], const int lutb[4], int u[4])
 {
