@@ -427,6 +427,7 @@ struct epd_stream {
         epd_rect evr;
         double sync0;           /* epd_dmabuf_sync_s at the entry */
         int mlog;               /* "mixed frame: ending the run" said this run */
+        int lwlog;              /* "waits for its lines" said this run */
         /* stagger=check at ctl 4, mixed frames made by the GPU: mw the CPU
          * reference of the frame (the twin's words OR the engine's), cmix: the
          * lanes check reads it (gw holds the LUT updates' words too), mtail:
@@ -3144,6 +3145,7 @@ static void stag_enter(epd_stream *s)
     s->stg.lmode = s->stg.hmode;
     s->stg.evd = 0;
     s->stg.mlog = 0;
+    s->stg.lwlog = 0;
     s->stg.sync0 = epd_dmabuf_sync_s;
     s->stg.cok = 0;                 /* (the arms below: C takes T and D at the check's entry) */
     for (int k = 0; k < s->stg.nhr; k++) {
@@ -3795,14 +3797,35 @@ static unsigned stag_rest_age(void)
  * lanes run a line whose age is below the rest time (it changed lately;
  * the ages advance in stagger frames only, so outside a run they are not
  * asked: no wait without frames to end it) */
-static int lines_busy(void *ctx, epd_rect r)
+static int lines_why(const epd_stream *s, epd_rect r)    /* (0 quiet, 1 WANT, 2 ARMED/EVICTING, 3 young) */
 {
-    const epd_stream *s = ctx;
     if (!s->stg.L.l) return 0;
     epd_rect pr = epd_stag_lane_pad(r);
     if (epd_line_any(&s->stg.L, pr, EPD_LN_ARMED, 0) || epd_line_any(&s->stg.L, pr, EPD_LN_EVICTING, 0)) return 2;
     if (epd_line_any(&s->stg.L, pr, EPD_LN_PARKED, 1)) return 1;
-    return s->stg.state != STG_OFF && epd_line_any_young(&s->stg.L, pr, stag_rest_age());
+    return s->stg.state != STG_OFF && epd_line_any_young(&s->stg.L, pr, stag_rest_age()) ? 3 : 0;
+}
+static int lines_busy(void *ctx, epd_rect r)
+{
+    int w = lines_why(ctx, r);
+    return w == 3 ? 1 : w;
+}
+/* the engine's: lines_busy, and the waits it makes counted by the reason
+ * (as epd_schedule decides: 2 always, 1 while the queue has room); the
+ * first per run said, with the update's rect */
+static int lines_busy_eng(void *ctx, epd_rect r)
+{
+    epd_stream *s = ctx;
+    int w = lines_why(s, r), b = w == 3 ? 1 : w;
+    if (b > 1 || (b && s->e.npend < EPD_MAX_PENDING)) {
+        if (w == 2) s->st.stag_lw_lanes++; else if (w == 1) s->st.stag_lw_want++; else s->st.stag_lw_young++;
+        if (!s->stg.lwlog) {
+            s->stg.lwlog = 1;
+            fprintf(stderr, "epd: stagger: an exact update over %d,%d %dx%d waits for its lines (%s)\n", r.x, r.y, r.w, r.h,
+                    w == 2 ? "armed or evicting" : w == 1 ? "parked, wanted" : "changed within the rest time");
+        }
+    }
+    return b;
 }
 
 /* host builds, epd_stream_host_mixed 1: the CPU reference makes the mixed
@@ -3895,7 +3918,7 @@ static void band_switches(epd_stream *s)
     } else
         s->co_refused = 0;
 #ifdef EPD_GPU
-    s->e.lines_busy = co ? lines_busy : NULL;
+    s->e.lines_busy = co ? lines_busy_eng : NULL;
     s->e.lines_busy_ctx = s;
 #endif
     int nb = __atomic_load_n(&epd_claim_bands, __ATOMIC_RELAXED);
@@ -4004,18 +4027,28 @@ static void *thread(void *arg)
 #endif
         double ts0 = now();
         int sch = 0;
-#if defined(EPD_HOST) && defined(EPD_GPU)
-        uint32_t i5[EPD_MAX_UPD];       /* (I5 at the claim: the runs before the schedule) */
-        for (int k = 0; k < EPD_MAX_UPD; k++) i5[k] = s->e.run[k].nframes ? s->e.run[k].id : 0;
+#ifdef EPD_GPU
+        /* (the runs before the schedule: its claims in a stagger frame
+         * counted; host builds, every frame: I5 at the claim) */
+        uint32_t i5[EPD_MAX_UPD];
+#ifdef EPD_HOST
+        int idc = 1;
+#else
+        int idc = lclaim && !ready && !s->raw_on;
+#endif
+        if (idc) for (int k = 0; k < EPD_MAX_UPD; k++) i5[k] = s->e.run[k].nframes ? s->e.run[k].id : 0;
 #endif
         if (!ready && (!stg || lclaim) && !s->raw_on) sch = epd_schedule(&s->e);      /* (as the || below did: only then) */
-#if defined(EPD_HOST) && defined(EPD_GPU)
-        for (int k = 0; k < EPD_MAX_UPD; k++) {
-            const epd_run *u = &s->e.run[k];
-            if (!u->nframes || u->id == i5[k]) continue;
-            if (stag_exact(u->mode) && lines_busy(s, u->r)) s->st.stag_claim_lanes++;
-            if (stg) s->st.stag_lut_claims++;
-        }
+#ifdef EPD_GPU
+        if (idc)
+            for (int k = 0; k < EPD_MAX_UPD; k++) {
+                const epd_run *u = &s->e.run[k];
+                if (!u->nframes || u->id == i5[k]) continue;
+#ifdef EPD_HOST
+                if (stag_exact(u->mode) && lines_busy(s, u->r)) s->st.stag_claim_lanes++;
+#endif
+                if (stg) s->st.stag_lut_claims++;
+            }
 #endif
         double ts1 = now();
         if (PF(s) && !ready) {

@@ -80,6 +80,11 @@ typedef struct {
      * by both the lanes and a LUT update (stays 0; host builds, and
      * stagger=check at ctl 4) */
     uint64_t stag_lut_claims, stag_mixed, stag_end_mixed, stag_busy_np, stag_mixed_both;
+    /* coexist=on: an exact update's waits for its lines (the engine's
+     * wait_lines, per schedule pass) by the reason: a line ARMED or
+     * EVICTING, a PARKED line with WANT, a line changed within the rest
+     * time while lanes run (young) */
+    uint64_t stag_lw_lanes, stag_lw_want, stag_lw_young;
     /* stagger=check at ctl 4, mixed frames the GPU made: frames compared
      * whole against the CPU reference (the twin's words OR the engine's; each
      * mixed frame and the 3 stagger frames after one), of them differing;

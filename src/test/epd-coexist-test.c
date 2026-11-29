@@ -33,6 +33,11 @@
  *     of cut steps over it, its lines taken over at that run's end: their
  *     levels came from the lanes' D), mid-scroll in a later run: it claims
  *     beside the lanes, mixed frames, drained == the plane
+ * (i) the daemon's mixtick (a full GC16 every 85 frames) on the device's
+ *     geometry, the strip right of a long scroll's page: every tick claims
+ *     in the run, no wait for lines; the page reaching the strip's lines:
+ *     the ticks wait, every wait counted by its reason (armed, wanted,
+ *     changed lately)
  * (h) (c) again with the mixed frames on the CPU reference
  *     (epd_stream_host_mixed 1: the GPU's lanes OR the engine's words on the
  *     CPU), the path the GPU's frames are held to
@@ -321,6 +326,55 @@ static void ends(epd_stream *s, int coexist)
     epd_stream_coexist = co;
 }
 
+static void dstep(epd_stream *s, epd_rect pg, int i)
+{
+    for (int y = pg.y; y < pg.y + pg.h; y++)
+        for (int x = pg.x; x < pg.x + pg.w; x++)
+            grey[(size_t)y * EPD_W + x] = (x / 11 + y / 17 + i * 4) % 6 ? 0xff : 0;
+    epd_stream_submit(s, pg, EPD_MODE_A2LEN(EPD_A2, 3), 0);
+    usleep(30000);
+}
+/* (i) the daemon's mixtick on the device's geometry: a full GC16 over the
+ * strip right of the page (x 1800..1864, its lines from 1792) every 85
+ * frames (1 s) through a long scroll of the page (x 2..1788, its lines to
+ * 1792). over 1: the page reaches x 1800 (the strip's lines are the
+ * lanes'): the ticks wait, the waits counted by their reason */
+static void devtick(epd_stream *s, int over)
+{
+    const char *sc = over ? "(i) the mixtick under the page's lines" : "(i) the mixtick beside the page";
+    epd_rect clk = { 1800, 600, 64, 200 }, pg = { 2, 13, over ? 1798 : 1786, 1385 };
+    epd_stats s0, s1;
+    settle(s);
+    epd_stream_stats(s, &s0);
+    for (int i = 0; i < 3; i++) dstep(s, pg, ph++);
+    int nt = 0, next = flips() + 20;
+    for (int i = 0; nt < 5 && i < 1200; i++) {
+        dstep(s, pg, ph++);
+        if (flips() >= next) {
+            greys(clk, nt * 3);
+            epd_stream_submit(s, clk, EPD_GC16, 1);
+            nt++;
+            next += 85;
+        }
+    }
+    for (int i = 0; i < 3; i++) dstep(s, pg, ph++);
+    settle(s);
+    epd_stream_stats(s, &s1);
+    unsigned long long lw = D(stag_lw_lanes) + D(stag_lw_want) + D(stag_lw_young);
+    fprintf(stderr, "epd-coexist: %s: %d ticks; runs %llu (ended quiet %llu, by an update %llu); LUT claims in stagger frames %llu, mixed frames %llu; "
+            "waits for lines %llu (armed %llu, wanted %llu, changed lately %llu)\n", sc, nt, D(stag_entries), D(stag_end_quiet), D(stag_end_other),
+            D(stag_lut_claims), D(stag_mixed), D(wait_lines), D(stag_lw_lanes), D(stag_lw_want), D(stag_lw_young));
+    CHECK(nt == 5, "%s: %d ticks (5)", sc, nt);
+    CHECK(s1.stag_end_other == s0.stag_end_other, "%s: %llu runs ended by an update", sc, D(stag_end_other));
+    CHECK(lw == D(wait_lines), "%s: waits by reason %llu, the engine's %llu", sc, lw, D(wait_lines));
+    if (!over)
+        CHECK(D(stag_lut_claims) >= (unsigned long long)nt && D(stag_mixed) >= 20ull * (unsigned)nt && lw == 0,
+              "%s: %llu claims in the run (every tick: %d), %llu mixed frames, %llu waits for lines (0)", sc, D(stag_lut_claims), nt, D(stag_mixed), lw);
+    else
+        CHECK(D(stag_lw_lanes) + D(stag_lw_young) > 0, "%s: no waits for armed or changed lines", sc);
+    common(sc, s, &s0, &s1);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) { fprintf(stderr, "usage: epd-coexist-test <eink_waveform.wbf>\n"); return 2; }
@@ -362,6 +416,8 @@ int main(int argc, char **argv)
     ticks(s);
     rearm(s);
     inversion(s);
+    devtick(s, 0);
+    devtick(s, 1);
     ends(s, 1);
     ends(s, 0);
     epd_stats st;
