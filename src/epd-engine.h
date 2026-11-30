@@ -149,7 +149,10 @@ typedef struct {
     uint64_t wait_order, wait_pixel, wait_slot;
     uint64_t ink_around;                    /* pen pieces started around busy pixels (epd_submit_ink) */
     uint64_t wait_lines;                    /* exact updates that waited for their lines (lines_busy, fast first) */
+    uint64_t lines_cut;                     /* exact updates claimed without their edge columns (lines_busy's claim rect; the strips owed) */
+    uint64_t owed_dup;                      /* owed boxes dropped: inside a pending GC16 or GL16 (lines_busy set) */
     int nrun_max, npend_max;                /* peaks since epd_stats_reset */
+    int nowed_max;                          /* the owed boxes' peak (since the stream's stats reset) */
     int cut;                                /* DU frame cut, see epd_set_cut */
     uint8_t *lutcache[2][16][64][EPD_LUT_CUTS];      /* [full][mode][temp][cut] */
     int lutframes[2][16][64][EPD_LUT_CUTS];
@@ -215,16 +218,22 @@ typedef struct {
      * per part. NULL: no check */
     int (*job_parked)(void *ctx, epd_rect r);
     void *job_parked_ctx;
-    /* fast first (the stream sets it with coexist=on): lines_busy(ctx, r) =
-     * a 16-px line of r is not PARKED in the stream's line map or has WANT
-     * (marked for the lanes, placed after the claims of the same window). An
-     * exact update (GC16, GL16, DU4) over such a line does not claim: it
-     * waits (wait_lines), so the fast content there goes first and no LUT
-     * pixel lands on a line the lanes take (I5). 1 (a line with WANT, or
-     * one that changed less than the rest time ago) is not honoured while
+    /* fast first (the stream sets it with coexist=on): lines_busy(ctx, r,
+     * &c) = a 16-px line of r is not PARKED in the stream's line map or has
+     * WANT (marked for the lanes, placed after the claims of the same
+     * window). An exact update (GC16, GL16, DU4) over such a line does not
+     * claim: it waits (wait_lines), so the fast content there goes first and
+     * no LUT pixel lands on a line the lanes take (I5). 1 (a line with WANT,
+     * or one that changed less than the rest time ago) is not honoured while
      * the pending queue is full (WANT handed to the engine needs a slot); 2
-     * (a line ARMED or EVICTING: the GPU owns its D) always is. NULL: none */
-    int (*lines_busy)(void *ctx, epd_rect r);
+     * (a line ARMED or EVICTING: the GPU owns its D) always is. The lines
+     * asked are those that lie fully inside r (all r touches when none
+     * does); the edge columns that share a line with pixels outside r are
+     * left out of the claim where that line is not quiet: c := the part of r
+     * the update may claim (r, or r without one or both edge columns; set on
+     * 0 and 1). The update then claims c, and the columns cut off go to the
+     * owed boxes (lines_cut), which wait like any exact update. NULL: none */
+    int (*lines_busy)(void *ctx, epd_rect r, epd_rect *c);
     void *lines_busy_ctx;
 } epd_engine;
 
@@ -667,7 +676,10 @@ const uint8_t *epd_claim_tg(const epd_claim_plan *pl, int y, uint8_t *buf);
  * nf (or NULL): 1 per unfit pixel. b, lv, et: the row at the rect's origin */
 const uint8_t *epd_claim_tgf(const epd_claim_plan *pl, int y, uint8_t *buf, const uint8_t *b, const uint8_t *lv, const uint8_t *et,
                              int *ob, uint64_t *nowed, uint8_t *nf);
-/* owed: r (panel coordinates) gets a partial GC16 at the next schedule with room */
+/* owed: r (panel coordinates) gets a partial GC16 at the next schedule with
+ * room; with lines_busy set, a box inside a pending GC16 or GL16 is dropped
+ * (that update reads the plane at its claim and fits every level: the pixels
+ * have an owner; a line placed again while its grey is owed owes it once) */
 void epd_owe(epd_engine *e, epd_rect r);
 static inline int epd_fit(int fit, uint8_t t) { return !fit || t == 0 || t == 30 || (fit == 2 && (t == 10 || t == 20)); }
 /* grey -> 5-bit level ((g >> 4) * 2), n pixels */

@@ -5592,6 +5592,13 @@ int main(int argc, char **argv)
                     fprintf(stderr, "glassine-epdd-desktop: stagger run ends: %llu evicts avg %.2f max %.2f ms, takeovers avg %.2f max %.2f ms, %llu of their row passes on the pool\n",
                             (unsigned long long)es.stag_evicts, es.stag_evict_ms_sum / es.stag_evicts, es.stag_evict_ms_max,
                             AVG(stag_exit, stag_exits), (unsigned long long)es.stag_lane_xpar);
+                if (es.stag_rest_evicts)        /* (coexist=on: rest per line while a run goes on) */
+                    fprintf(stderr, "glassine-epdd-desktop: stagger rests: %llu evicts (%llu lines), %llu lines taken over (%llu took WANT), "
+                            "%llu left to the run's end, their row work %.1f ms in all, max %.2f ms; exact updates cut at their edges %llu, owed boxes dropped %llu\n",
+                            (unsigned long long)es.stag_rest_evicts, (unsigned long long)es.stag_rest_lines, (unsigned long long)es.stag_rest_taken,
+                            (unsigned long long)es.stag_rest_want, (unsigned long long)es.stag_rest_late,
+                            es.stag_rest_ms_sum, es.stag_rest_ms_max,
+                            (unsigned long long)es.lines_cut, (unsigned long long)es.owed_dup);
                 if (es.stag_chk_runs)
                     fprintf(stderr, "glassine-epdd-desktop: stagger check: %llu runs, %llu frames compared, %llu differ (%llu pixels), %llu hand-backs differ; "
                             "self-check %llu frames: %llu differ from a CPU step of the GPU's own state, %llu with the state drifted\n",

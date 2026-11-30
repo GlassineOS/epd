@@ -85,6 +85,14 @@ typedef struct {
      * EVICTING, a PARKED line with WANT, a line changed within the rest
      * time while lanes run (young) */
     uint64_t stag_lw_lanes, stag_lw_want, stag_lw_young;
+    /* coexist=on, rest per line while a run goes on (mixed frames): rest
+     * evicts (every 4 frames, the lines whose age reached the rest time),
+     * the lines they evicted, the lines taken over after their acks, of them
+     * those that took WANT (a lane target not reached), rests left to the
+     * run's end (no acks after the limit), run ends with every line rested
+     * already (nothing to evict); their time (ms) */
+    uint64_t stag_rest_evicts, stag_rest_lines, stag_rest_taken, stag_rest_want, stag_rest_late, stag_rest_ends;
+    double stag_rest_ms_sum, stag_rest_ms_max;
     /* stagger=check at ctl 4, mixed frames the GPU made: frames compared
      * whole against the CPU reference (the twin's words OR the engine's; each
      * mixed frame and the 3 stagger frames after one), of them differing;
@@ -107,7 +115,8 @@ typedef struct {
            stag_enter_cpu_ms_sum;
     /* the engine's (epd-engine.h) */
     uint64_t merged, superseded, wait_order, wait_pixel, wait_slot, ink_around, wait_lines;
-    int nrun_max, npend_max;
+    uint64_t lines_cut, owed_dup;           /* exact updates claimed without edge columns (owed), owed boxes dropped (a pending GC16 holds them) */
+    int nrun_max, npend_max, nowed_max;
     /* the hand-off inbox (epd_stream_inbox): messages the drive
      * thread applied, the most in one drain, appends that waited for a slot
      * (the ring full: the drive thread stuck in link work) */

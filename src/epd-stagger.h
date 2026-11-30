@@ -368,7 +368,19 @@ void epd_stag_lane_mirror(epd_stag *s, const epd_engine *e, epd_rect r);
  * epd_lines_tick: age + 1 on every line (every 4 frames; saturating)
  * epd_lines_rest: every line's age at its maximum (a line map whose lines
  * have not changed for long; the state and counters kept)
- * epd_line_any_young: any line of pr whose age is below age (0: none) */
+ * epd_line_any_young: any line of pr whose age is below age (0: none)
+ * Rest per line while lanes run beside (coexist=on; the run goes on):
+ * epd_line_rest_find: the ARMED lines of pr whose age is at least age (> 0):
+ * their number, *box their bounding box (16-px aligned; empty: none)
+ * epd_line_rest_evict: those lines EVICTING, T := target | EVICT | TOG on
+ * their two words only (TOG the other of each word's last ack, as
+ * epd_stag_lane_evict); every other line and word of pr untouched (the
+ * lanes beside keep running). The lines evicted
+ * epd_line_rest_take: the EVICTING lines of pr whose two words acked (ack
+ * == 1 | the word's TOG) taken over as epd_line_takeover takes a line (T :=
+ * D's level, WANT if a lane target was not reached, PARKED, the age kept);
+ * the other lines untouched. The lines taken; *left the EVICTING lines of
+ * pr not acked yet, *nw the lines that took WANT */
 #define EPD_LN_PX 16
 #define EPD_LN_W (EPD_W / EPD_LN_PX)
 #define EPD_LN_N ((size_t)EPD_LN_W * EPD_H)
@@ -428,6 +440,9 @@ void epd_line_want_clear(epd_lines *L, epd_rect r);
 void epd_lines_tick(epd_lines *L);
 void epd_lines_rest(epd_lines *L);
 int epd_line_any_young(const epd_lines *L, epd_rect pr, unsigned age);
+long epd_line_rest_find(const epd_lines *L, epd_rect pr, unsigned age, epd_rect *box);
+long epd_line_rest_evict(epd_engine *e, epd_lines *L, epd_rect pr, unsigned age, const uint8_t *ack, epd_ln_count *c);
+long epd_line_rest_take(epd_engine *e, epd_lines *L, epd_rect pr, const uint8_t *ack, epd_ln_count *c, long *left, long *nw);
 /* any line of pr in state st (want: with WANT only); how many in each state
  * (n[EPD_LN_PARKED] and so on; want: those with WANT only) */
 int epd_line_any(const epd_lines *L, epd_rect pr, unsigned st, int want);

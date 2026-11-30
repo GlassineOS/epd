@@ -145,9 +145,10 @@ static void frame(epd_engine *e) { sched(e); epd_advance(e, NULL, NULL); }
 /* the stream's lines_busy (fast first) stood in for: ff_rect's lines busy while ff_on */
 static epd_rect ff_rect;
 static int ff_on;               /* the answer over ff_rect: 1 WANT (or young), 2 ARMED or EVICTING */
-static int ff_busy(void *ctx, epd_rect r)
+static int ff_busy(void *ctx, epd_rect r, epd_rect *c)
 {
     (void)ctx;
+    *c = r;
     return r.x < ff_rect.x + ff_rect.w && ff_rect.x < r.x + r.w && r.y < ff_rect.y + ff_rect.h && ff_rect.y < r.y + r.h ? ff_on : 0;
 }
 static void drain(epd_engine *e) { for (int k = 0; k < 100000 && !epd_idle(e); k++) frame(e); }

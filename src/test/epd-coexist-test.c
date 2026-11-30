@@ -23,8 +23,10 @@
  * (c) a clock tick (a GC16) every 85 frames beside a scroll: every tick
  *     claims in the run, one run, none ended by an update
  * (d) a GC16 whose lines are not quiet at its claim (ink just changed
- *     them) and arm before it claims (a card on them): it waits, claims
- *     after the run's end; nothing lost
+ *     them) and arm before it claims (a card on them): it waits while they
+ *     are armed and young, claims in the run once they rest (rest per line,
+ *     the rest time 1 s here: after the scroll's last step, before the run's
+ *     quiet end); nothing lost
  * (e) without mixed frames (epd_stream_host_mixed -1: the path of a GPU that
  *     makes none): the GC16 beside a scroll ends the run (once: "mixed
  *     frame: ending the run")
@@ -35,13 +37,24 @@
  *     beside the lanes, mixed frames, drained == the plane
  * (i) the daemon's mixtick (a full GC16 every 85 frames) on the device's
  *     geometry, the strip right of a long scroll's page: every tick claims
- *     in the run, no wait for lines; the page reaching the strip's lines:
- *     the ticks wait, every wait counted by its reason (armed, wanted,
+ *     in the run, no wait for lines; the page reaching the strip's left
+ *     line: every tick claims its columns right of it in the run (the edge
+ *     rule: the 8 px on the page's line cut off and owed), the owed strip
+ *     waits for that line, every wait counted by its reason (armed, wanted,
  *     changed lately)
+ * (j) a still card under the scroll's box (the game's box covers it every
+ *     frame; x 404..808: both its edge lines shared with the motion): its
+ *     dithered paint on the lanes, then its greys committed and a GC16 sent
+ *     at once; over 1,000 frames of motion: the card's lines rest and park
+ *     while the run goes on (0 run ends), the GC16 claims the card's inner
+ *     columns in the run, its edge strips owed and waiting; the pending
+ *     queue and the owed list stay small, the exact claims and mixed frames
+ *     O(1); the strips follow when the motion stops
  * (h) (c) again with the mixed frames on the CPU reference
  *     (epd_stream_host_mixed 1: the GPU's lanes OR the engine's words on the
  *     CPU), the path the GPU's frames are held to
- * In every scene: no busy W pixel on a line not PARKED after a stagger
+ * In every scene: a rest's lines all acked (none left to the run's end), no
+ * busy W pixel on a line not PARKED after a stagger
  * frame's claims and place (I5), no pixel of a mixed frame driven by both
  * the lanes and a LUT update, no exact claim over the lanes' lines, the
  * lanes check 0 bad, every GPU mixed frame (and the 3 after, in the run) compared whole
@@ -147,6 +160,13 @@ static void common(const char *sc, epd_stream *s, const epd_stats *a, const epd_
             "hash GPU %016llx reference %016llx\n", sc, (unsigned long long)nm, (unsigned long long)nc,
             (unsigned long long)(b->stag_mixed_pdirect - a->stag_mixed_pdirect), (unsigned long long)(b->stag_mixed_bad - a->stag_mixed_bad),
             (unsigned long long)b->stag_mixed_hgpu, (unsigned long long)b->stag_mixed_href);
+    fprintf(stderr, "epd-coexist: %s: rest: %llu evicts, %llu lines evicted, %llu taken over (%llu took WANT), %llu left to the run's end, %llu run ends with all rested; "
+            "%.2f ms max (a run end's evict %.2f, takeover %.2f ms max); edge cuts %llu, owed boxes dropped %llu\n", sc, (unsigned long long)(b->stag_rest_evicts - a->stag_rest_evicts),
+            (unsigned long long)(b->stag_rest_lines - a->stag_rest_lines), (unsigned long long)(b->stag_rest_taken - a->stag_rest_taken),
+            (unsigned long long)(b->stag_rest_want - a->stag_rest_want), (unsigned long long)(b->stag_rest_late - a->stag_rest_late),
+            (unsigned long long)(b->stag_rest_ends - a->stag_rest_ends), b->stag_rest_ms_max, b->stag_evict_ms_max, b->stag_exit_ms_max, (unsigned long long)(b->lines_cut - a->lines_cut), (unsigned long long)(b->owed_dup - a->owed_dup));
+    CHECK(b->stag_rest_late == a->stag_rest_late, "%s: %llu rests left to the run's end (no acks)", sc,
+          (unsigned long long)(b->stag_rest_late - a->stag_rest_late));
     CHECK(!epd_stream_gpu_dead(s), "%s: the GPU went", sc);
     long ng = not_plane(s);
     CHECK(ng == 0, "%s: drained, %ld pixels not the plane's", sc, ng);
@@ -255,7 +275,11 @@ static void rearm(epd_stream *s)
             D(stag_chk_frames_bad), not_plane(s));
     CHECK(sw.wait_lines > s0.wait_lines && sw.stag_lut_claims == s0.stag_lut_claims, "%s: the GC16 did not wait for its young lines (case not reached)", sc);
     CHECK(ca > 0, "%s: the card's lines did not arm", sc);
-    CHECK(s1.stag_lut_claims == s0.stag_lut_claims, "%s: %llu claims in stagger frames (the GC16 claims after the run)", sc, D(stag_lut_claims));
+    CHECK(sa.stag_lut_claims == s0.stag_lut_claims, "%s: %llu claims by the run's last steps (its lines armed and young: it waits)", sc,
+          (unsigned long long)(sa.stag_lut_claims - s0.stag_lut_claims));
+    CHECK(s1.stag_lut_claims == s0.stag_lut_claims + 1 && s1.stag_rest_taken > sa.stag_rest_taken,
+          "%s: %llu claims in stagger frames, %llu lines rested after the last steps (the GC16 claims in the run once its lines rest: 1)", sc,
+          D(stag_lut_claims), (unsigned long long)(s1.stag_rest_taken - sa.stag_rest_taken));
     CHECK(s1.stag_entries == s0.stag_entries + 1 && s1.stag_end_other == s0.stag_end_other, "%s: runs %llu, ended by an update %llu (1, 0)",
           sc, D(stag_entries), D(stag_end_other));
     common(sc, s, &s0, &s1);
@@ -337,8 +361,9 @@ static void dstep(epd_stream *s, epd_rect pg, int i)
 /* (i) the daemon's mixtick on the device's geometry: a full GC16 over the
  * strip right of the page (x 1800..1864, its lines from 1792) every 85
  * frames (1 s) through a long scroll of the page (x 2..1788, its lines to
- * 1792). over 1: the page reaches x 1800 (the strip's lines are the
- * lanes'): the ticks wait, the waits counted by their reason */
+ * 1792). over 1: the page reaches x 1800 (the strip's left line is the
+ * lanes'): each tick claims the columns right of it, the 8 px on it owed
+ * and waiting, the waits counted by their reason */
 static void devtick(epd_stream *s, int over)
 {
     const char *sc = over ? "(i) the mixtick under the page's lines" : "(i) the mixtick beside the page";
@@ -371,7 +396,87 @@ static void devtick(epd_stream *s, int over)
         CHECK(D(stag_lut_claims) >= (unsigned long long)nt && D(stag_mixed) >= 20ull * (unsigned)nt && lw == 0,
               "%s: %llu claims in the run (every tick: %d), %llu mixed frames, %llu waits for lines (0)", sc, D(stag_lut_claims), nt, D(stag_mixed), lw);
     else
-        CHECK(D(stag_lw_lanes) + D(stag_lw_young) > 0, "%s: no waits for armed or changed lines", sc);
+        CHECK(D(stag_lw_lanes) + D(stag_lw_young) > 0 && D(stag_lut_claims) >= (unsigned long long)nt && D(lines_cut) >= (unsigned long long)nt,
+              "%s: waits for armed or changed lines %llu, claims in the run %llu, edge cuts %llu (every tick claims its inner columns: %d)", sc,
+              D(stag_lw_lanes) + D(stag_lw_young), D(stag_lut_claims), D(lines_cut), nt);
+    common(sc, s, &s0, &s1);
+}
+
+/* (j) */
+static const epd_rect CARD = { 404, 300, 404, 200 }, CIN = { 416, 300, 384, 200 };   /* (CIN: its lines that lie fully inside) */
+static void cstep(epd_stream *s, int i)
+{
+    for (int y = SCR.y; y < SCR.y + SCR.h; y++)
+        for (int x = SCR.x; x < SCR.x + SCR.w; x++)
+            if (y < CARD.y || y >= CARD.y + CARD.h || x < CARD.x || x >= CARD.x + CARD.w)
+                grey[(size_t)y * EPD_W + x] = (x / 11 + y / 17 + i * 4) % 6 ? 0xff : 0;
+    epd_stream_submit(s, SCR, EPD_MODE_A2LEN(EPD_A2, 3), 0);
+    usleep(30000);
+}
+static double ms_since(const struct timespec *t0)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (t.tv_sec - t0->tv_sec) * 1e3 + (t.tv_nsec - t0->tv_nsec) / 1e6;
+}
+static void card(epd_stream *s)
+{
+    const char *sc = "(j) a still card under the scroll's box";
+    settle(s);
+    epd_stream_stats_reset(s);              /* (the queue's and the owed list's peaks: this scene's) */
+    epd_stats s0, s1, sc0, sb;
+    epd_stream_stats(s, &s0);
+    for (int i = 0; i < 3; i++) cstep(s, ph++);
+    dither(CARD, 3);                        /* (the card's fast paint: on the lanes, its lines armed) */
+    epd_stream_submit(s, CARD, EPD_DU, 0);
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    long ca = armed_within(s, CIN, 200);
+    cstep(s, ph++);
+    greys(CARD, 7);                         /* (its exact picture: the grab and the GC16 at once) */
+    epd_stream_submit(s, CARD, EPD_GC16, 0);
+    epd_stream_stats(s, &sc0);
+    int f0 = flips(), nst = 0;
+    double tclaim = -1, tpark = -1;
+    long inarm = -1, n[4];
+    while (flips() - f0 < 1000 && nst < 1000) {
+        cstep(s, ph++);
+        nst++;
+        epd_stats q;
+        epd_stream_stats(s, &q);
+        double ms = ms_since(&t0);
+        epd_stream_line_counts(s, CIN, 0, n);
+        if (tpark < 0 && n[1] + n[2] == 0) tpark = ms;
+        if (tclaim < 0 && q.stag_lut_claims > sc0.stag_lut_claims) { tclaim = ms; inarm = n[1] + n[2]; }
+    }
+    epd_stream_stats(s, &sb);               /* (the motion still on: the run not ended) */
+    epd_stream_line_counts(s, CARD, 0, n);
+    long edge = n[1] + n[2];
+    settle(s);
+    epd_stream_stats(s, &s1);
+    fprintf(stderr, "epd-coexist: %s: %d steps, %d frames; card lines armed %ld; its inner lines parked %.0f ms, the GC16 claimed %.0f ms "
+            "after the card (%ld inner lines not parked then); in the motion: runs %llu (ended %llu), LUT claims in stagger frames %llu, "
+            "mixed frames %llu, edge cuts %llu, the card's lines not parked at its end %ld (its edges); pending peak %d, owed boxes peak %d "
+            "(%llu dropped); %ld not the plane's at the end\n", sc, nst, flips() - f0, ca, tpark, tclaim, inarm,
+            (unsigned long long)(sb.stag_entries - s0.stag_entries),
+            (unsigned long long)(sb.stag_end_quiet + sb.stag_end_other - s0.stag_end_quiet - s0.stag_end_other),
+            (unsigned long long)(sb.stag_lut_claims - s0.stag_lut_claims), (unsigned long long)(sb.stag_mixed - s0.stag_mixed),
+            (unsigned long long)(sb.lines_cut - s0.lines_cut), edge, sb.npend_max, sb.nowed_max,
+            (unsigned long long)(sb.owed_dup - s0.owed_dup), not_plane(s));
+    CHECK(ca > 0, "%s: the card's lines did not arm (case not reached)", sc);
+    CHECK(flips() - f0 >= 1000, "%s: %d frames (1000)", sc, flips() - f0);
+    CHECK(sb.stag_entries == s0.stag_entries + 1 && sb.stag_end_quiet == s0.stag_end_quiet && sb.stag_end_other == s0.stag_end_other,
+          "%s: runs %llu, ended %llu during the motion (1, 0)", sc, (unsigned long long)(sb.stag_entries - s0.stag_entries),
+          (unsigned long long)(sb.stag_end_quiet + sb.stag_end_other - s0.stag_end_quiet - s0.stag_end_other));
+    CHECK(tpark >= 0 && sb.stag_rest_taken > s0.stag_rest_taken, "%s: the card's inner lines did not rest and park in the run", sc);
+    CHECK(tclaim >= 0 && tclaim < 700 && inarm == 0, "%s: the GC16 claimed %.0f ms after the card (the rest time 250 ms: < 700), %ld inner lines "
+          "not parked then", sc, tclaim, inarm);
+    CHECK(sb.lines_cut > s0.lines_cut, "%s: the GC16 not cut at its edges (case not reached)", sc);
+    CHECK(sb.stag_lut_claims - s0.stag_lut_claims <= 3 && sb.stag_mixed - s0.stag_mixed <= 90,
+          "%s: %llu exact claims and %llu mixed frames during 1,000 frames of motion (O(1): <= 3, <= 90)", sc,
+          (unsigned long long)(sb.stag_lut_claims - s0.stag_lut_claims), (unsigned long long)(sb.stag_mixed - s0.stag_mixed));
+    CHECK(sb.npend_max <= 6 && sb.nowed_max <= 6, "%s: pending peak %d, owed boxes peak %d (bounded: <= 6)", sc, sb.npend_max, sb.nowed_max);
+    CHECK(edge > 0, "%s: no line of the card's edges armed at the motion's end (the strips' case not reached)", sc);
     common(sc, s, &s0, &s1);
 }
 
@@ -425,6 +530,7 @@ int main(int argc, char **argv)
     CHECK(st.stag_mixed_pdirect > 0, "no mixed frame into a buffer after a direct frame (the emit box rule's case not reached)");
     CHECK(st.stag_mixed_chk > st.stag_mixed, "no stagger frame after a mixed one compared whole (%llu compared, %llu mixed)",
           (unsigned long long)st.stag_mixed_chk, (unsigned long long)st.stag_mixed);
+    card(s);
     epd_stream_host_mixed = 1;
     ticks(s);
     epd_stream_host_mixed = 0;

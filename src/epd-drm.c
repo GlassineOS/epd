@@ -423,6 +423,12 @@ struct epd_stream {
          * state moves either way */
         int lrepark;            /* H to be re-parked at the next entry (after a loss) */
         int evd, evf;           /* evd: the evict is in T */
+        /* rest per line while the run goes on (coexist=on, mixed frames;
+         * lane_rest_evict): rbox the box of the lines a rest evicted that are
+         * not taken over yet, rf the frames since its last evict, rlog
+         * "no acks" said this run */
+        epd_rect rbox;
+        int rf, rlog;
         int inent;              /* stag_enter's target phase is running (its stats) */
         epd_rect evr;
         double sync0;           /* epd_dmabuf_sync_s at the entry */
@@ -2476,7 +2482,7 @@ static void lane_place(epd_stream *s, epd_rect pr, int mark)
      * side by side: a part's resolve then only writes W, and the END below
      * pairs this START; one part opens them itself, row by row) */
     if (fr && nj > 1) epd_pk_w_rows(e, pr.y, pr.y + pr.h);
-    lane_pj.pr = pr; lane_pj.mark = mark; lane_pj.wopen = fr && nj > 1; lane_pj.all = s->stg.evd; lane_pj.n = nj;
+    lane_pj.pr = pr; lane_pj.mark = mark; lane_pj.wopen = fr && nj > 1; lane_pj.all = s->stg.evd || s->stg.rbox.w > 0; lane_pj.n = nj;
     if (nj > 1) {
         pool_run_n(s, lane_job, nj);
         nj = lane_pj.n = s->jn;         /* (fewer when the pool is smaller: every row is still in a part) */
@@ -2565,18 +2571,30 @@ static void lane_want_flush(epd_stream *s)
  * tall or taller (on one CPU ~15 ms the evict, ~22 ms the
  * takeover over a full window); the parts own their rows (T, L) and
  * sync their own ranges */
-static struct { epd_rect b; int take; epd_ln_count d[NREND]; long nw[NREND]; } lane_xj;
+/* (take: 0 the evict, 1 the takeover, 2 a rest's evict of the lines aged
+ * age, 3 a rest's takeover of the acked lines) */
+static struct { epd_rect b; int take; unsigned age; epd_ln_count d[NREND]; long nw[NREND], n[NREND], left[NREND]; } lane_xj;
 static int lane_xpar = -1;      /* (GLASSINE_LANE_XPAR=0: the run end on one CPU, the old way) */
 static int lane_xpar_on(void)
 {
     if (lane_xpar < 0) { const char *v = getenv("GLASSINE_LANE_XPAR"); lane_xpar = !v || atoi(v) != 0; }
     return lane_xpar && on_drive;
 }
-static void lane_xrows(epd_stream *s, epd_rect b, epd_ln_count *d, long *nw)
+static void lane_xrows(epd_stream *s, epd_rect b, epd_ln_count *d, long *nw, long *n, long *left)
 {
     epd_pk *k = s->e.pk;
-    *nw = 0;
-    if (lane_xj.take) {                 /* (D's lines the GPU wrote, invalidated once: nothing of the CPU's is dirty there) */
+    *nw = *n = *left = 0;
+    if (lane_xj.take == 2) {
+        ln_sync(k->tfd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE, b, EPD_PK_S);
+        *n = epd_line_rest_evict(&s->e, &s->stg.L, b, lane_xj.age, s->stg.ack, d);
+        ln_sync(k->tfd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE, b, EPD_PK_S);
+    } else if (lane_xj.take == 3) {
+        ln_sync(k->dfd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ, b, EPD_PK_S * 4);
+        ln_sync(k->tfd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE, b, EPD_PK_S);
+        *n = epd_line_rest_take(&s->e, &s->stg.L, b, s->stg.ack, d, left, nw);
+        ln_sync(k->tfd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE, b, EPD_PK_S);
+        ln_sync(k->dfd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ, b, EPD_PK_S * 4);
+    } else if (lane_xj.take) {          /* (D's lines the GPU wrote, invalidated once: nothing of the CPU's is dirty there) */
         ln_sync(k->dfd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ, b, EPD_PK_S * 4);
         ln_sync(k->tfd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE, b, EPD_PK_S);
         *nw = epd_line_takeover(&s->e, &s->stg.L, b, d);
@@ -2593,26 +2611,32 @@ static void lane_xjob(epd_stream *s, int i)
     epd_rect b = lane_xj.b;
     int y0 = b.y + b.h * i / s->jn, y1 = b.y + b.h * (i + 1) / s->jn;
     memset(&lane_xj.d[i], 0, sizeof lane_xj.d[i]);
-    lane_xj.nw[i] = 0;
-    if (y1 > y0) lane_xrows(s, (epd_rect){ b.x, y0, b.w, y1 - y0 }, &lane_xj.d[i], &lane_xj.nw[i]);
+    lane_xj.nw[i] = lane_xj.n[i] = lane_xj.left[i] = 0;
+    if (y1 > y0) lane_xrows(s, (epd_rect){ b.x, y0, b.w, y1 - y0 }, &lane_xj.d[i], &lane_xj.nw[i], &lane_xj.n[i], &lane_xj.left[i]);
 }
-/* (L's counters: each part's changes merged here, on the drive thread) */
-static void lane_xrun(epd_stream *s, epd_rect b, int take)
+/* (L's counters: each part's changes merged here, on the drive thread; the
+ * lines a rest's pass evicted or took over, *left those not acked yet) */
+static long lane_xrun(epd_stream *s, epd_rect b, int take, long *left)
 {
     lane_xj.b = b;
     lane_xj.take = take;
-    long nw = 0;
+    long nw = 0, n = 0, lf = 0;
     if (b.h >= LANE_PAR_ROWS && epd_stream_nwork > 1 && lane_xpar_on()) {
         pool_run(s, lane_xjob);
-        for (int i = 0; i < s->jn; i++) { epd_ln_count_add(&s->stg.L.c, &lane_xj.d[i]); nw += lane_xj.nw[i]; }
+        for (int i = 0; i < s->jn; i++) { epd_ln_count_add(&s->stg.L.c, &lane_xj.d[i]); nw += lane_xj.nw[i]; n += lane_xj.n[i]; lf += lane_xj.left[i]; }
         s->st.stag_lane_xpar++;
     } else
-        lane_xrows(s, b, &s->stg.L.c, &nw);
-    s->st.stag_take_want += (uint64_t)nw;
+        lane_xrows(s, b, &s->stg.L.c, &nw, &n, &lf);
+    if (take == 3) s->st.stag_rest_want += (uint64_t)nw;
+    else s->st.stag_take_want += (uint64_t)nw;
+    if (left) *left = lf;
+    return n;
 }
 
 /* under the lock, between frames (the run's end): the run's box evicted, each
  * word's tog the other of its last ack */
+static int stag_mixed_ok(const epd_stream *s);
+static unsigned stag_rest_age(void);
 static void lane_evict(epd_stream *s)
 {
     s->stg.evd = 1;
@@ -2620,10 +2644,17 @@ static void lane_evict(epd_stream *s)
     epd_rect b = s->stg.ldbox;
     s->stg.evr = b;
     if (b.w <= 0 || b.h <= 0) return;
+    int ld = !(s->stg.p.ctl == 4 && s->gpu && stag_mixed_ok(s) && stag_rest_age() > 0);   /* (rests on, coexist=on: every line rested and taken over already, nothing to evict) */
+    for (int i = 0; i < EPD_LN_NB && !ld; i++) ld = s->stg.L.c.armed[i] || s->stg.L.c.evicting[i];
+    if (!ld) {
+        s->stg.evr = (epd_rect){ 0, 0, 0, 0 };
+        s->st.stag_rest_ends++;
+        return;
+    }
     double t0 = now();
     epd_gpu_stag_acks(s->gpu, s->stg.ack, b.y, b.y + b.h);
     epd_rect pr = epd_stag_lane_pad(b);  /* (what the evict writes: the pad keeps whole words) */
-    lane_xrun(s, pr, 0);
+    lane_xrun(s, pr, 0, NULL);
     s->stg.evr = pr;
     epd_gpu_stag_target(s->gpu, pr);
     if (s->stg.cok) epd_stag_lane_mirror(&s->stg.C, &s->e, pr);
@@ -2639,6 +2670,93 @@ static int lane_acked(epd_stream *s)
     if (b.w <= 0 || b.h <= 0) return 1;
     epd_gpu_stag_acks(s->gpu, s->stg.ack, b.y, b.y + b.h);
     return !epd_stag_lane_unacked(&s->e, s->stg.ack, b);
+}
+
+/* rest per line while the run goes on (design 4.5 "End", pulled forward
+ * under coexist=on where mixed frames are made: a run at ctl 4): every 4
+ * frames the ARMED lines whose age reached the rest time are evicted, their
+ * own words only (the lanes beside keep running, epd_line_rest_evict); each
+ * frame after, the ones whose words acked are taken over (PARKED: quiet for
+ * an exact claim, design 4.3), the others wait. The run's own end stays (its
+ * evict and takeover cover the lines still out) */
+static unsigned stag_rest_age(void);
+static int stag_mixed_ok(const epd_stream *s);
+static void stag_check_log(epd_stream *s, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static int lane_rest_on(const epd_stream *s)
+{
+    return s->stg.state == STG_ON && s->stg.p.ctl == 4 && s->gpu && stag_mixed_ok(s) && stag_rest_age() > 0;
+}
+/* under the lock, after a frame's fence (the window): the rested lines evicted */
+static void lane_rest_evict(epd_stream *s)
+{
+    epd_rect b;
+    unsigned age = stag_rest_age();
+    if (!epd_line_rest_find(&s->stg.L, epd_stag_lane_pad(s->stg.ldbox), age, &b)) return;
+    double t0 = now();
+    epd_pk *k = s->e.pk;
+    pk_quiet(s);
+    epd_gpu_stag_acks(s->gpu, s->stg.ack, b.y, b.y + b.h);     /* (each word's tog the other of its last ack) */
+    lane_xj.age = age;
+    long n = lane_xrun(s, b, 2, NULL);
+    epd_gpu_stag_target(s->gpu, b);
+    if (s->stg.cok) epd_stag_lane_mirror(&s->stg.C, &s->e, b);
+    if (s->stg.cok && s->stg.c4) bp4_lane_pack(&s->stg.C4, k->T, b);
+    rect_union(&s->stg.rbox, b);
+    s->stg.rf = 0;
+    s->st.stag_rest_evicts++;
+    s->st.stag_rest_lines += (uint64_t)n;
+    acc(&s->st.stag_rest_ms_sum, &s->st.stag_rest_ms_max, (now() - t0) * 1e3);
+}
+/* under the lock, after a frame's fence: the rested lines whose words acked
+ * taken over (stagger=check at ctl 4: the D the GPU evicted against the
+ * twin's, those pixels then left out of the run end's compare); a line that
+ * took WANT (or got it while evicting) placed again at the next phase */
+static void lane_rest_take(epd_stream *s)
+{
+    epd_rect b = s->stg.rbox;
+    if (b.w <= 0 || b.h <= 0) return;
+    double t0 = now();
+    epd_pk *k = s->e.pk;
+    pk_quiet(s);
+    epd_gpu_stag_acks(s->gpu, s->stg.ack, b.y, b.y + b.h);
+    long left, n = lane_xrun(s, b, 3, &left);
+    if (n && s->stg.cok && s->stg.c4) {             /* (the lines taken: PARKED now with a twin's evicted D) */
+        ln_sync(k->dfd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ, b, EPD_PK_S * 4);
+        long nb = 0, ne = 0;
+        size_t fo = 0;
+        uint32_t ft = 0;
+        for (int y = b.y; y < b.y + b.h; y++)
+            for (int x = b.x; x < b.x + b.w; x++) {
+                size_t o = (size_t)y * EPD_PK_S + x;
+                if (s->stg.dsh[o] == 0xffffffffu || epd_ln_state(&s->stg.L, x, y) != EPD_LN_PARKED) continue;
+                ne++;
+                if (k->D[o] != s->stg.dsh[o] && !nb++) { fo = o; ft = s->stg.dsh[o]; }
+                s->stg.dsh[o] = 0xffffffffu;
+            }
+        if (nb) {
+            s->st.stag_chk_state_bad++;
+            s->stg.clog = 0;
+            stag_check_log(s, "epd: stagger check: ctl 4 REST HAND-BACK D DIFFERS: %ld of %ld evicted pixels in %d,%d %dx%d; first %zu,%zu: "
+                           "GPU %08x, twin %08x\n", nb, ne, b.x, b.y, b.w, b.h, fo % EPD_PK_S, fo / EPD_PK_S, k->D[fo], ft);
+        }
+        ln_sync(k->dfd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ, b, EPD_PK_S * 4);
+    }
+    if (n) {
+        epd_gpu_stag_target(s->gpu, b);
+        if (s->stg.cok) epd_stag_lane_mirror(&s->stg.C, &s->e, b);
+        if (s->stg.cok && s->stg.c4) bp4_lane_pack(&s->stg.C4, k->T, b);
+        if (epd_line_any(&s->stg.L, b, EPD_LN_PARKED, 1)) rect_union(&s->stg.wbox, b);   /* (placed again: lane_phase) */
+        s->st.stag_rest_taken += (uint64_t)n;
+        acc(&s->st.stag_rest_ms_sum, &s->st.stag_rest_ms_max, (now() - t0) * 1e3);
+    }
+    if (!left) s->stg.rbox = (epd_rect){ 0, 0, 0, 0 };
+    else if (++s->stg.rf > STG_ACK_MAX) {          /* (left to the run's end: its evict and takeover) */
+        s->st.stag_rest_late++;
+        if (!s->stg.rlog) fprintf(stderr, "epd: staggered steps: a rest's lines not acked %d frames after their evict: left to the run's end\n",
+                                  STG_ACK_MAX);
+        s->stg.rlog = 1;
+        s->stg.rbox = (epd_rect){ 0, 0, 0, 0 };
+    }
 }
 
 /* stag_warm's two passes on the render pool: the rows holding a finished
@@ -3144,6 +3262,8 @@ static void stag_enter(epd_stream *s)
     s->stg.wbox = (epd_rect){ 0, 0, 0, 0 };
     s->stg.lmode = s->stg.hmode;
     s->stg.evd = 0;
+    s->stg.rbox = (epd_rect){ 0, 0, 0, 0 };
+    s->stg.rlog = 0;
     s->stg.mlog = 0;
     s->stg.lwlog = 0;
     s->stg.sync0 = epd_dmabuf_sync_s;
@@ -3177,7 +3297,7 @@ static void stag_exit(epd_stream *s)
         pk_quiet(s);
         if (s->stg.cok && s->stg.c4) stag_check_exit4(s, b);
         else if (s->stg.cok) stag_check_exit(s, s->stg.ldbox);  /* (stagger=check: the armed pixels' state against C's, before the takeover) */
-        lane_xrun(s, b, 1);
+        lane_xrun(s, b, 1, NULL);
         epd_gpu_stag_target(s->gpu, b);
     }
     s->stg.wbox = (epd_rect){ 0, 0, 0, 0 };     /* (a quit's exit: its marks are WANT, flushed below) */
@@ -3185,6 +3305,7 @@ static void stag_exit(epd_stream *s)
     s->stg.cok = 0;
     s->stg.state = STG_OFF;
     s->stg.evd = 0;
+    s->stg.rbox = (epd_rect){ 0, 0, 0, 0 };
     s->stg.ldbox = (epd_rect){ 0, 0, 0, 0 };
     s->gpu_full = 1;
     double ms = (now() - t0) * 1e3, sy = (epd_dmabuf_sync_s - s->stg.sync0) * 1e3;
@@ -3212,6 +3333,7 @@ static void stag_lost(epd_stream *s)
         epd_dmabuf_sync(k->tfd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE, 0, 0);
         s->stg.wbox = (epd_rect){ 0, 0, 0, 0 };
         s->stg.evd = 0;
+        s->stg.rbox = (epd_rect){ 0, 0, 0, 0 };
         s->stg.ldbox = (epd_rect){ 0, 0, 0, 0 };
         s->stg.lrepark = 1;
     }
@@ -3378,6 +3500,10 @@ static void stag_advance(epd_stream *s)
     /* coexist=on: the lines' age (4-frame units since a lane target or ink
      * changed on them: what quiet is measured by at a claim, lines_busy) */
     if (!(s->stg.f & 3) && __atomic_load_n(&epd_stream_coexist, __ATOMIC_RELAXED)) epd_lines_tick(&s->stg.L);
+    if (s->stg.state == STG_ON) {           /* (rest per line: the acked lines taken over, then the rested ones evicted) */
+        if (s->stg.rbox.w > 0) lane_rest_take(s);
+        if (!(s->stg.f & 3) && lane_rest_on(s)) lane_rest_evict(s);
+    }
     if (s->stg.state == STG_ON) {
         int n = s->stg.p.ctl == 4 ? 1 : s->stg.n, G = stag_G(s, n);
         /* level 1: after the last change every pixel took its step (its group's
@@ -3810,13 +3936,26 @@ static int lines_busy(void *ctx, epd_rect r)
     int w = lines_why(ctx, r);
     return w == 3 ? 1 : w;
 }
-/* the engine's: lines_busy, and the waits it makes counted by the reason
- * (as epd_schedule decides: 2 always, 1 while the queue has room); the
- * first per run said, with the update's rect */
-static int lines_busy_eng(void *ctx, epd_rect r)
+/* the engine's (design 4.3, edge lines): the lines that lie fully inside r
+ * asked (all r touches when none does: a strip within one line's columns);
+ * c := r, without an edge column whose line is not quiet (its pixels owed by
+ * the engine, they wait like any exact update; the rest claims now). The
+ * waits it makes counted by the reason (as epd_schedule decides: 2 always, 1
+ * while the queue has room); the first per run said, with the update's rect */
+static int lines_busy_eng(void *ctx, epd_rect r, epd_rect *c)
 {
     epd_stream *s = ctx;
-    int w = lines_why(s, r), b = w == 3 ? 1 : w;
+    epd_rect pr = epd_stag_lane_pad(r), in = pr;
+    *c = r;
+    int x0 = (r.x + EPD_LN_PX - 1) & ~(EPD_LN_PX - 1), x1 = (r.x + r.w) & ~(EPD_LN_PX - 1);
+    if (pr.w > 0 && x1 > x0) in = (epd_rect){ x0, r.y, x1 - x0, r.h };
+    int w = lines_why(s, in), b = w == 3 ? 1 : w;
+    if (w != 2 && in.w < pr.w) {        /* (the update may claim: an edge column on a line not quiet is cut off, I5) */
+        int cl = r.x, cr = r.x + r.w;
+        if (x0 > pr.x && lines_why(s, (epd_rect){ pr.x, r.y, x0 - pr.x, r.h })) cl = x0;
+        if (pr.x + pr.w > x1 && lines_why(s, (epd_rect){ x1, r.y, pr.x + pr.w - x1, r.h })) cr = x1;
+        *c = (epd_rect){ cl, r.y, cr - cl, r.h };
+    }
     if (b > 1 || (b && s->e.npend < EPD_MAX_PENDING)) {
         if (w == 2) s->st.stag_lw_lanes++; else if (w == 1) s->st.stag_lw_want++; else s->st.stag_lw_young++;
         if (!s->stg.lwlog) {
@@ -4871,7 +5010,8 @@ void epd_stream_stats(epd_stream *s, epd_stats *o)
     o->merged = s->e.merged; o->superseded = s->e.superseded;
     o->wait_order = s->e.wait_order; o->wait_pixel = s->e.wait_pixel; o->wait_slot = s->e.wait_slot; o->ink_around = s->e.ink_around;
     o->wait_lines = s->e.wait_lines;
-    o->nrun_max = s->e.nrun_max; o->npend_max = s->e.npend_max;
+    o->lines_cut = s->e.lines_cut; o->owed_dup = s->e.owed_dup;
+    o->nrun_max = s->e.nrun_max; o->npend_max = s->e.npend_max; o->nowed_max = s->e.nowed_max;
     pthread_mutex_unlock(&s->mu);
 }
 
@@ -4883,7 +5023,8 @@ void epd_stream_stats_reset(epd_stream *s)
     s->ifull = 0;
     pthread_mutex_unlock(&s->imu);
     s->e.merged = s->e.superseded = s->e.wait_order = s->e.wait_pixel = s->e.wait_slot = s->e.ink_around = s->e.wait_lines = 0;
-    s->e.nrun_max = s->e.npend_max = 0;
+    s->e.lines_cut = s->e.owed_dup = 0;
+    s->e.nrun_max = s->e.npend_max = s->e.nowed_max = 0;
     pthread_mutex_unlock(&s->mu);
 }
 

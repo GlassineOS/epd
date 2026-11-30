@@ -742,11 +742,28 @@ static const uint8_t *claim_tgf_pk(const epd_claim_plan *pl, int y, epd_claim_ba
     return buf;
 }
 
+/* r lies inside a pending GC16 or GL16 (lines_busy set): its owner is there */
+static int owed_dup(epd_engine *e, epd_rect r)
+{
+    if (!e->lines_busy) return 0;
+    for (int i = 0; i < e->npend; i++) {
+        const epd_pend *p = &e->pend[i];
+        int b = EPD_MODE_BASE(p->mode);
+        if ((b == EPD_GC16 || b == EPD_GL16) && r.x >= p->r.x && r.y >= p->r.y && r.x + r.w <= p->r.x + p->r.w &&
+            r.y + r.h <= p->r.y + p->r.h) { e->owed_dup++; return 1; }
+    }
+    return 0;
+}
+
 void epd_owe(epd_engine *e, epd_rect r)
 {
-    if (r.w <= 0 || r.h <= 0) return;
+    if (r.w <= 0 || r.h <= 0 || owed_dup(e, r)) return;
     e->owed_boxes++;
-    if (e->nowed < EPD_OWED_Q) { e->owed[e->nowed++] = r; return; }
+    if (e->nowed < EPD_OWED_Q) {
+        e->owed[e->nowed++] = r;
+        if (e->nowed > e->nowed_max) e->nowed_max = e->nowed;
+        return;
+    }
     epd_rect *q = &e->owed[EPD_OWED_Q - 1];     /* (full: joins the last) */
     int x0 = q->x < r.x ? q->x : r.x, y0 = q->y < r.y ? q->y : r.y;
     int x1 = q->x + q->w > r.x + r.w ? q->x + q->w : r.x + r.w, y1 = q->y + q->h > r.y + r.h ? q->y + q->h : r.y + r.h;
@@ -3957,7 +3974,10 @@ int epd_schedule(epd_engine *e)
     EPD_WIN(e->pk);     /* (phase 3, the claims: in the window only, I8) */
     if (epd_job_out(e) && !job_due(e)) return e->nrun;  /* (nothing starts while a job is out) */
     int no = 0;                                 /* fit: the owed boxes, oldest first, as partial GC16 (the queue full: they wait) */
-    while (no < e->nowed && e->npend < EPD_MAX_PENDING) submit(e, e->owed[no++], EPD_GC16, 0);
+    while (no < e->nowed && e->npend < EPD_MAX_PENDING) {
+        epd_rect r = e->owed[no++];
+        if (!owed_dup(e, r)) submit(e, r, EPD_GC16, 0);
+    }
     if (no) { memmove(e->owed, e->owed + no, (size_t)(e->nowed - no) * sizeof e->owed[0]); e->nowed -= no; }
     for (int i = 0; i < e->npend;) {
         epd_pend *p = &e->pend[i];
@@ -3981,8 +4001,9 @@ int epd_schedule(epd_engine *e)
             e->ink_around++;
         }
         if (ok && blocked && !split) { ok = 0; e->wait_pixel++; }
+        epd_rect lc = p->r;
         if (ok && e->lines_busy && lane_exact(p->mode)) {
-            int lb = e->lines_busy(e->lines_busy_ctx, p->r);
+            int lb = e->lines_busy(e->lines_busy_ctx, p->r, &lc);
             if (lb > 1 || (lb && e->npend < EPD_MAX_PENDING)) {
                 ok = 0;                 /* fast first: the lanes' lines before an exact claim (I5) */
                 e->wait_lines++;
@@ -3991,6 +4012,14 @@ int epd_schedule(epd_engine *e)
         for (int s = 0; ok && s < RUN_SLOTS; s++) if (!e->run[s].nframes) { slot = s; break; }
         if (ok && slot < 0) e->wait_slot++;
         if (!ok || slot < 0) { i++; continue; }
+        if (lc.w > 0 && lc.w < p->r.w) {        /* the edge columns on lines not quiet: owed, the rest claimed now */
+            epd_rect r = p->r;
+            p->r = lc;
+            p->bvalid = 0;
+            epd_owe(e, (epd_rect){ r.x, r.y, lc.x - r.x, r.h });
+            epd_owe(e, (epd_rect){ lc.x + lc.w, r.y, r.x + r.w - lc.x - lc.w, r.h });
+            e->lines_cut++;
+        }
         int jb = 0;
         if (EPD_MODE_BASE(p->mode) == EPD_A2_OR_DU) {
             /* per pixel: A2 (10 frames) where black/white -> black/white, DU (22)
