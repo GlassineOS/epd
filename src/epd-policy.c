@@ -1270,7 +1270,28 @@ static int popup_cut(const policy *p, const boxlist *ch, boxlist *pc, boxlist *r
     return 1;
 }
 
-int pol_burst(policy *p, const burst_in *in, actions *out)
+/* coexist (the one rule for an area that must end exact, unified step 5):
+ * its fast paint (fast: the dithered commit and a DU of every box), then the
+ * grab and the GC16 at once, in a run too: nothing held, no question to the
+ * engine. The daemon's grab waits for the DU's target phase or claim (I10),
+ * the engine's GC16 for quiet lines (and, where a line at its edge keeps
+ * moving, claims the rest, its edge strip owed). A box the pen inked within
+ * the rest time waits on the dirty list (ink first). Returns the commit */
+static void exact_box(policy *p, actions *out, box b, int fast, int64_t t)
+{
+    if (fast && ink_in(p, b, t)) { list_add(&p->dirty, b); pending(p); return; }
+    if (fast) grab(out, b);
+    send_gc16(p, out, b, M_PART, G_FOREIGN, t);
+}
+static int paint_exact(policy *p, actions *out, const boxlist *ch, int fast, int64_t t, const char *what)
+{
+    if (fast) for (int i = 0; i < ch->n; i++) send(p, out, ch->b[i], WF_DU, M_PART, t);
+    for (int i = 0; i < ch->n; i++) exact_box(p, out, ch->b[i], fast, t);
+    if (p->log) p->log("%s: %s, grab + GC16 at once (coexist)\n", what, fast ? "DU" : "GC16 alone");
+    return fast ? (p->popup_dither ? C_DITHER : C_THRESH) : C_ALL;
+}
+
+static int pol_burst_(policy *p, const burst_in *in, actions *out)
 {
     const double screen = (double)p->W * p->H;
     boxlist ch = in->ch;
@@ -1292,6 +1313,20 @@ int pol_burst(policy *p, const burst_in *in, actions *out)
      * the run, its box stays on the dirty list */
     int split = 0;
     if (p->state == S_RUN && ch.n && p->popup_fast && auto_paint(p, pm) && !engaged_popup(p, t) &&
+        p->popup.n && t - p->last_popup < POPUP_MS && p->last_gone < p->last_popup && p->popup_cut != p->last_popup &&
+        !in_popup(p, &ch, t) && p->coexist) {
+        /* coexist (the one rule, unified step 5): no cut. The whole burst is
+         * the run's step, the card's fast half part of it; what changed
+         * inside the popup must end exact: its grab and GC16 after the step
+         * (pol_burst), at once. The grab waits for the step's target phase
+         * (I10, the daemon's deferral), the GC16 in the engine for quiet lines */
+        boxlist pc = {0}, rest = {0};
+        if (popup_cut(p, &ch, &pc, &rest) && pc.n) {
+            list_fold(&pc, 3);
+            p->exact_after = pc;
+            p->popup_cut = p->last_popup;
+        }
+    } else if (p->state == S_RUN && ch.n && p->popup_fast && auto_paint(p, pm) && !engaged_popup(p, t) &&
         p->popup.n && t - p->last_popup < POPUP_MS && p->last_gone < p->last_popup && p->popup_cut != p->last_popup &&
         !in_popup(p, &ch, t)) {
         boxlist pc = {0}, rest = {0};
@@ -1426,6 +1461,7 @@ int pol_burst(policy *p, const burst_in *in, actions *out)
      * its greys once the box is free (busy_waits) */
     case R_POPUP: {
         list_fold(&ch, 3);
+        if (p->coexist) return paint_exact(p, out, &ch, p->popup_fast == 2 || p->state == S_RUN, t, "popup paint");
         int run = p->state == S_RUN, held = 0, busy = 0;
         if (p->popup_fast == 2 || run)          /* popup=du: dithered DU first (A2 on the engine) */
             for (int i = 0; i < ch.n; i++) send(p, out, ch.b[i], WF_DU, M_PART, t);
@@ -1460,6 +1496,10 @@ int pol_burst(policy *p, const burst_in *in, actions *out)
     case R_GONE: {
         list_fold(&ch, 3);
         int du = p->popup_fast == 2, held = 0, busy = 0;
+        if (p->coexist) {
+            for (int i = 0; i < ch.n; i++) list_drop_inside(&p->stale, ch.b[i]);
+            return paint_exact(p, out, &ch, du, t, "popup gone paint");
+        }
         for (int i = 0; i < ch.n; i++) {
             list_drop_inside(&p->stale, ch.b[i]);
             if (du) send(p, out, ch.b[i], WF_DU, M_PART, t);
@@ -1594,6 +1634,17 @@ int pol_burst(policy *p, const burst_in *in, actions *out)
         du_dirty(p, out, &ch, 3, t);
         return how;
     }
+}
+
+int pol_burst(policy *p, const burst_in *in, actions *out)
+{
+    p->exact_after.n = 0;
+    int c = pol_burst_(p, in, out);
+    boxlist ea = p->exact_after;        /* (coexist: a popup's card inside the run's step, its exact paint behind it) */
+    p->exact_after.n = 0;
+    for (int i = 0; i < ea.n; i++) exact_box(p, out, ea.b[i], 1, in->now);
+    if (ea.n && p->log) p->log("popup in the run's step: %d box%s, grab + GC16 behind it (coexist)\n", ea.n, ea.n == 1 ? "" : "es");
+    return c;
 }
 
 int pol_pointer(policy *p, boxlist *ch, int64_t now, actions *out)

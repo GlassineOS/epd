@@ -70,6 +70,9 @@ if $CC -o "$V/x" "$V/x.c" $xlibs 2>/dev/null; then
         -Wl,--wrap=epd_wl_flush 2>"$V/pw" || { cat "$V/pw"; false; }
     $B/epdd-popbusy-test 2>"$V/pb" || { cat "$V/pb"; false; }
     grep '^epdd-popbusy' "$V/pb"
+    # the same with coexist=on: the one rule (DU, grab + GC16 at once; the grab waits, I10)
+    POPBUSY_COEXIST=1 $B/epdd-popbusy-test 2>"$V/pb" || { cat "$V/pb"; false; }
+    grep '^epdd-popbusy' "$V/pb"
 else echo "epd-stream-stub, epdd-defer-test, epdd-popbusy-test: skipped (no X11 / EGL to link the daemon)"; fi
 
 # the device adapter (epd.conf) all the programs read: the waveform path, glassine-epdd's old

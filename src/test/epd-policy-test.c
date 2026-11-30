@@ -2611,7 +2611,9 @@ static int dirty_has(const policy *p, box b)
  * (cut A2); the card's first frame sends its DU once (the box on the dirty
  * list), no run step over the card in that burst (later ones may cover it:
  * its pixels don't change); no GC16, no other uncut DU, no grab (it would
- * wait for the claim of what is under it, I10) while the run goes.
+ * wait for the claim of what is under it, I10) while the run goes. That is
+ * coexist off; with coexist on (the one rule) the card's first frame is the
+ * run's step, then its grab and GC16 once per open (scenario below).
  * Before: each popup or gone made the game's bursts for RESTACK_MS window
  * repaints (fixed first), and the merged box's centre in the card made every
  * game frame calm (R_CALM_LARGE: a GC16 of the window, the run quiet) */
@@ -2625,6 +2627,7 @@ static int daemon_calm(box big, box shell, int centre_only)
  * the counts of the last call in pog_* (runs entered, game bursts out of a
  * run, GC16s, the card's DUs, opens) */
 static int pog_co, pog_none, pog_count, pog_runs, pog_left, pog_gc, pog_cardu, pog_opens;
+static int pog_gcin, pog_over, pog_grabs, pog_plain;    /* (GC16s inside the card, run steps over it at its paint, grabs, uncut DUs) */
 static void popup_over_game(int centre_only, int open_in_run)
 {
     box win = { 0, 0, 1324, H }, card = { 368, 128, 1300, 1848 };
@@ -2644,7 +2647,7 @@ static void popup_over_game(int centre_only, int open_in_run)
         idle_until(&p, &now, now + 3000, j);
         CHECK(p.state != S_RUN, "%s: still a run (the case not reached)", nm);
     }
-    int bad_gc = 0, plain = 0, over = 0, left = 0, steps = 0, card_du = 0, opens = 0, grabs = 0, runs = p.state == S_RUN, was = runs;
+    int bad_gc = 0, gc_in = 0, plain = 0, over = 0, left = 0, steps = 0, card_du = 0, opens = 0, grabs = 0, runs = p.state == S_RUN, was = runs;
     for (int k = 0; k < 4; k++) {
         int open = 0, fresh = 0;
         int o = open_in_run ? 10 : 0;
@@ -2675,7 +2678,7 @@ static void popup_over_game(int centre_only, int open_in_run)
                     const action *a = &j->log[q].a[m];
                     if (a->kind == A_GRAB || a->kind == A_GRAB_ALL) grabs++;   /* (one would wait for the claim of what is under it: I10) */
                     if (a->kind != A_SEND) continue;
-                    if (a->wf == WF_GC16) { bad_gc++; continue; }
+                    if (a->wf == WF_GC16) { bad_gc++; gc_in += box_inside(a->b, card); continue; }
                     if (a->wf != WF_DU) continue;
                     if (box_inside(a->b, card) && !a->n) { card_du++; continue; }   /* its paint: once */
                     if (!a->n) plain++;
@@ -2685,6 +2688,7 @@ static void popup_over_game(int centre_only, int open_in_run)
         }
     }
     pog_runs = runs; pog_left = left; pog_gc = bad_gc; pog_cardu = card_du; pog_opens = opens;
+    pog_gcin = gc_in; pog_over = over; pog_grabs = grabs; pog_plain = plain;
     if (pog_count) { free(j); return; }
     CHECK(!bad_gc && !plain && !over && !left && card_du == opens && !grabs,
           "%s%s: %d GC16s, %d uncut DUs, %d run steps over the card at its paint, %d of %d game bursts out of the run, the card's DU %d for %d opens, %d grabs",
@@ -2695,32 +2699,43 @@ static void scenario_popup_over_game(void)
 {
     popup_over_game(0, 1);
     {   /* coexist=on (unified step 5a): a popup is no window change for any
-         * burst. The game going on through 4 opens: one run, the card's DU
-         * each open (the checks above). The game paused before each open
-         * (between runs): off, its first second after the open was restacked
-         * (window repaints out of the run, GC16s, no card DU); on, each open
-         * goes as the same frames without a popup (the first frame after the
-         * pause is the still repaint, then the run), and the card's DU each
-         * open */
+         * burst. The game going on through 4 opens: one run (below). The game
+         * paused before each open (between runs): off, its first second after
+         * the open was restacked (window repaints out of the run, GC16s, no
+         * card DU); on, each open goes as the same frames without a popup
+         * (the run), plus the card's grab + GC16 behind the run step that
+         * carries its first frame */
         pog_co = 1;
+        pog_count = 1;
         popup_over_game(0, 1);
         int r_in = pog_runs, c_in = pog_cardu, o_in = pog_opens;
-        pog_count = 1;
+        /* (the one rule, unified step 5: no cut at the popup; the card's
+         * first frame is the run's step (its fast half), then its grab and a
+         * GC16 of the card at once, behind the step: one each per open, none
+         * larger than the card, no burst out of the run) */
+        printf("popup over a game (coexist, one box): %d runs, %d game bursts out of the run, %d GC16s (%d inside the card), %d grabs, "
+               "the card's own DU %d, %d run steps over it at its paint, %d uncut DUs (%d opens)\n", pog_runs, pog_left, pog_gc, pog_gcin, pog_grabs,
+               pog_cardu, pog_over, pog_plain, pog_opens);
+        CHECK(r_in == 1 && !pog_left && pog_gc == o_in && pog_gcin == o_in && pog_grabs == o_in && !c_in && pog_over == o_in && !pog_plain && o_in == 4,
+              "popup over a game (coexist, one box): %d runs, %d out, %d GC16s (%d inside the card), %d grabs, the card's DU %d, %d steps over it, "
+              "%d uncut DUs for %d opens (want 1, 0, 4, 4, 4, 0, 4, 0)", r_in, pog_left, pog_gc, pog_gcin, pog_grabs, c_in, pog_over, pog_plain, o_in);
         pog_co = 0; popup_over_game(0, 0);
         int left_off = pog_left, gc_off = pog_gc, cd_off = pog_cardu;
         pog_co = 1; popup_over_game(0, 0);
-        int left_on = pog_left, gc_on = pog_gc, cd_on = pog_cardu, runs_on = pog_runs, opens = pog_opens;
+        int left_on = pog_left, gc_on = pog_gc, gi_on = pog_gcin, cd_on = pog_cardu, runs_on = pog_runs, opens = pog_opens;
         pog_none = 1; popup_over_game(0, 0);
         int left_none = pog_left, gc_none = pog_gc, runs_none = pog_runs;
         pog_none = 0; pog_count = 0; pog_co = 0;
-        printf("popup over a game (coexist): going on: %d run, the card's DU %d of %d opens; between runs: off %d game bursts out of the run, "
-               "%d GC16s, the card's DU %d; on %d out, %d GC16s, %d runs, the card's DU %d of %d; no popup %d out, %d GC16s, %d runs\n",
-               r_in, c_in, o_in, left_off, gc_off, cd_off, left_on, gc_on, runs_on, cd_on, opens, left_none, gc_none, runs_none);
-        CHECK(r_in == 1 && c_in == o_in && o_in == 4, "popup over a game (coexist, going on): %d runs, the card's DU %d for %d opens", r_in, c_in, o_in);
+        printf("popup over a game (coexist): between runs: off %d game bursts out of the run, %d GC16s, the card's DU %d; "
+               "on %d out, %d GC16s (%d inside the card), %d runs, the card's DU %d of %d opens; no popup %d out, %d GC16s, %d runs\n",
+               left_off, gc_off, cd_off, left_on, gc_on, gi_on, runs_on, cd_on, opens, left_none, gc_none, runs_none);
         CHECK(left_off > left_on, "popup over a game (coexist off, between runs): %d game bursts out of the run, on %d (the case not reached)", left_off, left_on);
-        CHECK(left_on == left_none && gc_on == gc_none && runs_on == runs_none,
-              "popup over a game (coexist, between runs): %d out, %d GC16s, %d runs; with no popup %d, %d, %d", left_on, gc_on, runs_on, left_none, gc_none, runs_none);
-        CHECK(cd_on == opens && opens == 4, "popup over a game (coexist, between runs): the card's DU %d for %d opens", cd_on, opens);
+        /* (on: as with no popup, plus the card's grab + GC16 behind the run
+         * step that carries its first frame, once per open) */
+        CHECK(left_on == left_none && gc_on == gc_none + opens && gi_on == opens && runs_on == runs_none && !cd_on && opens == 4,
+              "popup over a game (coexist, between runs): %d out, %d GC16s (%d inside the card), %d runs, the card's DU %d for %d opens; "
+              "with no popup %d, %d, %d (want the same, + %d GC16s inside the card, no card DU)", left_on, gc_on, gi_on, runs_on, cd_on, opens,
+              left_none, gc_none, runs_none, opens);
     }
     /* not covered (fails, a gap): a popup opening while busy content is
      * between runs; its first second is restacked() (window GC16s) */
@@ -2821,6 +2836,73 @@ static void popup_busy_single(void)
     CHECK(na[0] == na[1] && gr[0] == gr[1] && gc[0] == gc[1], "popup over busy pixels, single mode: %d actions, %d grabs, %d GC16 (without area_busy %d, %d, %d)",
           na[1], gr[1], gc[1], na[0], gr[0], gc[0]);
 }
+/* coexist (the one rule for an area that must end exact, unified step 5):
+ * the quick settings card over a running game, its frames apart from the
+ * game's: its paint (R_POPUP) is its DU (the fast half, dithered), then its
+ * grab and a GC16 of the card at once, in the same burst: nothing held, no
+ * wait for the run's end; the game's bursts stay its run (0 out of it), no
+ * GC16 larger than the card. Its close in the run is the run's step (what it
+ * uncovered is the game: a DU, the box on the dirty list, as before). The pen
+ * inked in the card within the rest time: the DU, the box on the dirty list
+ * (ink first). With coexist off: the DU, the GC16 when the run ends */
+static void popup_exact_over_game(int co, int ink)
+{
+    box win = { 0, 0, 1324, H }, card = { 368, 128, 1300, 1848 }, side = { 0, 0, 368, H };
+    const char *nm = ink ? "the one rule, the card over a game and the pen's ink" : co ? "the one rule, the card over a game" : "the card over a game (coexist off)";
+    policy p; pol_init(&p, W, H);
+    p.has_engine = 1;
+    p.coexist = co;
+    pol_config(&p, "burst=auto du_max=0.030 flash_min=0.350 clean=partial cut=auto/0 dither=on idle_ms=400 pace=engine "
+                   "motion=adaptive run_ms=100 run_fold=1 run_end=partial quiet_ms=0 quiet_after=5000 mmin=a2_2 mmax=a2_2");
+    int64_t now = 1000;
+    journal *j = calloc(1, sizeof *j);
+    idle_until(&p, &now, 3000, j);
+    for (int i = 0; i < 40; i++) { int64_t t0 = now; burst(&p, &now, one(win), win, PM_AUTO, j); now = t0 + 33; }
+    CHECK(p.state == S_RUN, "%s: no run (state %s; the case not reached)", nm, state_name(p.state));
+    if (ink) pol_inked(&p, (box){ 800, 300, 860, 340 }, now);
+    int n0 = j->n, du[2], gr[2], gc[2], big = 0, left = 0;
+    for (int k = 0; k < 2; k++) {
+        int64_t t0 = now;
+        if (k) pol_popup_gone(&p, card, now); else pol_popup(&p, card, now);
+        du[k] = gr[k] = gc[k] = -1;
+        for (int i = 0; i < 60; i++) {      /* the card's frame (it waits for a burst to take it), the game beside it 2 s */
+            int nb = j->n;
+            t0 = now;
+            burst(&p, &now, one(du[k] < 0 ? card : side), du[k] < 0 ? card : win, PM_AUTO, j);
+            now = t0 + 33;
+            if (j->n - nb < 2) continue;    /* (no burst yet: the damage waits) */
+            if (du[k] < 0) {
+                du[k] = kinds(&j->log[j->n - 1], A_SEND, WF_DU);
+                gr[k] = grabs_over(j, nb, card);
+                gc[k] = gc16_over_j(j, nb, card);
+            } else left += p.state != S_RUN;
+        }
+    }
+    for (int i = n0; i < j->n; i++)
+        for (int k = 0; k < j->log[i].n; k++) {
+            const action *a = &j->log[i].a[k];
+            big += a->kind == A_SEND && a->wf == WF_GC16 && box_area(a->b) > box_area(card);
+        }
+    int dirty = dirty_has(&p, card), gcall = gc16_over_j(j, n0, card);
+    printf("%s: its paint: %d DU, %d grabs, %d GC16; its close: %d DU, %d grabs, %d GC16; %d GC16 over it in the run, %d larger than it, "
+           "%d game bursts out of the run, on the dirty list %d\n", nm, du[0], gr[0], gc[0], du[1], gr[1], gc[1], gcall, big, left, dirty);
+    if (co && !ink)
+        CHECK(du[0] == 1 && gr[0] == 1 && gc[0] == 1 && du[1] == 1 && !gr[1] && !gc[1] && gcall == 1 && !big && !left && dirty,
+              "%s: paint %d DU %d grabs %d GC16, close %d %d %d, %d over it, %d larger, %d out of the run, dirty %d (want 1 1 1, 1 0 0, 1, 0, 0, 1)",
+              nm, du[0], gr[0], gc[0], du[1], gr[1], gc[1], gcall, big, left, dirty);
+    else
+        CHECK(du[0] == 1 && !gr[0] && !gc[0] && !gcall && !big && !left && dirty,
+              "%s: paint %d DU %d grabs %d GC16, %d over it in the run, %d larger, %d out of the run, dirty %d (want 1 0 0, 0, 0, 0, 1)",
+              nm, du[0], gr[0], gc[0], gcall, big, left, dirty);
+    free(j);
+}
+static void scenario_popup_exact(void)
+{
+    popup_exact_over_game(1, 0);
+    popup_exact_over_game(1, 1);
+    popup_exact_over_game(0, 0);
+}
+
 static void scenario_popup_busy(void)
 {
     popup_busy_single();
@@ -3390,6 +3472,7 @@ int main(void)
     scenario_popup_close();
     scenario_popup_run_ink();
     scenario_popup_busy();
+    scenario_popup_exact();
     scenario_popup_over_game();
     scenario_popup_close_scroll();
     scenario_run_wait();

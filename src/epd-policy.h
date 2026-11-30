@@ -37,7 +37,10 @@
  * its box waits on the dirty list for the cleanup's GC16 (on the engine the
  * DU rides the run's lanes); a popup's or an uncovered area's box the pen
  * inked within idle_ms waits the same way (ink first: no exact refresh under
- * an active pen).
+ * an active pen). With coexist (the stream's coexist=on) nothing is held: a
+ * popup's paint (in a run too, also when its first frame is part of the run's
+ * step) is its fast paint, then its grab and GC16 at once; the grab waits for
+ * the fast update's claim (I10), the GC16 in the engine for quiet lines.
  * ASLEEP "sleep" (glassine-powerd suspend): banner shown, no updates until "wake"
  * A pending full refresh ("full", start, gamma change, resume) is a request flag,
  * served at the next step in any awake state.
@@ -372,6 +375,7 @@ typedef struct {
     int64_t tap_up;             /* when it lifted */
     int64_t last_popup;
     int64_t popup_cut;          /* the last_popup whose card a burst cut out and DU'd (once a popup) */
+    boxlist exact_after;        /* (coexist, pol_burst) the popup's boxes inside a run's step: grab + GC16 behind the step's sends */
     int64_t last_gone;          /* a popup unmapped (pol_popup_gone) */
     int64_t last_window;        /* a window change (pol_window only: no popup) */
     /* (the daemon: the stream's coexist=on, epd-knobs.h) a popup mapped or

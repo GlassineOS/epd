@@ -13,7 +13,10 @@
  * wait longer than a frame), the card's DU goes out at the popup's paint and
  * claims when its pixels come free, its greys come at the quiet cleanup (a
  * GC16 that reads them, after the DU ran), and at the end the content plane
- * and the panel are the app's picture, every pixel. */
+ * and the panel are the app's picture, every pixel. POPBUSY_COEXIST=1: the
+ * same scene with coexist=on (the one rule): the card's DU, grab and GC16 at
+ * its paint; the grab waits for the DU's claim (I10: here behind the flash),
+ * the GC16 claims after the DU ran; nothing lost. */
 #define clock_gettime popbusy_clock_gettime     /* (the daemon's clock: virtual) */
 #define main desktop_main
 #include "../glassine-epdd-desktop.c"
@@ -197,6 +200,8 @@ int main(void)
     pol.has_engine = 1;
     pol.whole = 1;
     pol.area_busy = area_busy;          /* (as desktop_main) */
+    int co = getenv("POPBUSY_COEXIST") && atoi(getenv("POPBUSY_COEXIST"));
+    pol.coexist = co;                   /* (the loop's copy of the stream's coexist) */
     pol_config(&pol, "burst=auto du_max=0.030 flash_min=0.350 clean=partial cut=auto/0 dither=on idle_ms=400 pace=engine "
                      "motion=adaptive run_ms=100 run_fold=1 run_end=partial quiet_ms=0 quiet_after=5000 mmin=a2_2 mmax=a2_2");
     static uint8_t app[PH * PW];
@@ -265,12 +270,18 @@ int main(void)
     int gc = -1;
     for (int i = du + 1; du >= 0 && i < n_gone && gc < 0; i++)
         if (EPD_MODE_BASE(u[i].mode) == EPD_GC16 && !u[i].owed && ov(u[i].r, pr(card))) gc = i;
-    CHECK(gc >= 0 && u[gc].sub >= u[du].end, "the card's greys: GC16 #%d submitted at %lld, the DU ran until %lld", gc,
-          gc >= 0 ? (long long)u[gc].sub : -1LL, du >= 0 ? (long long)u[du].end : -1LL);
+    if (!co)
+        CHECK(gc >= 0 && u[gc].sub >= u[du].end, "the card's greys: GC16 #%d submitted at %lld, the DU ran until %lld", gc,
+              gc >= 0 ? (long long)u[gc].sub : -1LL, du >= 0 ? (long long)u[du].end : -1LL);
+    else                                /* (its grab waited for the DU's claim, the GC16 for the DU's end) */
+        CHECK(gc >= 0 && u[gc].sub >= u[du].claim && u[gc].sub < u[du].claim + 2 * FRAME_MS && u[gc].claim >= u[du].end,
+              "the card's greys (coexist): GC16 #%d submitted at %lld, claimed %lld; the DU claimed %lld, ran until %lld", gc,
+              gc >= 0 ? (long long)u[gc].sub : -1LL, gc >= 0 ? (long long)u[gc].claim : -1LL, du >= 0 ? (long long)u[du].claim : -1LL,
+              du >= 0 ? (long long)u[du].end : -1LL);
     /* no grab waited behind the flash (I10: none longer than a frame; the bars'
      * own DU claims at the next frame) */
     unsigned long waits = dfr.waits - w0, wsum = dfr.ms_sum - s0, wmax = dfr.ms_max;
-    CHECK(wmax <= FRAME_MS, "I10 after the popup: %lu waits, %lu ms total, max %lu (want none longer than a frame)", waits, wsum, wmax);
+    if (!co) CHECK(wmax <= FRAME_MS, "I10 after the popup: %lu waits, %lu ms total, max %lu (want none longer than a frame)", waits, wsum, wmax);
     /* nothing lost: the content plane and the panel are the app's picture */
     long gbad = 0, pbad = 0;
     for (size_t i = 0; i < sizeof shadow; i++) { gbad += shadow[i] != app[i]; pbad += panel[i] != app[i]; }
@@ -298,5 +309,7 @@ int main(void)
             (long long)t_end, flash, flash >= 0 ? (long long)u[flash].claim : -1LL, flash >= 0 ? (long long)u[flash].end : -1LL,
             (long long)popup_paint_t, (long long)(popup_paint_t - t_end), du, du >= 0 ? (long long)u[du].claim : -1LL, gc,
             gc >= 0 ? (long long)u[gc].sub : -1LL, waits, wsum, wmax, nu, fails ? "FAIL" : "ok");
+    if (co) fprintf(stderr, "epdd-popbusy: coexist=on: the card's grab waited for its DU's claim (I10), the GC16 claimed at %lld\n",
+                    gc >= 0 ? (long long)u[gc].claim : -1LL);
     return fails != 0;
 }

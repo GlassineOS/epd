@@ -162,8 +162,9 @@ int epd_stream_busy(epd_stream *s, epd_rect r);
  * targets, a pen piece); an update over r not claimed yet counts as busy.
  * 1 = quiet: an exact update over r would claim at once. From the drive
  * thread's view without the stream lock (handoff=inbox): per 64-row band, so
- * it errs only toward "not quiet". Not used by the policy yet (it replaces
- * epd_stream_busy in step 5). epd_stream_quiet_exact (host builds): the same
+ * it errs only toward "not quiet". Not used by the policy: with coexist=on
+ * it sends an exact paint at once and the engine waits for quiet lines (the
+ * rest per line, the edge rule). epd_stream_quiet_exact (host builds): the same
  * per line and pixel, under the lock, without the unclaimed updates (tests) */
 int epd_stream_quiet(epd_stream *s, epd_rect r);
 int epd_stream_quiet_exact(epd_stream *s, epd_rect r);
