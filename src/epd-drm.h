@@ -156,18 +156,6 @@ int epd_stream_unclaimed(epd_stream *s, epd_rect r);
  * committed over r now would wait (I10). The policy's popup paint asks it
  * per rect (policy.area_busy) */
 int epd_stream_busy(epd_stream *s, epd_rect r);
-/* quiet(box) (design 4.3): every 16-px line under r PARKED with no WANT, no
- * pixel of r busy in W (a LUT update running there, payback too), and no line
- * under r changed for the rest time (stagger_linger: an arm, new lane
- * targets, a pen piece); an update over r not claimed yet counts as busy.
- * 1 = quiet: an exact update over r would claim at once. From the drive
- * thread's view without the stream lock (handoff=inbox): per 64-row band, so
- * it errs only toward "not quiet". Not used by the policy: with coexist=on
- * it sends an exact paint at once and the engine waits for quiet lines (the
- * rest per line, the edge rule). epd_stream_quiet_exact (host builds): the same
- * per line and pixel, under the lock, without the unclaimed updates (tests) */
-int epd_stream_quiet(epd_stream *s, epd_rect r);
-int epd_stream_quiet_exact(epd_stream *s, epd_rect r);
 /* (host builds) how many 16-px lines of r are in each state (L's
  * EPD_LN_PARKED...; want: only those with WANT); zeros without the lanes */
 void epd_stream_line_counts(epd_stream *s, epd_rect r, int want, long n[4]);

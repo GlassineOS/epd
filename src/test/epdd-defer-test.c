@@ -122,7 +122,9 @@ int main(void)
     CHECK(bad == 0 && hold.n == 1 && hold.b[0].x0 == hc.x0 && hold.b[0].y0 == hc.y0 && hold.b[0].x1 == hc.x1 && hold.b[0].y1 == hc.y1 &&
           apx + hpx == (long)(across.x1 - across.x0) * (across.y1 - across.y0),
           "damage across the edge: %d pieces read (%ld px, %ld over the card), %d held (%ld px)", pend.n, apx, bad, hold.n, hpx);
-    /* an action list over the card: waits behind the grab; one beside it: at once */
+    /* an action over the card waits behind the grab; one beside it goes at
+     * once, of the same list too (the order is per area: a popup's quiet bar
+     * does not wait for its card behind a flash) */
     int na = nsubs;
     actions over = { .n = 2 };
     over.a[0] = (action){ A_SEND, (box){ 600, 700, 700, 800 }, WF_DU, M_PART, 0 };
@@ -132,7 +134,7 @@ int main(void)
     run_actions(NULL, None, &over);
     run_actions(NULL, None, &beside);
     CHECK(find(na, EPD_DU, (box){ 600, 700, 700, 800 }) < 0, "an update over the waiting area went out before the grab");
-    CHECK(find(na, EPD_DU, (box){ 1100, 100, 1200, 200 }) < 0, "the action after a waiting one in its list went out early");
+    CHECK(find(na, EPD_DU, (box){ 1100, 100, 1200, 200 }) >= 0, "the action beside the waiting area, after a waiting one in its list, waited");
     CHECK(find(na, EPD_DU, (box){ 1100, 300, 1200, 400 }) >= 0, "an update beside the waiting area waited");
     /* the pen draws into the card (the pen thread's way: shadow, ink_note, its DU) */
     pthread_mutex_lock(&buf_mu);
@@ -155,8 +157,8 @@ int main(void)
     int nc = nsubs, rounds = 0;
     while (dfr.n && rounds++ < 4) { claim_all(); dfr_step(NULL, None, 0); }   /* (the cleanup's grab waits for the popup GC16's claim in turn) */
     CHECK(dfr.n == 0 && rounds == 2, "after the claims %d actions still wait (%d rounds, want 2)", dfr.n, rounds);
-    int gc = find(nc, EPD_GC16, card), ov1 = find(nc, EPD_DU, (box){ 600, 700, 700, 800 }), ov2 = find(nc, EPD_DU, (box){ 1100, 100, 1200, 200 });
-    CHECK(gc >= 0 && ov1 > gc && ov2 > ov1, "after the claim: GC16 #%d, the waiting DUs #%d #%d (want in this order)", gc, ov1, ov2);
+    int gc = find(nc, EPD_GC16, card), ov1 = find(nc, EPD_DU, (box){ 600, 700, 700, 800 }), ov2 = find(0, EPD_DU, (box){ 1100, 100, 1200, 200 });
+    CHECK(gc >= 0 && ov1 > gc && ov2 >= 0 && ov2 < nc, "after the claim: GC16 #%d, the waiting DU #%d (want after it), the one beside #%d (before the claim)", gc, ov1, ov2);
     long wrong = 0, inkl = 0;
     for (int px = card.x0; gc >= 0 && px < card.x1; px++)
         for (int py = card.y0; py < card.y1; py++) {

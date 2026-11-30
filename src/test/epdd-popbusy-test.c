@@ -281,6 +281,18 @@ int main(void)
     /* no grab waited behind the flash (I10: none longer than a frame; the bars'
      * own DU claims at the next frame) */
     unsigned long waits = dfr.waits - w0, wsum = dfr.ms_sum - s0, wmax = dfr.ms_max;
+    /* coexist: the card's grab waits for its DU's claim (behind the flash),
+     * nothing else does: the bars' grabs and GC16s in the same burst go out
+     * within a frame (the deferral is per area, not per action list) */
+    int bars_late = 0, ngc = 0;               /* (ngc: GC16s after the popup, each behind a grab) */
+    for (int i = n_pop; i < nu; i++) ngc += EPD_MODE_BASE(u[i].mode) == EPD_GC16 && !u[i].owed;
+    for (int i = n_pop; co && i < n_gone; i++)
+        if (EPD_MODE_BASE(u[i].mode) == EPD_GC16 && !u[i].owed && (ov(u[i].r, pr(bar1)) || ov(u[i].r, pr(bar2))) && !ov(u[i].r, pr(card)))
+            bars_late += u[i].sub > popup_paint_t + FRAME_MS;
+    int64_t card_w = du >= 0 ? u[du].claim - popup_paint_t : -1;
+    if (co) CHECK(!bars_late && ngc > 0 && wsum - wmax <= (unsigned long)(FRAME_MS * (ngc - 1)) && wmax + FRAME_MS >= (unsigned long)card_w && wmax <= (unsigned long)card_w + FRAME_MS,
+                  "I10 after the popup (coexist): %d bar GC16s later than a frame, %lu waits, %lu ms total, max %lu (want the card's grab only: "
+                  "its DU's claim %lld ms after the paint, every other <= %d ms: %d GC16s)", bars_late, waits, wsum, wmax, (long long)card_w, FRAME_MS, ngc);
     if (!co) CHECK(wmax <= FRAME_MS, "I10 after the popup: %lu waits, %lu ms total, max %lu (want none longer than a frame)", waits, wsum, wmax);
     /* nothing lost: the content plane and the panel are the app's picture */
     long gbad = 0, pbad = 0;

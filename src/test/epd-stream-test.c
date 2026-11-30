@@ -795,16 +795,13 @@ static int chk_clean(const epd_stats *a, const epd_stats *b)
  * clean, drained = the plane. (b) a card and a GC16 over it in one window:
  * the card's lines arm, the GC16 waits for the run's end and claims none of
  * them (I5 at the claim, host builds). (c) a card over grey content arms
- * (place: a grey never keeps a line from arming). quiet(box): true on the
- * idle panel and after the rest time, false over an armed card, the view's
- * answer never quiet where the exact one is not */
+ * (place: a grey never keeps a line from arming) */
 static void coexist_suite(epd_stream *s)
 {
     int co0 = epd_stream_coexist;
     epd_stream_coexist = getenv("STAG_COEXIST") ? atoi(getenv("STAG_COEXIST")) : 1;   /* (0: the same scenes as step 3 runs them) */
     epd_rect card = { 200, 1366, 320, 32 }, pen = { 900, 12, 96, 30 };
     settle(s);
-    int q0 = epd_stream_quiet(s, card), qx0 = epd_stream_quiet_exact(s, card);
     {   /* (a) */
         epd_stats s0, s1;
         epd_stream_stats(s, &s0);
@@ -815,16 +812,13 @@ static void coexist_suite(epd_stream *s)
         hfill(pen, 0);
         epd_stream_submit_ink(s, pen, EPD_A2_OR_DU, 0);
         long ca = armed_within(s, card, 200), pa = armed_within(s, pen, 200);
-        int q1 = epd_stream_quiet(s, card), qx1 = epd_stream_quiet_exact(s, card);
         scroll(s, 4, 2);
         settle(s);
-        int q2 = epd_stream_quiet(s, card), qx2 = epd_stream_quiet_exact(s, card);
         epd_stream_stats(s, &s1);
         long ng = not_plane(s);
         fprintf(stderr, "epd-stream host: coexist (off the run): %llu joined, runs %llu (ended quiet %llu, by an update %llu), card lines armed %ld, "
-                "pen lines armed %ld, check %llu frames (%llu bad); quiet idle %d/%d, card armed %d/%d, rested %d/%d (view/exact); %ld pixels not the plane's\n",
-                D(stag_joined), D(stag_entries), D(stag_end_quiet), D(stag_end_other), ca, pa, D(stag_chk_frames), D(stag_chk_frames_bad),
-                q0, qx0, q1, qx1, q2, qx2, ng);
+                "pen lines armed %ld, check %llu frames (%llu bad); %ld pixels not the plane's\n",
+                D(stag_joined), D(stag_entries), D(stag_end_quiet), D(stag_end_other), ca, pa, D(stag_chk_frames), D(stag_chk_frames_bad), ng);
         CHECK(s1.stag_end_other == s0.stag_end_other, "coexist (off the run): %llu runs ended by an update", D(stag_end_other));
         CHECK(s1.stag_joined >= s0.stag_joined + 2, "coexist (off the run): %llu joined (the DU and the pen piece: 2)", D(stag_joined));
         CHECK(s1.stag_entries == s0.stag_entries + 1 && s1.stag_end_quiet == s0.stag_end_quiet + 1, "coexist (off the run): %llu runs, %llu ended quiet (1, 1)",
@@ -832,8 +826,6 @@ static void coexist_suite(epd_stream *s)
         CHECK(ca > 0 && pa > 0, "coexist (off the run): the card's lines armed %ld, the pen's %ld", ca, pa);
         CHECK(chk_clean(&s0, &s1), "coexist (off the run): lanes check differences or no checked frames");
         CHECK(ng == 0, "coexist (off the run): drained, %ld pixels not the plane's", ng);
-        CHECK(q0 == 1 && qx0 == 1 && q2 == 1 && qx2 == 1, "coexist (quiet): idle %d/%d, rested %d/%d (all 1)", q0, qx0, q2, qx2);
-        CHECK(q1 == 0 && qx1 == 0, "coexist (quiet): over the armed card %d/%d (0, 0)", q1, qx1);
     }
     {   /* (b) */
         epd_stats s0, s1;
@@ -847,27 +839,19 @@ static void coexist_suite(epd_stream *s)
         epd_stream_submit(s, c2, EPD_DU, 0);    /* (one window: the card, the GC16 behind it) */
         epd_stream_submit(s, g, EPD_GC16, 0);
         long ca = armed_within(s, c2, 200);
-        int qv = 1, qx = 1, viol = 0;
-        for (int k = 0; k < 20; k++) {          /* (the view never quiet where the exact answer is not) */
-            int a = epd_stream_quiet(s, g), b = epd_stream_quiet_exact(s, g);
-            qv &= a; qx &= b; viol += a && !b;
-            usleep(2000);
-        }
         scroll(s, 4, 4);
         settle(s);
         epd_stream_stats(s, &s1);
         long ng = not_plane(s);
         fprintf(stderr, "epd-stream host: coexist (one window): %llu joined, %llu exact waited, runs %llu (ended quiet %llu, by an update %llu), "
-                "card lines armed %ld, exact claims over the lanes' lines %llu, check %llu frames (%llu bad); quiet during the run %d/%d, "
-                "view quiet where exact not %d; %ld pixels not the plane's\n",
+                "card lines armed %ld, exact claims over the lanes' lines %llu, check %llu frames (%llu bad); %ld pixels not the plane's\n",
                 D(stag_joined), D(stag_exact_wait), D(stag_entries), D(stag_end_quiet), D(stag_end_other), ca, D(stag_claim_lanes),
-                D(stag_chk_frames), D(stag_chk_frames_bad), qv, qx, viol, ng);
+                D(stag_chk_frames), D(stag_chk_frames_bad), ng);
         CHECK(ca > 0, "coexist (one window): the card's lines did not arm");
         CHECK(s1.stag_joined > s0.stag_joined && s1.stag_exact_wait > s0.stag_exact_wait, "coexist (one window): joined %llu, exact waited %llu",
               D(stag_joined), D(stag_exact_wait));
         CHECK(s1.stag_end_other == s0.stag_end_other, "coexist (one window): %llu runs ended by an update", D(stag_end_other));
         CHECK(s1.stag_claim_lanes == s0.stag_claim_lanes, "coexist (one window): %llu exact claims over lines the lanes hold or want", D(stag_claim_lanes));
-        CHECK(!viol && !qv, "coexist (quiet): the view said quiet %d times where the exact answer did not; during the run %d", viol, qv);
         CHECK(chk_clean(&s0, &s1), "coexist (one window): lanes check differences or no checked frames");
         CHECK(ng == 0, "coexist (one window): drained, %ld pixels not the plane's", ng);
     }

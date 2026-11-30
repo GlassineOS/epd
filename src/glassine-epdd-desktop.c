@@ -4272,9 +4272,11 @@ static void act_one(Display *dpy, Window root, const action *a, const frame *fr)
  * cleanups. Done while an update over that area has not claimed, that update
  * would show the grab's content (the DU: the greys' black and white only, the
  * card's fast first paint gone). So a grab over an area with an unclaimed
- * update waits for the claim (epd_stream_unclaimed), with the rest of ITS
- * action list. Everything else goes on: an action of a later list waits only
- * if it overlaps a waiting one (the order of contents per area), and the
+ * update waits for the claim (epd_stream_unclaimed), and with it every later
+ * action whose area overlaps it, of its own list or a later one (the order of
+ * contents per area). Everything else goes on: an action over other pixels
+ * runs at once, even of the same list (a popup's quiet bar beside a card that
+ * waits behind a flash: the bar's grab and GC16 don't wait for the card), and the
  * main loop holds back only the damage over a waiting action's area (see
  * dfr_split: only the part over it); bursts elsewhere start as usual. A
  * full-panel send (M_SCREEN) and the banner count as over everything. Cuts
@@ -4328,10 +4330,11 @@ static box dfr_box(const action *a)
     return a->b;
 }
 static int dfr_meets(const struct dent *d, box b) { return !box_empty(box_clip(dfr_box(&d->a), b)); }
-/* entry j (earlier, waiting) holds up entry i? */
+/* entry j (earlier, waiting) holds up entry i? Only over the same pixels
+ * (the order per area); the list does not matter */
 static int dfr_conflict(const struct dent *j, const struct dent *i)
 {
-    return j->list == i->list || dfr_meets(j, dfr_box(&i->a));
+    return dfr_meets(j, dfr_box(&i->a));
 }
 /* does a waiting action cover (part of) b? */
 static int dfr_over(box b)

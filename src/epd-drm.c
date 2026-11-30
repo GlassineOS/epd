@@ -208,24 +208,6 @@ struct inmsg {
     double org[EPD_ORG_N];      /* (drive_prof) the submitter's stamps for the update's end-to-end record: epd_stream_set_origin */
 };
 
-/* quiet(box)'s summary (design 4.3: every line under the box PARKED, no
- * WANT, no busy W, age at least the rest time), per 64-row band of the line
- * map: its lines not quiet (ARMED, EVICTING, WANT: L's counters) and when a
- * line in it last changed (an arm or new lane targets, a pen piece's lines);
- * every running update's rect (payback and heal runs too: their pixels are
- * busy in W). A band is coarser than a line, so the summary only errs toward
- * "not quiet". The lines' own age bits (epd_lines_tick) are not advanced
- * before rest replaces the run's end (step 6): the band's last change is a
- * lower bound of every line's age in it */
-#define QV_BAND 64
-#define QV_NB ((EPD_H + QV_BAND - 1) / QV_BAND)
-struct qsum {
-    int ln[QV_NB];
-    double lt[QV_NB];
-    epd_rect wr[EPD_MAX_UPD];
-    int nwr;
-};
-
 /* the engine as epd_frames_until_free sees it, for epd_stream_free_ms without
  * the lock: the runs (payback ones left out) with the frames they have left,
  * the pendings (kept ones left out) with their length once started, and the
@@ -244,7 +226,6 @@ struct eng_view {
     epd_rect unc[EPD_MAX_PENDING + STG_HOLD + 1];
     int nunc;
     epd_rect lanes;             /* the lines a stagger run holds (its ldbox; until the takeover) */
-    struct qsum q;              /* epd_stream_quiet */
 };
 
 struct epd_stream {
@@ -311,7 +292,6 @@ struct epd_stream {
     unsigned long long ujobs, uwparts, ucparts, userial;    /* (atomic) */
     int prio, overlap_on;       /* the stream thread's FIFO priority; drive_overlap as applied */
     int co_refused;             /* drive_overlap refused for coexist (logged once per change) */
-    double qlt[QV_NB];          /* struct qsum's lt: under mu, the drive thread (and the direct path's submitter) */
     pthread_mutex_t mu;
     pthread_cond_t wake, idle;
     int quit, busy;
@@ -2442,7 +2422,6 @@ static void ln_sync(int fd, unsigned fl, epd_rect r, size_t row)
  * 2026-11-29); the crossover on the device is to be measured
  * (test/epd-phase-bench.c, the "stagger phases" stats line), not known yet */
 #define LANE_PAR_ROWS 256       /* (a run end's evict or takeover this tall or taller: on the render pool) */
-static void qsum_age0(epd_stream *s, epd_rect r);
 static struct { epd_rect pr; int mark, wopen, all, n; epd_ln_part p[NREND]; } lane_pj;
 static void lane_part_sync(epd_stream *s, const epd_ln_part *o, epd_rect pr)
 {
@@ -2514,7 +2493,6 @@ static void lane_place(epd_stream *s, epd_rect pr, int mark)
         if (s->stg.cok && s->stg.c4) bp4_lane_pack(&s->stg.C4, k->T, tr);
     }
     if (armed) rect_union(&s->stg.ldbox, pr);
-    if (armed || ty1 > ty0) qsum_age0(s, pr);     /* (arms, new targets: quiet counts from now) */
     s->st.stag_lane_arms++;
     double ms = (now() - t0) * 1e3;
     int c = nj > 1;
@@ -3627,31 +3605,6 @@ static int inbox_pending(const epd_stream *s)
     return __atomic_load_n(&s->icount, __ATOMIC_SEQ_CST);
 }
 
-/* under mu: the summary from the live state */
-static void qsum_fill(const epd_stream *s, struct qsum *q)
-{
-    memset(q->ln, 0, sizeof q->ln);
-#ifdef EPD_GPU
-    _Static_assert(QV_NB == EPD_LN_NB && QV_BAND == EPD_LN_BAND, "the summary's bands are the line map's");
-    if (s->stg.L.l)
-        for (int b = 0; b < QV_NB; b++) q->ln[b] = s->stg.L.c.armed[b] + s->stg.L.c.evicting[b] + s->stg.L.c.want[b];
-#endif
-    memcpy(q->lt, s->qlt, sizeof q->lt);
-    q->nwr = 0;
-    for (int k = 0; k < EPD_MAX_UPD; k++)
-        if (s->e.run[k].nframes) q->wr[q->nwr++] = s->e.run[k].r;
-}
-
-/* under mu: the lines of r's rows changed now (their age 0) */
-static void qsum_age0(epd_stream *s, epd_rect r)
-{
-    if (r.h <= 0) return;
-    int b0 = r.y < 0 ? 0 : r.y / QV_BAND, b1 = (r.y + r.h - 1) / QV_BAND;
-    if (b1 >= QV_NB) b1 = QV_NB - 1;
-    double t = now();
-    for (int b = b0; b <= b1; b++) s->qlt[b] = t;
-}
-
 /* the engine's view published (under mu, the drive thread) */
 static void view_publish(epd_stream *s)
 {
@@ -3688,7 +3641,6 @@ static void view_publish(epd_stream *s)
     if (s->stg.wbox.w > 0) v->unc[v->nunc++] = s->stg.wbox;    /* (the direct path's takes not placed yet) */
 #endif
     v->hz = s->mode.vrefresh ? s->mode.vrefresh : 85;
-    qsum_fill(s, &v->q);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     __atomic_store_n(&s->vseq, s->vseq + 1, __ATOMIC_RELAXED);     /* even: done */
 }
@@ -3795,9 +3747,8 @@ static uint32_t apply_msg(epd_stream *s, struct inmsg *m)
 #ifdef EPD_GPU
         id = stag_take(s, m->r, m->mode, m->full);
         took_stag = id != 0;
-        if (m->ink && s->stg.L.l) epd_line_touch(&s->stg.L, m->r);     /* (ink: its lines' age 0; quiet counts from it) */
+        if (m->ink && s->stg.L.l) epd_line_touch(&s->stg.L, m->r);     /* (ink: its lines' age 0) */
 #endif
-        if (m->ink) qsum_age0(s, m->r);
         if (!id) id = m->ink ? epd_submit_ink(&s->e, m->r, m->mode, m->full) : epd_submit(&s->e, m->r, m->mode, m->full);
         break;
     case IN_CUT: epd_set_cut(&s->e, m->a); break;
@@ -4773,50 +4724,6 @@ int epd_stream_busy(epd_stream *s, epd_rect r)
     return n;
 }
 
-/* quiet(box) on a summary; unc: the updates not claimed yet over it count
- * as not quiet too (their pixels busy from the next window) */
-static int qsum_quiet(const struct qsum *q, const epd_rect *unc, int nunc, epd_rect r, double t)
-{
-    int rest = __atomic_load_n(&epd_stream_stag_linger, __ATOMIC_RELAXED);
-    double rs = rest > 0 ? rest / 1e3 : 0;
-    for (int b = r.y / QV_BAND; b <= (r.y + r.h - 1) / QV_BAND; b++)
-        if (q->ln[b] || t - q->lt[b] < rs) return 0;
-    for (int k = 0; k < q->nwr; k++) if (rects_overlap(q->wr[k], r)) return 0;
-    for (int i = 0; i < nunc; i++) if (rects_overlap(unc[i], r)) return 0;
-    return 1;
-}
-
-int epd_stream_quiet(epd_stream *s, epd_rect r)
-{
-    if (!rect_clip(&r)) return 1;
-    if (epd_stream_inbox) {
-        static __thread struct eng_view v;
-        struct inmsg in[INBOX_N];
-        pthread_mutex_lock(&s->imu);           /* the ring first, then the view (see inbox_drain) */
-        int nin = s->icount;
-        for (int i = 0; i < nin; i++) in[i] = s->in[(s->ihead + i) % INBOX_N];
-        pthread_mutex_unlock(&s->imu);
-        view_read(s, &v);
-        for (int i = 0; i < nin; i++) {
-            epd_rect q = in[i].r;
-            if (in[i].kind == IN_SUBMIT && rect_clip(&q) && rects_overlap(q, r)) return 0;
-        }
-        return qsum_quiet(&v.q, v.unc, v.nunc, r, now());
-    }
-    static __thread struct qsum q;
-    epd_rect unc[EPD_MAX_PENDING + STG_HOLD + 1];
-    int nunc = 0;
-    pthread_mutex_lock(&s->mu);
-    qsum_fill(s, &q);
-    for (int i = 0; i < s->e.npend; i++) unc[nunc++] = s->e.pend[i].r;
-#ifdef EPD_GPU
-    for (int k = 0; k < s->stg.nhr; k++) unc[nunc++] = s->stg.hr[k];
-    if (s->stg.wbox.w > 0) unc[nunc++] = s->stg.wbox;
-#endif
-    pthread_mutex_unlock(&s->mu);
-    return qsum_quiet(&q, unc, nunc, r, now());
-}
-
 #ifdef EPD_HOST
 void epd_stream_line_counts(epd_stream *s, epd_rect r, int want, long n[4])
 {
@@ -4828,27 +4735,6 @@ void epd_stream_line_counts(epd_stream *s, epd_rect r, int want, long n[4])
 #else
     (void)s; (void)r; (void)want;
 #endif
-}
-
-int epd_stream_quiet_exact(epd_stream *s, epd_rect r)
-{
-    if (!rect_clip(&r)) return 1;
-    int ok = 1, rest = __atomic_load_n(&epd_stream_stag_linger, __ATOMIC_RELAXED);
-    double t = now(), rs = rest > 0 ? rest / 1e3 : 0;
-    pthread_mutex_lock(&s->mu);
-#ifdef EPD_GPU
-    if (s->stg.L.l) {
-        epd_rect pr = epd_stag_lane_pad(r);
-        ok = !epd_line_any(&s->stg.L, pr, EPD_LN_ARMED, 0) && !epd_line_any(&s->stg.L, pr, EPD_LN_EVICTING, 0) &&
-             !epd_line_any(&s->stg.L, pr, EPD_LN_PARKED, 1);
-    }
-#endif
-    for (int b = r.y / QV_BAND; ok && b <= (r.y + r.h - 1) / QV_BAND; b++) ok = t - s->qlt[b] >= rs;
-    for (int y = r.y; ok && y < r.y + r.h; y++)
-        for (int x = r.x; ok && x < r.x + r.w; x++)
-            ok = !epd_px_busy(&s->e, (size_t)y * EPD_W + x);
-    pthread_mutex_unlock(&s->mu);
-    return ok;
 }
 #endif
 
