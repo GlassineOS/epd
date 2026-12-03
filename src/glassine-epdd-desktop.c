@@ -266,8 +266,7 @@
  * with the GPU: no W upload; the default), or both compared
  * per claim. NOT live: read when the engine opens (a reexec).
  * The stagger runs on the engine's D and T in place (the
- * lanes: cut steps armed per 16-px line and evicted at the
- * run's end); it needs claim_state=packed with D/T dma-bufs,
+ * lanes: cut steps armed per 16-px line and evicted at rest); it needs claim_state=packed with D/T dma-bufs,
  * else the engine does the steps
  * claim_bands=N claims of >= 0.3 Mpx in N row bands (1..4; default 4; 1 = one band,
  * the old way) on the worker pool, either kernel, the same bytes
@@ -276,21 +275,11 @@
  * drive_overlap=on|off big claims go out as a job (its N bands on the workers)
  * and take effect two frames later; the stream thread never
  * waits for one (default off; live, from the next loop).
- * Refused while coexist=on (a log line)
- * coexist=on|off lanes and LUT updates side by side (unified step 5,
- * default off; live; also GLASSINE_COEXIST): during a stagger
- * run every black/white partial (DU, a popup's card, a pen
- * piece) joins it wherever it lands; an exact update waits
- * for quiet lines (never over lines the lanes hold or want:
- * fast first), then runs beside the lanes in mixed frames
- * (stagger_ctl 4 on the GPU; elsewhere it ends the run, the
- * log says "mixed frame: ending the run"). The "stagger
- * mixed" stats line counts them; drive_prof has a "mixed" row
+ * Refused while the stagger is on (a log line)
  * mixtick=X,Y,W,H[,MS]|off a test: a full GC16 over that panel rect every
  * MS ms (default 1000; a GC16 on the panel takes ~0.9 s, so at 1 s the
  * engine is rarely idle: 3000 leaves it gaps) (an exact update that drives every pixel of it, the
- * content unchanged; beside a scroll it makes mixed frames
- * with coexist=on). Default off; not kept by a reexec
+ * content unchanged; beside a scroll it makes mixed frames). Default off; not kept by a reexec
  * lane_par_lines=N the stagger's target phase in parts on the worker pool when it
  * places N lines or more (16-px lines with WANT, fresh arms and
  * new targets; default 2048; 0 = one part always; live). The
@@ -378,13 +367,10 @@
  * stagger_a21=on|off ctl 3: A2/1 -- an A2/2 run's steps at G 1 (every pixel
  * decides on every panel frame, a pulse a frame, an idle
  * after K) instead of G 2. Default off, next run
- * stagger_linger=MS it stays on MS after the targets last changed (default 250)
+ * stagger_rest=MS a line rests (for an exact update, at idle) MS after its targets last changed (default 250)
  * stagger_warm=on|off the next run's state work done once the panel rests
  * (the engine idle after its last update): its start then
  * finds nothing to resolve. Default on
- * stagger_entry=first|engine first (default): a scroll's first cut step goes
- * to the warm stagger, which starts at once (no engine cut,
- * no wait for it). engine: the engine does the first cut
  * hammer_top=N the rail hammer (stagger_pay=panel): an arrival at black /
  * white with a partial history (from a grey, or a reversal:
  * the model short of the whole drive) gets N frames (0..7)
@@ -397,7 +383,7 @@
  * dither=on|off motion runs: ordered-dither greys to black/white for DU (default
  * on) instead of leaving them for the cleanup; the run's end
  * GC16 restores real greys
- * popupdu=dither|bw popup=du's DU: greys ordered-dithered (default) or thresholded
+ * popupdu=dither|bw the DU ahead of an exact refresh: greys ordered-dithered (default) or thresholded
  * to black/white (the GC16 behind swings only the true greys)
  * dither_pattern=blue|bayer|dizzy the dither of dither= / popupdu=dither (C_DITHER)
  * and DU4 (C_Q4), CPU and GPU alike: 64 x 64 blue noise
@@ -852,7 +838,8 @@ static void upd_parse(const char *cmd)
  * eink.conf "@" line, a control line) is ignored, with one log line each */
 static void removed_knobs(const char *cmd)
 {
-    static const char *const gone[] = { "gpe=", "gtarget=", "ingest=gpu", "ingest=check", "drive_state=tex", "stagger_state=", "target_pool=" };
+    static const char *const gone[] = { "gpe=", "gtarget=", "ingest=gpu", "ingest=check", "drive_state=tex", "stagger_state=", "target_pool=",
+                                        "coexist=", "stagger_entry=", "stagger_linger=", "popup=" };
     for (size_t i = 0; i < sizeof gone / sizeof *gone; i++)
         for (const char *v = cmd; (v = strstr(v, gone[i])); v++)
             if (v == cmd || !(isalnum((unsigned char)v[-1]) || v[-1] == '_'))
@@ -976,10 +963,10 @@ static void apply_cmd(const char *cmd)
         else fprintf(stderr, "glassine-epdd-desktop: mixtick off\n");
     }
     if (strstr(cmd, "stagger"))
-        fprintf(stderr, "glassine-epdd-desktop: stagger=%s ctl %d%s pay %s%d cap %d k %d linger %d ms direct %s stripe %d%s%.0d%s%.0d (needs gpu=on; from the next motion run)\n",
+        fprintf(stderr, "glassine-epdd-desktop: stagger=%s ctl %d%s pay %s%d cap %d k %d rest %d ms direct %s stripe %d%s%.0d%s%.0d (needs gpu=on; from the next motion run)\n",
                 epd_stream_stagger ? epd_stream_stag_check ? "check" : "on" : "off", epd_stream_stag_ctl,
                 epd_stream_stag_a21 ? epd_stream_stag_ctl == 3 ? " A2/1" : " (a21 needs ctl 3)" : "",
-                epd_stream_stag_payrule ? "panel, frames " : "", epd_stream_stag_pay, epd_stream_stag_cap, epd_stream_stag_k, epd_stream_stag_linger,
+                epd_stream_stag_payrule ? "panel, frames " : "", epd_stream_stag_pay, epd_stream_stag_cap, epd_stream_stag_k, epd_stream_stag_rest,
                 epd_stream_stag_direct < 0 ? "default" : epd_stream_stag_direct ? "on" : "off", epd_stream_stag_stripe,
                 epd_stream_stag_cellord ? " wbayer " : epd_stream_stag_cellw ? " cells " : epd_stream_stag_blocks ? " blocks" : "", epd_stream_stag_cellw,
                 epd_stream_stag_cellw ? "x" : "", epd_stream_stag_cellh);
@@ -4272,9 +4259,10 @@ static void act_one(Display *dpy, Window root, const action *a, const frame *fr)
  * cleanups. Done while an update over that area has not claimed, that update
  * would show the grab's content (the DU: the greys' black and white only, the
  * card's fast first paint gone). So a grab over an area with an unclaimed
- * update waits for the claim (epd_stream_unclaimed), with the rest of ITS
- * action list. Everything else goes on: an action of a later list waits only
- * if it overlaps a waiting one (the order of contents per area), and the
+ * update waits for the claim (epd_stream_unclaimed), and with it every later
+ * action whose area overlaps it, of its own list or a later one (the order of
+ * contents per area). Everything else goes on: an action over other pixels
+ * runs at once, even of the same list, and the
  * main loop holds back only the damage over a waiting action's area (see
  * dfr_split: only the part over it); bursts elsewhere start as usual. A
  * full-panel send (M_SCREEN) and the banner count as over everything. Cuts
@@ -4312,26 +4300,17 @@ static int grab_busy(box b)
     epd_rect r = { PW - b.y1, b.x0, b.y1 - b.y0, b.x1 - b.x0 };      /* portrait -> panel, as send */
     return epd_stream_unclaimed(eng, r);
 }
-/* the policy's area_busy: pixels under b the engine still drives or has not
- * claimed (a run's lanes, the run end's flash): a popup paint there is the
- * in-run one, its grab at the cleanup, once they are free (no I10 wait) */
-static int area_busy(box b)
-{
-    if (!eng || box_empty(b)) return 0;
-    epd_rect r = { PW - b.y1, b.x0, b.y1 - b.y0, b.x1 - b.x0 };      /* portrait -> panel, as send */
-    return epd_stream_busy(eng, r);
-}
-/* the area an action touches: a full-panel send and the banner, everything */
 static box dfr_box(const action *a)
 {
     if (a->kind == A_BANNER || (a->kind == A_SEND && a->mode == M_SCREEN)) return (box){ 0, 0, PH, PW };
     return a->b;
 }
 static int dfr_meets(const struct dent *d, box b) { return !box_empty(box_clip(dfr_box(&d->a), b)); }
-/* entry j (earlier, waiting) holds up entry i? */
+/* entry j (earlier, waiting) holds up entry i? Only over the same pixels
+ * (the order per area); the list does not matter */
 static int dfr_conflict(const struct dent *j, const struct dent *i)
 {
-    return j->list == i->list || dfr_meets(j, dfr_box(&i->a));
+    return dfr_meets(j, dfr_box(&i->a));
 }
 /* does a waiting action cover (part of) b? */
 static int dfr_over(box b)
@@ -5074,7 +5053,6 @@ int main(int argc, char **argv)
     pol_init(&pol, PH, PW);
     mo_init(&mo, PW);
     pol.log = vlog;
-    pol.area_busy = area_busy;
     if (getenv("GLASSINE_EPDD")) apply_cmd(getenv("GLASSINE_EPDD"));
     /* the frame source: X (the default), or sway's glassine-epd backend (see wl) */
     const char *srcv = getenv("GLASSINE_EPDD_SRC");
@@ -5550,48 +5528,43 @@ int main(int argc, char **argv)
                 memset(&dzs, 0, sizeof dzs);
                 memset(&dzr, 0, sizeof dzr);
                 if (es.stag_entries || es.stag_frames)
-                    fprintf(stderr, "glassine-epdd-desktop: stagger: %llu runs (on avg %.1f max %.1f ms [cpu %.1f], off avg %.1f max %.1f ms), "
-                            "%llu cut steps taken (+%llu held, %llu given back, %llu updates joined, %llu exact ones waited for the end, %llu for their lines), ended %llu quiet %llu other, %llu frames avg %.2f max %.2f ms (submit avg %.2f max %.2f); coexist=%s\n",
-                            (unsigned long long)es.stag_entries, AVG(stag_enter, stag_entries),
-                            es.stag_entries ? es.stag_enter_cpu_ms_sum / es.stag_entries : 0, AVG(stag_exit, stag_exits),
-                            (unsigned long long)es.stag_subs, (unsigned long long)es.stag_held, (unsigned long long)es.stag_flushed,
-                            (unsigned long long)es.stag_joined, (unsigned long long)es.stag_exact_wait, (unsigned long long)es.wait_lines, (unsigned long long)es.stag_end_quiet, (unsigned long long)es.stag_end_other, (unsigned long long)es.stag_frames, AVG(stag, stag_frames), AVG(stag_sub, stag_frames),
-                            __atomic_load_n(&epd_stream_coexist, __ATOMIC_RELAXED) ? "on" : "off");
-                if (es.stag_mixed || es.stag_end_mixed || es.stag_lut_claims || es.wait_lines)
-                    fprintf(stderr, "glassine-epdd-desktop: stagger mixed: %llu mixed frames (%llu into a buffer after a direct frame), %llu LUT claims in stagger frames, "
-                            "%llu runs ended by one (none made); exact ones' waits for their lines: %llu armed or evicting, %llu wanted, %llu changed lately; "
+                    fprintf(stderr, "glassine-epdd-desktop: stagger: %llu first arms, all parked %llu times, "
+                            "%llu cut steps taken, %llu updates joined, %llu frames avg %.2f max %.2f ms (submit avg %.2f max %.2f)\n",
+                            (unsigned long long)es.stag_entries, (unsigned long long)es.stag_exits, (unsigned long long)es.stag_subs,
+                            (unsigned long long)es.stag_joined, (unsigned long long)es.stag_frames, AVG(stag, stag_frames), AVG(stag_sub, stag_frames));
+                if (es.stag_mixed || es.stag_lut_claims || es.wait_lines)
+                    fprintf(stderr, "glassine-epdd-desktop: stagger mixed: %llu mixed frames (%llu into a buffer after a direct frame), %llu LUT claims in stagger frames; "
+                            "exact ones' waits for their lines: %llu (armed or evicting %llu, wanted %llu, changed lately %llu), cut at their edges %llu, owed boxes dropped %llu; "
                             "stagger=check: %llu frames compared whole, %llu differ, %llu pixels driven twice\n",
                             (unsigned long long)es.stag_mixed, (unsigned long long)es.stag_mixed_pdirect, (unsigned long long)es.stag_lut_claims,
-                            (unsigned long long)es.stag_end_mixed, (unsigned long long)es.stag_lw_lanes, (unsigned long long)es.stag_lw_want,
-                            (unsigned long long)es.stag_lw_young, (unsigned long long)es.stag_mixed_chk, (unsigned long long)es.stag_mixed_bad,
-                            (unsigned long long)es.stag_mixed_both);
-                if (es.stag_warms || es.stag_first)
-                    fprintf(stderr, "glassine-epdd-desktop: stagger warm: %llu warms (avg %.2f max %.2f ms, %llu finished pixels resolved), %llu runs started by their first cut (stagger_entry=%s)\n",
-                            (unsigned long long)es.stag_warms, AVG(stag_warm, stag_warms), (unsigned long long)es.stag_warm_px,
-                            (unsigned long long)es.stag_first, epd_stream_stag_entry ? "first" : "engine");
+                            (unsigned long long)es.wait_lines, (unsigned long long)es.stag_lw_lanes, (unsigned long long)es.stag_lw_want,
+                            (unsigned long long)es.stag_lw_young, (unsigned long long)es.lines_cut, (unsigned long long)es.owed_dup,
+                            (unsigned long long)es.stag_mixed_chk, (unsigned long long)es.stag_mixed_bad, (unsigned long long)es.stag_mixed_both);
+                if (es.stag_warms)
+                    fprintf(stderr, "glassine-epdd-desktop: stagger warm: %llu warms (avg %.2f max %.2f ms, %llu finished pixels resolved)\n",
+                            (unsigned long long)es.stag_warms, AVG(stag_warm, stag_warms), (unsigned long long)es.stag_warm_px);
                 if (es.stag_lane_arms)
                     fprintf(stderr, "glassine-epdd-desktop: stagger lanes: %llu arms (%llu without a D clean, %llu FIN words on armed rows, %llu on the pool), "
-                            "lines: %llu left wanting at a place, %llu took WANT at a takeover, %llu WANT boxes to the engine (%llu refused: the queue full); acks %.1f frames after an evict on avg, %llu waited out; syncs %.3f ms a frame (%s)\n",
+                            "lines: %llu left wanting at a place, %llu took WANT at a takeover, %llu WANT boxes to the engine (%llu refused: the queue full); syncs %.3f ms a frame (%s)\n",
                             (unsigned long long)es.stag_lane_arms, (unsigned long long)es.stag_lane_dskip, (unsigned long long)es.stag_lane_finarmed, (unsigned long long)es.stag_lane_par,
                             (unsigned long long)es.stag_lane_wait, (unsigned long long)es.stag_take_want, (unsigned long long)es.stag_want_boxes, (unsigned long long)es.stag_want_full,
-                            es.stag_exits ? (double)es.stag_lane_ack_frames / es.stag_exits : 0,
-                            (unsigned long long)es.stag_lane_ack_late, es.stag_frames ? es.stag_lane_sync_ms_sum / es.stag_frames : 0,
+                            es.stag_frames ? es.stag_lane_sync_ms_sum / es.stag_frames : 0,
                             epd_dmabuf_partial == 1 ? "range" : "whole buffer");
-                if (es.stag_ph_n[0] + es.stag_ph_n[1])  /* (the target phase: one part vs the pool, per line; the run start's alone) */
+                if (es.stag_ph_n[0] + es.stag_ph_n[1])  /* (the target phase: one part vs the pool, per line) */
                     fprintf(stderr, "glassine-epdd-desktop: stagger phases: one part %llu (%llu lines, avg %.3f max %.2f ms, %.1f ns a line), "
-                            "pool %llu (%llu lines, avg %.3f max %.2f ms, %.1f ns a line); run start's %llu (avg %llu lines, %.1f parts, avg %.2f max %.2f ms); "
+                            "pool %llu (%llu lines, avg %.3f max %.2f ms, %.1f ns a line); "
                             "lane_par_lines=%d\n",
                             (unsigned long long)es.stag_ph_n[0], (unsigned long long)es.stag_ph_lines[0], es.stag_ph_n[0] ? es.stag_ph_ms[0] / es.stag_ph_n[0] : 0, es.stag_ph_ms_max[0],
                             es.stag_ph_lines[0] ? es.stag_ph_ms[0] * 1e6 / es.stag_ph_lines[0] : 0,
                             (unsigned long long)es.stag_ph_n[1], (unsigned long long)es.stag_ph_lines[1], es.stag_ph_n[1] ? es.stag_ph_ms[1] / es.stag_ph_n[1] : 0, es.stag_ph_ms_max[1],
                             es.stag_ph_lines[1] ? es.stag_ph_ms[1] * 1e6 / es.stag_ph_lines[1] : 0,
-                            (unsigned long long)es.stag_ph_ent, (unsigned long long)(es.stag_ph_ent ? es.stag_ph_ent_lines / es.stag_ph_ent : 0),
-                            es.stag_ph_ent ? (double)es.stag_ph_ent_parts / es.stag_ph_ent : 0, AVG(stag_ph_ent, stag_ph_ent),
                             __atomic_load_n(&epd_stream_lane_par_lines, __ATOMIC_RELAXED));
-                if (es.stag_evicts)             /* (the run end's row work, the pool's share) */
-                    fprintf(stderr, "glassine-epdd-desktop: stagger run ends: %llu evicts avg %.2f max %.2f ms, takeovers avg %.2f max %.2f ms, %llu of their row passes on the pool\n",
-                            (unsigned long long)es.stag_evicts, es.stag_evict_ms_sum / es.stag_evicts, es.stag_evict_ms_max,
-                            AVG(stag_exit, stag_exits), (unsigned long long)es.stag_lane_xpar);
+                if (es.stag_rest_evicts)
+                    fprintf(stderr, "glassine-epdd-desktop: stagger rests: %llu evicts (%llu lines), %llu lines taken over (%.1f frames after an evict on avg), "
+                            "%llu takeovers forced, their row work %.1f ms in all, max %.2f ms, %llu row passes on the pool\n",
+                            (unsigned long long)es.stag_rest_evicts, (unsigned long long)es.stag_rest_lines, (unsigned long long)es.stag_rest_taken,
+                            (double)es.stag_lane_ack_frames / (double)es.stag_rest_evicts, (unsigned long long)es.stag_rest_late,
+                            es.stag_rest_ms_sum, es.stag_rest_ms_max, (unsigned long long)es.stag_lane_xpar);
                 if (es.stag_chk_runs)
                     fprintf(stderr, "glassine-epdd-desktop: stagger check: %llu runs, %llu frames compared, %llu differ (%llu pixels), %llu hand-backs differ; "
                             "self-check %llu frames: %llu differ from a CPU step of the GPU's own state, %llu with the state drifted\n",
@@ -5878,7 +5851,6 @@ int main(int argc, char **argv)
         if (!pend.n) ew0 = -2;
         else if (ew0 == -2) ew0 = ew;
         pol_engine(&pol, ew);
-        pol.coexist = __atomic_load_n(&epd_stream_coexist, __ATOMIC_RELAXED) != 0;    /* (live: popups no window change) */
         if (wl_true.n && !inking && !held) true_frames(dpy, root, &pend, &first_dmg, t);
         double tps = MP_ON ? tsec() : 0;
         int st = pol_step(&pol, t, inking, held ? 0 : pend.n, first_dmg, &out);
@@ -6048,7 +6020,6 @@ int main(int argc, char **argv)
         }
         if (ctl < 0) pf[1].fd = -1;
         pol_engine(&pol, eng_wait(&pend));
-        pol.coexist = __atomic_load_n(&epd_stream_coexist, __ATOMIC_RELAXED) != 0;
         /* (held damage waits for the settle: settle_timeout wakes it, not a 0 ms coalesce) */
         int timeout = pol_timeout(&pol, now_ms(), inking, settling ? 0 : pend.n);
         if (tapd.n && (timeout < 0 || timeout > COALESCE_MS)) timeout = COALESCE_MS;

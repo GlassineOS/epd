@@ -29,8 +29,6 @@ void ref_free(ref_pol *r);
 int ref_get(const ref_pol *r, int field);
 void ref_set(ref_pol *r, int field, int v);
 const char *ref_state_name(const ref_pol *r);
-/* the engine's busy pixels (policy.area_busy): fn(b) for the frozen side; NULL = none */
-void ref_area_busy(ref_pol *r, int (*fn)(ref_box b));
 
 void ref_config(ref_pol *r, const char *cmd);
 int ref_cmd(ref_pol *r, const char *cmd, int64_t now, ref_acts *out);

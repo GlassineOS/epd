@@ -20,8 +20,11 @@
  * the WANT lines to the engine and drains it): random cut steps (content
  * written into the plane first, I1; greys too), direct-path marks placed at
  * the next upload, twin frames, GC16 submits over armed lines whose greys are
- * committed into the plane at once (they wait for the run's end), rest evicts
- * of a rect mid-run with motion beside them, GPU losses. Checked at every step:
+ * committed into the plane at once (they wait for the lines' rest), rest evicts
+ * of a rect with motion beside them, rests per line (the ARMED lines of a
+ * rect whose age reached a rest age evicted on their own words, taken over as
+ * each one's words ack, with motion beside; every other line's L byte and T
+ * bytes untouched), the edge rule against a recount, GPU losses. Checked at every step:
  * - I3: a CPU step never changes D of a line the GPU owns (ARMED, EVICTING);
  * - I4: a line armed now has no FIN word, its row is in the part's D rows to
  *   clean and in T's written rows (the caller cleans and notes those);
@@ -70,7 +73,8 @@ static epd_rect NOTE;
 static long bad;
 static uint8_t *L0;             /* L before a step */
 static uint32_t *D0;            /* D before a step */
-static long n_arm, n_tgt, n_wait, n_busy, n_take_want, n_owed, n_lost, n_lut, n_ev, n_runs, n_rest, n_greyarm, n_lostwant;
+static long n_arm, n_tgt, n_wait, n_busy, n_take_want, n_owed, n_lost, n_lut, n_ev, n_runs, n_rest, n_greyarm, n_lostwant, n_rev, n_rtake, n_lrest, n_cut, n_cut0;
+static uint8_t *T0;
 static uint8_t ALV[EPD_NPX];    /* each pixel's level at its line's arm (I9: a grey of the plane's T target) */
 
 #define FAIL(...) do { if (bad++ < 30) { printf("FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
@@ -225,10 +229,11 @@ static void part_run(int i)
     epd_line_place(&E, &L, G, EPD_W, PJ.pr, y0, y1, PJ.mark, PJ.wopen, 0, 1, &PJ.o[i]);
 }
 static void *part_thread(void *a) { part_run((int)(intptr_t)a); return NULL; }
+static long lines_any(epd_rect r, unsigned st, int want) { long n[4]; epd_line_counts(&L, r, want, n); return n[st]; }
 static void run_parts(epd_rect pr, int mark, int np, int threads, epd_ln_part *o)
 {
     PJ.pr = pr; PJ.mark = mark; PJ.np = np; PJ.o = o;
-    PJ.wopen = np > 1 && epd_line_any(&L, pr, EPD_LN_PARKED, !mark);
+    PJ.wopen = np > 1 && lines_any(pr, EPD_LN_PARKED, !mark);
     if (PJ.wopen) epd_pk_w_rows(&E, pr.y, pr.y + pr.h);
     pthread_t t[NPART];
     int nt = 0;
@@ -363,16 +368,24 @@ static void lane_update(epd_rect r, int greys, const char *what)
 static void evict(epd_rect r)
 {
     snap();
-    epd_rect pr = epd_line_evict(&E, &L, r, ACK, &L.c);
-    rect_add(&NOTE, pr);
+    epd_line_evict(&E, &L, r, 0, EPD_LN_N, ACK, &L.c);
+    rect_add(&NOTE, epd_stag_lane_pad(r));
     step_check("evict", OP_EVICT);
     n_ev++;
+}
+static long unacked(epd_rect pr)        /* (the words of pr's EVICTING lines not acked yet) */
+{
+    long n = 0;
+    for (int y = pr.y; y < pr.y + pr.h; y++)
+        for (int lx = pr.x / 16; lx < (pr.x + pr.w) / 16; lx++)
+            if (lst(L.l, lx, y) == EPD_LN_EVICTING) n += epd_stag_lane_unacked(&E, ACK, (epd_rect){ lx * 16, y, 16, 1 });
+    return n;
 }
 /* frames until every word of pr acked (at most STG_ACK_MAX, as the stream) */
 static void wait_acks(epd_rect pr, int motion, const char *what)
 {
     int f = 0;
-    for (; f < 64 && epd_stag_lane_unacked(&E, ACK, pr); f++) {
+    for (; f < 64 && unacked(pr); f++) {
         frame();
         if (motion && rand() % 3 == 0) {        /* (motion: lane-class updates keep marking the evicted lines) */
             epd_rect u = rnd_rect(300, 200);
@@ -382,7 +395,7 @@ static void wait_acks(epd_rect pr, int motion, const char *what)
             lane_update(u, 0, "update while evicting");
         }
     }
-    if (epd_stag_lane_unacked(&E, ACK, pr)) FAIL("%s: %ld words of %d,%d %dx%d not acked after %d frames", what, epd_stag_lane_unacked(&E, ACK, pr), pr.x, pr.y, pr.w, pr.h, f);
+    if (unacked(pr)) FAIL("%s: %ld words of %d,%d %dx%d not acked after %d frames", what, unacked(pr), pr.x, pr.y, pr.w, pr.h, f);
 }
 static void takeover(epd_rect r, const char *what)
 {
@@ -392,12 +405,13 @@ static void takeover(epd_rect r, const char *what)
     for (int y = pr.y; y < pr.y + pr.h; y++)
         for (int lx = pr.x / 16; lx < (pr.x + pr.w) / 16; lx++) {
             unsigned b = L.l[(size_t)y * EPD_LN_W + lx], un = 0;
-            if (gpu_owned(b & 3))
+            if ((b & 3) == EPD_LN_EVICTING)
                 for (int i = 0; i < 16; i++) un |= (E.pk->T[pq(lx * 16 + i, y)] & 31u) != (E.pk->D[pq(lx * 16 + i, y)] & 31u);
             want[(size_t)y * EPD_LN_W + lx] = (b & EPD_LN_WANT) || un;
         }
     snap();
-    long nw = epd_line_takeover(&E, &L, pr, &L.c);
+    long left, nw;
+    epd_line_take(&E, &L, pr, NULL, &L.c, &left, &nw);
     n_take_want += nw;
     rect_add(&NOTE, pr);
     step_check(what, OP_TAKE);
@@ -406,7 +420,8 @@ static void takeover(epd_rect r, const char *what)
         for (int lx = pr.x / 16; lx < (pr.x + pr.w) / 16; lx++) {
             nx += !!(L.l[(size_t)y * EPD_LN_W + lx] & EPD_LN_WANT) != want[(size_t)y * EPD_LN_W + lx];
             nx += EPD_LN_AGE(L.l[(size_t)y * EPD_LN_W + lx]) != EPD_LN_AGE(L0[(size_t)y * EPD_LN_W + lx]);
-            for (int i = 0; i < 16; i++) if (E.pk->T[pq(lx * 16 + i, y)] & ~31u) nx++;
+            if ((L0[(size_t)y * EPD_LN_W + lx] & 3) == EPD_LN_EVICTING)
+                for (int i = 0; i < 16; i++) if (E.pk->T[pq(lx * 16 + i, y)] & ~31u) nx++;
         }
     if (nx) FAIL("%s: %ld lines' WANT (or T's request bits) not as the takeover rule says", what, nx);
 }
@@ -419,7 +434,7 @@ static void engine_run(void)
         for (int i = 0; i < E.npend + E.nowed; i++) {
             epd_rect u = epd_stag_lane_pad(i < E.npend ? E.pend[i].r : E.owed[i - E.npend]);
             rect_add(&NOTE, u);                 /* (a claim writes T: the GPU's copy) */
-            if (epd_line_any(&L, u, EPD_LN_ARMED, 0) || epd_line_any(&L, u, EPD_LN_EVICTING, 0)) FAIL("the engine's rect %d,%d %dx%d over GPU-owned lines", u.x, u.y, u.w, u.h);
+            if (lines_any(u, EPD_LN_ARMED, 0) || lines_any(u, EPD_LN_EVICTING, 0)) FAIL("the engine's rect %d,%d %dx%d over GPU-owned lines", u.x, u.y, u.w, u.h);
         }
         snap();
         epd_schedule(&E);
@@ -439,7 +454,7 @@ static void want_hand(const char *what)
         if (!epd_submit(&E, b[i], EPD_MODE_A2LEN(EPD_A2, 3), 0)) { FAIL("%s: the queue refused a WANT box", what); continue; }
         epd_line_want_clear(&L, b[i]);
     }
-    for (int i = 0; i < n; i++) if (epd_line_any(&L, b[i], EPD_LN_PARKED, 1)) FAIL("%s: WANT left in a box the engine took", what);
+    for (int i = 0; i < n; i++) if (lines_any(b[i], EPD_LN_PARKED, 1)) FAIL("%s: WANT left in a box the engine took", what);
 }
 /* a run's end as stag_advance / stag_exit: the evict over the whole panel (the
  * run's ldbox padded), its acks (no arms: a drain takes none), the takeover,
@@ -504,6 +519,138 @@ static void lut_update(epd_rect q)
     epd_rect u = { q.x - 20 > 0 ? q.x - 20 : 0, q.y, q.w, q.h };
     place(u, 1, 2, "a cut step over a GC16's greys");
     n_lut++;
+}
+/* rest per line inside a moving box: the map aged, motion on
+ * some lines (their age 0), then the ARMED lines of pr whose age reached a
+ * rest age evicted on their own words only, acked over frames with motion
+ * beside, taken over one by one as their words ack; every other line, its L
+ * byte and its T bytes, untouched by the rest's passes */
+static void rest_lines(const char *what)
+{
+    epd_pk *k = E.pk;
+    epd_rect pr = epd_stag_lane_pad(rnd_rect(900, 500));
+    unsigned age = 1 + (unsigned)(rand() % 4);
+    for (unsigned i = 0; i < age; i++) epd_lines_tick(&L);
+    for (int m = rand() % 3; m > 0; m--) {          /* (motion inside and beside it: those lines stay young) */
+        epd_rect u = { pr.x + rand() % pr.w, pr.y + rand() % pr.h, 16 + rand() % 200, 1 + rand() % 120 };
+        u.w = u.x + u.w > EPD_W ? EPD_W - u.x : u.w;
+        u.h = u.y + u.h > EPD_H ? EPD_H - u.y : u.h;
+        lane_update(u, 0, "motion in a rest's box");
+    }
+    static uint8_t sel[EPD_LN_N];
+    long ne = 0;
+    int x0 = EPD_LN_W, x1 = 0, y0 = EPD_H, y1 = 0;
+    for (int y = pr.y; y < pr.y + pr.h; y++)
+        for (int lx = pr.x / 16; lx < (pr.x + pr.w) / 16; lx++) {
+            unsigned b = L.l[(size_t)y * EPD_LN_W + lx];
+            int e = (b & 3) == EPD_LN_ARMED && EPD_LN_AGE(b) >= age;
+            sel[(size_t)y * EPD_LN_W + lx] = (uint8_t)e;
+            if (!e) continue;
+            ne++;
+            if (lx < x0) x0 = lx;
+            if (lx + 1 > x1) x1 = lx + 1;
+            if (y < y0) y0 = y;
+            if (y + 1 > y1) y1 = y + 1;
+        }
+    epd_rect box;
+    long nf = epd_line_find(&L, pr, age, &box);
+    epd_rect eb = ne ? (epd_rect){ x0 * 16, y0, (x1 - x0) * 16, y1 - y0 } : (epd_rect){ 0, 0, 0, 0 };
+    if (nf != ne || memcmp(&box, &eb, sizeof box)) FAIL("%s: rest find: %ld lines in %d,%d %dx%d (a recount: %ld in %d,%d %dx%d)", what, nf,
+                                                        box.x, box.y, box.w, box.h, ne, eb.x, eb.y, eb.w, eb.h);
+    if (!ne) return;
+    for (int y = 0; y < EPD_H; y++)                 /* (the lines outside pr: never selected) */
+        for (int lx = 0; lx < EPD_LN_W; lx++)
+            if (y < pr.y || y >= pr.y + pr.h || lx < pr.x / 16 || lx >= (pr.x + pr.w) / 16) sel[(size_t)y * EPD_LN_W + lx] = 0;
+    memcpy(T0, k->T, (size_t)EPD_PK_S * EPD_H);
+    snap();
+    long nv = epd_line_evict(&E, &L, box, age, EPD_LN_N, ACK, &L.c);
+    rect_add(&NOTE, box);
+    step_check("rest evict", OP_EVICT);
+    long nx = 0;
+    for (int y = 0; y < EPD_H; y++)
+        for (int lx = 0; lx < EPD_LN_W; lx++) {
+            size_t li = (size_t)y * EPD_LN_W + lx;
+            if (!sel[li]) {
+                nx += L.l[li] != L0[li] || memcmp(T0 + pq(lx * 16, y), k->T + pq(lx * 16, y), 16);
+                continue;
+            }
+            nx += L.l[li] != (uint8_t)((L0[li] & ~3u) | EPD_LN_EVICTING);
+            for (int i = 0; i < 16; i++) {
+                int w = lx * 2 + i / 8;
+                uint8_t rq = (uint8_t)(EPD_PK_EVICT | ((ACK[(size_t)y * (EPD_W / 8) + w] >> 1) & 1 ? 0 : EPD_PK_TOG));
+                nx += k->T[pq(lx * 16 + i, y)] != (uint8_t)((T0[pq(lx * 16 + i, y)] & 31) | rq);
+            }
+        }
+    if (nv != ne || nx) FAIL("%s: rest evict: %ld lines (%ld), %ld lines or T bytes not as the rule says", what, nv, ne, nx);
+    n_rev += nv;
+    long left = 1;
+    for (int f = 0; f < 64 && left; f++) {
+        frame();
+        if (rand() % 3 == 0) {                      /* (motion beside: lane-class updates, the rest's lines among them get WANT) */
+            epd_rect u = rnd_rect(400, 250);
+            lane_update(u, 0, "motion beside a rest");
+        }
+        static uint8_t want[EPD_LN_N], ack2[EPD_LN_N];
+        for (int y = box.y; y < box.y + box.h; y++)
+            for (int lx = box.x / 16; lx < (box.x + box.w) / 16; lx++) {
+                size_t li = (size_t)y * EPD_LN_W + lx;
+                unsigned b = L.l[li], un = 0;
+                const uint8_t *a = ACK + (size_t)y * (EPD_W / 8) + 2 * lx;
+                ack2[li] = (b & 3) == EPD_LN_EVICTING && a[0] == (uint8_t)(1 | (k->T[pq(lx * 16, y)] & EPD_PK_TOG ? 2 : 0)) &&
+                           a[1] == (uint8_t)(1 | (k->T[pq(lx * 16 + 8, y)] & EPD_PK_TOG ? 2 : 0));
+                for (int i = 0; i < 16; i++) un |= (k->T[pq(lx * 16 + i, y)] & 31u) != (k->D[pq(lx * 16 + i, y)] & 31u);
+                want[li] = (b & EPD_LN_WANT) || un;
+            }
+        memcpy(T0, k->T, (size_t)EPD_PK_S * EPD_H);
+        snap();
+        long nw;
+        long nt = epd_line_take(&E, &L, box, ACK, &L.c, &left, &nw);
+        rect_add(&NOTE, box);
+        step_check("rest takeover", OP_TAKE);
+        long nb = 0, na = 0;
+        for (int y = 0; y < EPD_H; y++)
+            for (int lx = 0; lx < EPD_LN_W; lx++) {
+                size_t li = (size_t)y * EPD_LN_W + lx;
+                int in = y >= box.y && y < box.y + box.h && lx >= box.x / 16 && lx < (box.x + box.w) / 16 && ack2[li];
+                if (!in) {
+                    nb += L.l[li] != L0[li] || memcmp(T0 + pq(lx * 16, y), k->T + pq(lx * 16, y), 16);
+                    continue;
+                }
+                na++;
+                nb += L.l[li] != (uint8_t)((L0[li] & ~(3u | EPD_LN_WANT)) | (want[li] ? EPD_LN_WANT : 0) | EPD_LN_PARKED);
+                for (int i = 0; i < 16; i++) nb += k->T[pq(lx * 16 + i, y)] != (k->D[pq(lx * 16 + i, y)] & 31u);
+            }
+        if (nt != na || nb) FAIL("%s: rest takeover: %ld lines (%ld acked), %ld lines or T bytes not as the rule says", what, nt, na, nb);
+        n_rtake += nt;
+        n_take_want += nw;
+    }
+    if (left) FAIL("%s: %ld rested lines not acked after 64 frames", what, left);
+    place(box, 0, 1 + rand() % 3, "the rested lines that took WANT placed again");
+    n_lrest++;
+}
+
+/* the edge rule against a recount: the core's bits, else the largest rect
+ * (rows first) of lines without a bad bit, at most EPD_LN_CUT cut a side */
+static unsigned line_bad(int lx, int y, unsigned age) { unsigned b = L.l[(size_t)y * EPD_LN_W + lx]; return (b & 7u) | (EPD_LN_AGE(b) < age ? EPD_LN_YOUNG : 0); }
+static void cut_check(const char *what)
+{
+    epd_rect r = rnd_rect(rand() % 3 ? 400 : 90, rand() % 3 ? 300 : 70), c;
+    unsigned age = (unsigned)(rand() % 4), bad_ = rand() & 1 ? 3 : 15, g = epd_line_cut(&L, r, age, bad_, &c);
+    int l0 = r.x / 16, l1 = (r.x + r.w + 15) / 16, k = l1 - l0 > 4 ? 2 : (l1 - l0 - 1) / 2, m = r.h > 64 ? 32 : (r.h - 1) / 2, in = 0;
+    unsigned w = 0;
+    for (int y = r.y + m; y < r.y + r.h - m; y++) for (int lx = l0 + k; lx < l1 - k; lx++) w |= line_bad(lx, y, age) & bad_;
+    if (w) { if (!g || (g & ~w)) FAIL("%s: cut: bits %x, the core's %x", what, g, w); n_cut0++; return; }
+    if (g) FAIL("%s: cut: bits %x from a quiet core", what, g);
+    for (int y = c.y; y < c.y + c.h; y++) for (int lx = c.x / 16; lx * 16 < c.x + c.w; lx++) in |= (int)(line_bad(lx, y, age) & bad_);
+    if (in || c.x < r.x || c.y < r.y || c.x + c.w > r.x + r.w || c.y + c.h > r.y + r.h || c.x / 16 > l0 + k || (c.x + c.w + 15) / 16 < l1 - k ||
+        c.y > r.y + m || c.y + c.h < r.y + r.h - m || (c.x != r.x && c.x % 16) || (c.x + c.w != r.x + r.w && (c.x + c.w) % 16))
+        FAIL("%s: cut: %d,%d %dx%d of %d,%d %dx%d (bits in it %x)", what, c.x, c.y, c.w, c.h, r.x, r.y, r.w, r.h, (unsigned)in);
+    /* (each side that was cut: the next line or row out has a bad bit) */
+    int o[4] = { c.y == r.y, c.y + c.h == r.y + r.h, c.x == r.x, c.x + c.w == r.x + r.w };
+    for (int lx = l0 + k; lx < l1 - k; lx++) { if (!o[0]) o[0] = !!(line_bad(lx, c.y - 1, age) & bad_); if (!o[1]) o[1] = !!(line_bad(lx, c.y + c.h, age) & bad_); }
+    for (int y = c.y; y < c.y + c.h; y++) { if (!o[2]) o[2] = !!(line_bad(c.x / 16 - 1, y, age) & bad_); if (!o[3]) o[3] = !!(line_bad((c.x + c.w) / 16, y, age) & bad_); }
+    if (!(o[0] && o[1] && o[2] && o[3])) FAIL("%s: cut: a side given up without need", what);
+    n_cut += c.w != r.w || c.h != r.h;
 }
 static void lost(void)
 {
@@ -662,7 +809,7 @@ int main(int argc, char **argv)
     P = (epd_stag_par){ .G = 2, .n = 1, .ctl = 4, .K = 8, .R = E.op_r ? E.op_r : 9, .payrule = 1, .pcap = 3, .htop = 2 };
     if (!bp4_par_ok(&P)) { fprintf(stderr, "epd-line: bp4 does not take R %d\n", P.R); return 2; }
     if (epd_lines_init(&L) || bp4_alloc(&C4) || bp_masks_make(&M4, &P) || !(L0 = malloc(EPD_LN_N)) ||
-        !(D0 = malloc((size_t)EPD_PK_S * EPD_H * 4))) return 2;
+        !(D0 = malloc((size_t)EPD_PK_S * EPD_H * 4)) || !(T0 = malloc((size_t)EPD_PK_S * EPD_H))) return 2;
     C4.kidle = 1;
     bp4_lane_park(&C4);
     memset(ACK, 1, sizeof ACK);
@@ -674,10 +821,12 @@ int main(int argc, char **argv)
     reset_page(1);
     busy_case();
     for (int s = 0; s < steps; s++) {
-        int k = rand() % 24;
+        int k = rand() % 26;
         char nm[48];
         snprintf(nm, sizeof nm, "step %d", s);
-        if (k < 9) lane_update(rnd_rect(k < 2 ? EPD_W : 500, k < 2 ? 700 : 300), k == 3 || k == 8, nm);
+        cut_check(nm);
+        if (k >= 24) rest_lines(nm);
+        else if (k < 9) lane_update(rnd_rect(k < 2 ? EPD_W : 500, k < 2 ? 700 : 300), k == 3 || k == 8, nm);
         else if (k < 12) { for (int f = 1 + rand() % 3; f > 0; f--) frame(); }
         else if (k < 14) lut_update(rnd_rect(400, 250));
         else if (k < 17) {                      /* (rest of a rect: evict, acks with motion beside it, takeover, re-placed) */
@@ -706,8 +855,9 @@ int main(int argc, char **argv)
     }
     run_end("part 2's last run end");
     printf("epd-line: part 2: %d steps: %ld runs, %ld arms, %ld target writes, %ld lines left wanting (%ld busy), "
-           "%ld lines took WANT at a takeover, %ld owed pixels, %ld GC16s over lanes, %ld rest evicts (%ld evicts), %ld GPU losses (%ld lines wanting), %ld lines armed with a grey, %u frames\n",
-           steps, n_runs, n_arm, n_tgt, n_wait, n_busy, n_take_want, n_owed, n_lut, n_rest, n_ev, n_lost, n_lostwant, n_greyarm, F);
+           "%ld lines took WANT at a takeover, %ld owed pixels, %ld GC16s over lanes, %ld rest evicts (%ld evicts), %ld rests per line (%ld lines evicted, %ld taken over), %ld edges cut (%ld not), %ld GPU losses (%ld lines wanting), %ld lines armed with a grey, %u frames\n",
+           steps, n_runs, n_arm, n_tgt, n_wait, n_busy, n_take_want, n_owed, n_lut, n_rest, n_ev, n_lrest, n_rev, n_rtake, n_cut, n_cut0, n_lost, n_lostwant, n_greyarm, F);
+    if (!n_rev || n_rtake != n_rev || !n_cut || !n_cut0) FAIL("rests per line: %ld lines evicted, %ld taken over (all, some); edges cut %ld, not %ld", n_rev, n_rtake, n_cut, n_cut0);
     if (!n_arm || !n_tgt || !n_wait || !n_busy || !n_take_want || !n_owed || !n_lut || !n_rest || !n_lost || !n_greyarm || !n_lostwant)
         FAIL("a case not reached (arms %ld, targets %ld, wanting %ld, busy %ld, takeover WANT %ld, owed %ld, GC16 %ld, rest %ld, lost %ld, "
              "lines armed with a grey %ld, lines wanting at a loss %ld)",

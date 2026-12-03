@@ -26,8 +26,7 @@ static const struct { const char *name, *cfg; int engine, whole; } profiles[] = 
     { "fixed-paint",  "mmin=a2_4 mmax=a2_4", 1, 1 },
     { "curve-off",    "curve=off", 1, 1 },
     { "still-range",  "still=range mmin=a2_8", 1, 1 },
-    { "popup-gc16",   "popup=gc16", 1, 1 },
-    { "popup-du",     "popup=du popupdu=dither", 1, 1 },
+    { "popupdu-bw",   "popupdu=bw", 1, 1 },
     { "ink-stroke",   "ink_clean=stroke ink_redraw=off", 1, 1 },
     { "ink-redraw",   "ink_redraw=du", 1, 1 },
     { "busy-off",     "busy=0", 1, 1 },
@@ -48,15 +47,15 @@ static const char *cfgs[] = { "idle_ms=250", "idle_ms=400", "run_ms=100", "run_m
                               "run_wait=1.5", "run_wait=0", "run_wait_max=600", "clean_motion=0.5", "busy=0.3",
                               "motion=adaptive", "still=auto", "still=range", "attack=jump", "attack=fused",
                               "curve=on", "curve=off", "run_end=partial", "run_tail=2000", "quiet_ms=300",
-                              "quiet_after=5000", "popup=fast", "ink_clean=damage", "ink_redraw=off",
+                              "quiet_after=5000", "popupdu=bw", "ink_clean=damage", "ink_redraw=off",
                               "ptr_rest_ms=0", "wheel_hold_ms=1000", "mmax=a2_2", "mmin=a2" };
 #define N(a) ((int)(sizeof a / sizeof *a))
 
 enum { O_NONE, O_CMD, O_CFG, O_FINGER, O_WHEEL, O_INPUT, O_DAMAGE, O_WINDOW, O_POPUP, O_GONE, O_SETTLED,
-       O_MOTION, O_INK, O_INKED, O_INK_END, O_RECUT, O_ENGINE, O_POINTER, O_RANGE, O_FIELDS, O_BANNER, O_BUSY, O_KINDS };
+       O_MOTION, O_INK, O_INKED, O_INK_END, O_RECUT, O_ENGINE, O_POINTER, O_RANGE, O_FIELDS, O_BANNER, O_KINDS };
 static const char *op_names[] = { "none", "cmd", "cfg", "finger", "wheel", "input", "damage", "window", "popup",
                                   "gone", "settled", "motion", "ink", "inked", "ink_end", "recut", "engine",
-                                  "pointer", "range", "fields", "banner", "busy" };
+                                  "pointer", "range", "fields", "banner" };
 typedef struct {
     int kind;
     int64_t now;
@@ -90,9 +89,9 @@ static void gen(op *o, long n, unsigned seed)
         x.kind = e < 2 ? O_CMD : e < 4 ? O_CFG : e < 9 ? O_FINGER : e < 13 ? O_WHEEL : e < 18 ? O_INPUT :
                  e < 55 ? O_DAMAGE : e < 57 ? O_WINDOW : e < 59 ? O_POPUP : e < 61 ? O_GONE : e < 62 ? O_SETTLED :
                  e < 63 ? O_MOTION : e < 69 ? O_INK : e < 71 ? O_INKED : e < 73 ? O_INK_END : e < 74 ? O_RECUT :
-                 e < 78 ? O_ENGINE : e < 85 ? O_POINTER : e < 86 ? O_RANGE : e < 87 ? O_FIELDS : e < 88 ? O_BANNER : e < 91 ? O_BUSY : O_NONE;
+                 e < 78 ? O_ENGINE : e < 85 ? O_POINTER : e < 86 ? O_RANGE : e < 87 ? O_FIELDS : e < 88 ? O_BANNER : O_NONE;
         if (x.kind == O_WHEEL && getenv("PARITY2_NO_WHEEL")) x.kind = O_NONE;   /* (a change confined to the wheel: 0 without it) */
-        if (x.kind == O_BUSY && getenv("PARITY2_NO_BUSY")) x.kind = O_NONE;     /* (the engine's busy pixels: area_busy) */
+        if ((x.kind == O_POPUP || x.kind == O_GONE || x.kind == O_SETTLED) && getenv("PARITY2_NO_POPUP")) x.kind = O_NONE;
         x.i1 = rand(); x.i2 = rand(); x.i3 = rand();
         x.v = (rand() % 100) / 25.0;
         x.b = rand() % 4 ? rbox(400, 300) : rbox(W, H);
@@ -196,10 +195,6 @@ static long kind1;                     /* benign earlier wakes (kind 1) */
 
 static int selftest;                    /* the live side gets an extra word: parity2 must see it */
 
-/* the engine's busy pixels (area_busy, O_BUSY): one box at a time, the same for both sides */
-static box busy_b;
-static int busy_live(box b) { return !box_empty(box_clip(b, busy_b)); }
-static int busy_ref(ref_box b) { return busy_live((box){ b.x0, b.y0, b.x1, b.y1 }); }
 
 /* runs ops[0..n) where keep[i]; returns the index of the first divergence (-1: none);
  * verbose: prints what differs */
@@ -208,12 +203,10 @@ static long run(const op *ops, long n, const char *keep, int prof, int verbose)
     policy p; pol_init(&p, W, H);
     ref_pol *r = ref_new(W, H);
     pol_config(&p, profiles[prof].cfg); ref_config(r, profiles[prof].cfg);
-    if (selftest) pol_config(&p, selftest == 2 ? "popup=gc16" : "idle_ms=260");   /* 1: a timeout differs, 2: actions */
+    if (selftest) pol_config(&p, selftest == 2 ? "du_max=0.9" : "idle_ms=260");   /* 1: a timeout differs, 2: actions */
     p.has_engine = profiles[prof].engine; ref_set(r, RF_HAS_ENGINE, profiles[prof].engine);
     p.whole = profiles[prof].whole; ref_set(r, RF_WHOLE, profiles[prof].whole);
     p.log = tally_log; ref_set(r, RF_LOG, 1);
-    p.area_busy = busy_live; ref_area_busy(r, busy_ref);
-    busy_b = (box){0};
     tallying = !keep;
     range_save sl = {0}, sr = {0};
     int pend_n = 0, inking = 0;
@@ -289,7 +282,6 @@ static long run(const op *ops, long n, const char *keep, int prof, int verbose)
             else { p.cut_cur = -1; ref_set(r, RF_CUT_CUR, -1); }
             break;
         case O_BANNER: pol_banner(&p, o->b); ref_banner(r, RB(o->b)); break;
-        case O_BUSY: busy_b = o->i1 % 3 == 0 ? (box){0} : o->i1 % 3 == 1 ? o->b : (box){ 0, 0, W, H }; break;
         }
         if (bad >= 0) break;
         if (!*what || (o->kind != O_CMD && o->kind != O_CFG)) snprintf(what, sizeof what, "%s", op_names[o->kind]);
@@ -405,7 +397,7 @@ int main(int argc, char **argv)
     printf("  paths:");
     for (int i = 0; i < NTALLY && tally[i].key[0]; i++) printf(" [%s] %ld", tally[i].key, tally[i].n);
     printf("\n");
-    static const char *must[] = { "popup paint", "popup gone paint", "run tail", "page", "busy content", "single mode",
+    static const char *must[] = { "still", "popup", "popup gone", "run tail", "page", "busy content", "single mode",
                                   "ink debt", "stale flash", "ink cleanup", "cleanup despite motion", "run end after" };
     for (int i = 0; i < N(must); i++)
         if (!tally_of(must[i])) { printf("parity2: FAILED (no trace took the path \"%s\")\n", must[i]); return 1; }

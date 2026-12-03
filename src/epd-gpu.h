@@ -111,7 +111,7 @@ void epd_gpu_stag_target(epd_gpu *g, epd_rect r);
  * LUT box, empty but in mixed frames), over the emit box (this frame's boxes
  * and what the last frame wrote into that target) */
 void epd_gpu_stag_set_direct(epd_gpu *g, int on);
-/* Mixed frames (lanes and LUT updates in one frame, coexist): mixed_ok: 1
+/* Mixed frames (lanes and LUT updates in one frame): mixed_ok: 1
  * when this GPU makes them (the composed emit program and the ctl 4 planes;
  * a frame of another ctl makes none). mix: the next epd_gpu_stag_frame is a
  * mixed frame of e's running updates: their LUT rows uploaded now, before

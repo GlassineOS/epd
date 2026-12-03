@@ -57,34 +57,32 @@ typedef struct {
      * cut steps taken, the frames (one GPU pass + finish each) */
     uint64_t stag_chk_runs, stag_chk_frames, stag_chk_frames_bad, stag_chk_px_bad, stag_chk_state_bad;   /* stagger=check */
     uint64_t stag_chk_self, stag_chk_self_bad, stag_chk_drift;    /* its self-consistency (STG_SELF_EVERY) */
-    uint64_t stag_entries, stag_exits, stag_subs, stag_frames, stag_held, stag_flushed, stag_end_quiet, stag_end_other;
-    /* the lanes: rects armed, frames from the
-     * evicts to their acks (summed over the runs), evicts taken over without
-     * all acks, the runs' dma-buf sync time (ms, summed) */
-    uint64_t stag_warms, stag_warm_px, stag_first;
+    uint64_t stag_entries, stag_exits, stag_subs, stag_frames;   /* entries: first arms with every line PARKED; exits: all PARKED again */
+    /* the lanes: warm passes (their pixels) */
+    uint64_t stag_warms, stag_warm_px;
     uint64_t stag_lane_owed;                /* fit: lane pixels owed to a GC16 (a grey of the plane) */
     /* the line map: lines left with WANT at a place (busy, an evict not
      * acked, evicting), lines that took WANT at a takeover (a lane target not
-     * reached), WANT boxes given to the engine at a run's end or a GPU loss,
-     * boxes the full queue refused (WANT kept, handed on later) */
+     * reached), WANT boxes given to the engine where the lanes are not
+     * available, boxes the full queue refused (WANT kept, handed on later) */
     uint64_t stag_lane_wait, stag_take_want, stag_want_boxes, stag_want_full;
-    /* updates on the run's armed lines: black/white partials that joined the
-     * run (a popup's DU, a pen piece), exact ones that waited for its end */
-    uint64_t stag_joined, stag_exact_wait;
-    uint64_t stag_claim_lanes;              /* (host builds) I5 at the claim: exact updates started over lines not PARKED or with WANT (stays 0) */
-    /* coexist=on, the engine beside the lanes: updates the engine started in
-     * a stagger frame, mixed frames (lanes and LUT updates in one frame),
-     * runs a mixed frame ended (where none are made: the either/or path);
-     * (host builds) busy W pixels on a line not PARKED after a stagger
-     * frame's claims and place (I5, stays 0); pixels of a mixed frame driven
-     * by both the lanes and a LUT update (stays 0; host builds, and
-     * stagger=check at ctl 4) */
-    uint64_t stag_lut_claims, stag_mixed, stag_end_mixed, stag_busy_np, stag_mixed_both;
-    /* coexist=on: an exact update's waits for its lines (the engine's
-     * wait_lines, per schedule pass) by the reason: a line ARMED or
-     * EVICTING, a PARKED line with WANT, a line changed within the rest
-     * time while lanes run (young) */
+    uint64_t stag_joined;                   /* black/white partials that rode the lanes (they touched the lanes' lines) */
+    uint64_t stag_claim_lanes;              /* (host builds) I5 at the claim: updates started over lines not PARKED, exact ones with WANT (stays 0) */
+    /* the engine beside the lanes: updates it started in a stagger frame,
+     * mixed frames (lanes and LUT updates in one frame); (host builds) busy W
+     * pixels on a line not PARKED after a stagger frame's claims and place
+     * (I5, stays 0); pixels of a mixed frame driven by both the lanes and a
+     * LUT update (stays 0; host builds, and stagger=check at ctl 4) */
+    uint64_t stag_lut_claims, stag_mixed, stag_busy_np, stag_mixed_both;
+    /* an exact update's waits for its lines (the engine's wait_lines, per
+     * schedule pass) by the reason: a line ARMED or EVICTING, a PARKED line
+     * with WANT, a line changed within the rest time (young) */
     uint64_t stag_lw_lanes, stag_lw_want, stag_lw_young;
+    /* rests: passes that evicted lines, the lines, the lines taken over, the
+     * takeovers forced (no acks after the limit); their time with the
+     * looking (ms) */
+    uint64_t stag_rest_evicts, stag_rest_lines, stag_rest_taken, stag_rest_late;
+    double stag_rest_ms_sum, stag_rest_ms_max;
     /* stagger=check at ctl 4, mixed frames the GPU made: frames compared
      * whole against the CPU reference (the twin's words OR the engine's; each
      * mixed frame and the 3 stagger frames after one), of them differing;
@@ -92,21 +90,20 @@ typedef struct {
      * while every frame is); mixed frames into a scanout buffer whose last
      * frame was a direct one */
     uint64_t stag_mixed_chk, stag_mixed_bad, stag_mixed_hgpu, stag_mixed_href, stag_mixed_pdirect;
-    uint64_t stag_lane_arms, stag_lane_ack_frames, stag_lane_ack_late, stag_lane_dskip, stag_lane_finarmed, stag_lane_par;
-    /* ... run ends' evicts / takeovers on the pool, the evicts' time (ms) */
-    uint64_t stag_lane_xpar, stag_evicts;
+    /* target phases; frames from the evicts to their takeovers (summed);
+     * phases without a fresh arm; FIN words on armed lines (0); phases on the
+     * pool; rests' passes on the pool; dma-buf sync time (ms) */
+    uint64_t stag_lane_arms, stag_lane_ack_frames, stag_lane_dskip, stag_lane_finarmed, stag_lane_par, stag_lane_xpar;
     /* the target phase (lane_place): [0] one part on the drive thread, [1]
      * in parts on the pool: phases, lines placed (WANT lines PARKED or
-     * ARMED), time (ms, summed, max); the run start's phase alone (stag_enter:
-     * its held steps): phases, lines, parts, ms */
-    uint64_t stag_ph_n[2], stag_ph_lines[2], stag_ph_ent, stag_ph_ent_lines, stag_ph_ent_parts;
-    double stag_ph_ms[2], stag_ph_ms_max[2], stag_ph_ent_ms_sum, stag_ph_ent_ms_max;
-    double stag_lane_sync_ms_sum, stag_evict_ms_sum, stag_evict_ms_max;
+     * ARMED), time (ms, summed, max) */
+    uint64_t stag_ph_n[2], stag_ph_lines[2];
+    double stag_ph_ms[2], stag_ph_ms_max[2];
+    double stag_lane_sync_ms_sum;
     double stag_warm_ms_sum, stag_warm_ms_max;
-    double stag_enter_ms_sum, stag_enter_ms_max, stag_exit_ms_sum, stag_exit_ms_max, stag_ms_sum, stag_ms_max, stag_sub_ms_sum, stag_sub_ms_max,
-           stag_enter_cpu_ms_sum;
+    double stag_ms_sum, stag_ms_max, stag_sub_ms_sum, stag_sub_ms_max;
     /* the engine's (epd-engine.h) */
-    uint64_t merged, superseded, wait_order, wait_pixel, wait_slot, ink_around, wait_lines;
+    uint64_t merged, superseded, wait_order, wait_pixel, wait_slot, ink_around, wait_lines, lines_cut, owed_dup;
     int nrun_max, npend_max;
     /* the hand-off inbox (epd_stream_inbox): messages the drive
      * thread applied, the most in one drain, appends that waited for a slot
@@ -128,8 +125,8 @@ void epd_stream_set_content(epd_stream *s, const uint8_t *grey, int stride);
  * empty or no content plane is set */
 uint32_t epd_stream_submit(epd_stream *s, epd_rect r, int mode, int full);
 /* a pen piece (the pen thread's DU): epd_submit_ink's rules (ink first: it
- * waits behind no other update's rect, never folds with one); on a
- * stagger run's lines it joins the run as any black/white partial */
+ * waits behind no other update's rect, never folds with one); on
+ * the lanes' lines it rides them as any black/white partial */
 uint32_t epd_stream_submit_ink(epd_stream *s, epd_rect r, int mode, int full);
 /* ms until an update submitted over r now could start (what runs and waits
  * over r finishes; 0 = at once): glassine-epdd-desktop reads a motion run's next frame
@@ -141,23 +138,6 @@ int epd_stream_free_ms(epd_stream *s, epd_rect r);
  * content plane there, not read: a second content written over r now would
  * be the one it shows). glassine-epdd-desktop's grab waits on it (I10) */
 int epd_stream_unclaimed(epd_stream *s, epd_rect r);
-/* whether the pixels of r are busy: an update over r has not claimed, a LUT
- * update runs over r, or a stagger run's lanes hold lines under r (not every
- * line PARKED: from the run's first arm to its takeover). A second content
- * committed over r now would wait (I10). The policy's popup paint asks it
- * per rect (policy.area_busy) */
-int epd_stream_busy(epd_stream *s, epd_rect r);
-/* quiet(box) (design 4.3): every 16-px line under r PARKED with no WANT, no
- * pixel of r busy in W (a LUT update running there, payback too), and no line
- * under r changed for the rest time (stagger_linger: an arm, new lane
- * targets, a pen piece); an update over r not claimed yet counts as busy.
- * 1 = quiet: an exact update over r would claim at once. From the drive
- * thread's view without the stream lock (handoff=inbox): per 64-row band, so
- * it errs only toward "not quiet". Not used by the policy yet (it replaces
- * epd_stream_busy in step 5). epd_stream_quiet_exact (host builds): the same
- * per line and pixel, under the lock, without the unclaimed updates (tests) */
-int epd_stream_quiet(epd_stream *s, epd_rect r);
-int epd_stream_quiet_exact(epd_stream *s, epd_rect r);
 /* (host builds) how many 16-px lines of r are in each state (L's
  * EPD_LN_PARKED...; want: only those with WANT); zeros without the lanes */
 void epd_stream_line_counts(epd_stream *s, epd_rect r, int want, long n[4]);
@@ -225,7 +205,7 @@ int epd_stream_levels_lost(epd_stream *s);
 /* epd_stream_stag_check: stagger=check: see epd-drm.c */
 /* epd_stream_stag_direct: stagger_direct=: see epd-drm.c */
 /* epd_stream_stag_warm: stagger_warm=on|off: see epd-drm.c (stag_warm) */
-/* epd_stream_stag_entry: stagger_entry=first|engine: see epd-drm.c (stag_take) */
+/* epd_stream_stag_rest: stagger_rest=: see epd-drm.c */
 /* epd_stream_stag_stripe: stagger_stripe= */
 /* epd_stream_stag_blocks: stagger_stripe=blocks */
 /* epd_stream_stag_cellw, epd_stream_stag_cellh: stagger_stripe=cells[W[xH]] */
@@ -250,11 +230,10 @@ int epd_stream_levels_lost(epd_stream *s);
 extern void (*epd_stream_host_flip)(uint32_t fb, const uint32_t *words, int lines);
 extern void (*epd_stream_host_applied)(uint32_t id, int kind, epd_rect r);
 extern int epd_stream_host_slow_sched_us;
-/* coexist=on, who makes a frame with lanes and LUT updates (a mixed frame):
- * 0 (default) the GPU, as on the device; 1 the CPU reference: the lanes'
- * words of the GPU's frame (the stagger check holds them equal to the
- * twin's) OR the engine's (epd_render_rows); -1 nobody: a mixed frame ends
- * the run (the path of a GPU that makes none) */
+/* who makes a frame with lanes and LUT updates (a mixed frame): 0 (default)
+ * the GPU, as on the device; 1 the CPU reference: the lanes' words of the
+ * GPU's frame (the stagger check holds them equal to the twin's) OR the
+ * engine's (epd_render_rows); -1 nobody (as a GPU that makes none) */
 extern int epd_stream_host_mixed;
 #endif
 /* knobs; defaults = the old behaviour (see epd-drm.c) */

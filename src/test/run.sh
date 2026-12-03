@@ -63,8 +63,8 @@ if $CC -o "$V/x" "$V/x.c" $xlibs 2>/dev/null; then
         ../epd-motion.c ../epd-engine.c ../epd-comp.c ../epd-brush.c epd-stream-stub.c $xlibs -lm -lpthread 2>"$V/dw" ||
         { cat "$V/dw"; false; }
     $B/epdd-defer-test
-    # a popup right behind a run's end (its flash still running): the in-run paint, no grab
-    # waiting behind the flash, the greys at the quiet cleanup, nothing lost (virtual clock)
+    # a popup right behind a run's end (its flash still running): DU, grab and GC16 at its paint,
+    # only its own grab waiting behind the flash, nothing lost (virtual clock)
     $CC -O2 -Wall -o $B/epdd-popbusy-test epdd-popbusy-test.c ../epd-wl.c ../epd-ingest.c ../epd-policy.c \
         ../epd-motion.c ../epd-engine.c ../epd-comp.c ../epd-brush.c epd-stream-stub.c $xlibs -lm -lpthread \
         -Wl,--wrap=epd_wl_flush 2>"$V/pw" || { cat "$V/pw"; false; }
@@ -114,8 +114,6 @@ else
 fi
 c -o $B/epd-stagger-test ../epd-engine.c ../epd-stagger.c epd-stagger-test.c -lpthread
 $B/epd-stagger-test "$WBF" > "$V/stagger-cpu.log" && tail -1 "$V/stagger-cpu.log" || { tail -20 "$V/stagger-cpu.log"; false; }
-c -o $B/epd-handover-test ../epd-engine.c ../epd-stagger.c epd-handover-test.c
-$B/epd-handover-test "$WBF" > "$V/handover.log" && tail -1 "$V/handover.log" || { tail -20 "$V/handover.log"; false; }
 c -o $B/epd-line-test ../epd-engine.c ../epd-stagger.c epd-line-test.c
 $B/epd-line-test "$WBF" > "$V/line.log" && tail -1 "$V/line.log" || { tail -20 "$V/line.log"; false; }
 c -o $B/epd-jit-test epd-jit-test.c
@@ -263,26 +261,32 @@ if [ $r = 77 ] || grep -q 'stagger: no GPU drive frames (skipped)' "$sl"; then e
 elif ! grep -q 'stagger_ctl 4: bit planes' "$sl" && grep -q -e 'staggered steps not available (no lanes' -e 'no dma-buf for D/T' "$sl"; then
     echo "epd-stream stagger: skipped (no device configuration: $(grep -m1 -e 'staggered steps not available (no lanes' -e 'no dma-buf for D/T' "$sl"))"
 elif [ $r = 0 ] && grep -q 'stagger_ctl 4: bit planes' "$sl" && grep -q 'epd-stream host: stagger (lanes): ' "$sl" &&
-    grep -q 'epd-stream host: ok' "$sl"; then grep -e 'epd-stream host: stagger (' -e 'epd-stream host: coexist' "$sl"
+    grep -q 'epd-stream host: ok' "$sl"; then grep -e 'epd-stream host: stagger (' -e 'epd-stream host: beside' "$sl"
     # the direct path (handoff=lock): the submitter marks WANT, the upload places
     GLASSINE_CLAIM_STATE=packed STAG_CTL4=1 STAG_STRIPE=0 STAG_DIRECT=1 $B/epd-stream-stagger "$WBF" 1 stagger > "$V/stream-stagger-direct.log" 2>&1 &&
-        grep -q 'epd-stream host: ok' "$V/stream-stagger-direct.log" && grep -e 'epd-stream host: stagger (lanes' -e 'epd-stream host: coexist' "$V/stream-stagger-direct.log" | sed 's/^/direct: /' ||
+        grep -q 'epd-stream host: ok' "$V/stream-stagger-direct.log" && grep -e 'epd-stream host: stagger (lanes' -e 'epd-stream host: beside' "$V/stream-stagger-direct.log" | sed 's/^/direct: /' ||
         { tail -30 "$V/stream-stagger-direct.log"; echo "epd-stream stagger (direct): FAIL"; false; }
-    # drive_overlap on: its claim job writes D/T outside the window (I8 does not cover it); the
-    # job's guard (host builds) aborts if a part's rows hold a line the GPU owns (I3/I5)
+    # drive_overlap on: refused while the stagger is on (its claim job would write D/T outside the window)
     GLASSINE_DRIVE_OVERLAP=on GLASSINE_CLAIM_STATE=packed STAG_CTL4=1 STAG_STRIPE=0 $B/epd-stream-stagger "$WBF" 1 stagger > "$V/stream-stagger-ov.log" 2>&1 &&
         grep -q 'epd-stream host: ok' "$V/stream-stagger-ov.log" && grep 'epd-stream host: stagger (lanes' "$V/stream-stagger-ov.log" | sed 's/^/drive_overlap: /' ||
         { tail -30 "$V/stream-stagger-ov.log"; echo "epd-stream stagger (drive_overlap): FAIL"; false; }
 else tail -30 "$sl"; echo "epd-stream stagger: FAIL"; false; fi
-# coexist=on, the LUT engine beside the lanes (the same device configuration on the fake device;
-# mixed frames on the GPU, each compared whole with the CPU reference): a GC16 beside a scroll (in its
-# run, past its end), a clock tick every 85 frames, a GC16 whose lines arm before its claim, the
-# inversion case, no mixed frames (the either/or path), coexist=off, the tick on the CPU reference
+# the LUT engine beside the lanes (the same device configuration on the fake
+# device; mixed frames on the GPU, each compared whole with the CPU reference): a GC16 beside a scroll
+# (past its end), a clock tick every 85 frames, a GC16 whose lines arm before its claim, the
+# inversion case, no mixed frames, the tick on the CPU reference
 c -DEPD_HOST -DEPD_GPU -I/usr/include/libdrm -o $B/epd-coexist-test ../epd-drm.c ../epd-engine.c ../epd-gpu.c ../epd-stagger.c epd-coexist-test.c -lEGL -lpthread
 r=0; $B/epd-coexist-test "$WBF" > "$V/coexist.log" 2>&1 || r=$?
 if [ $r = 77 ]; then echo "epd-coexist: skipped ($(sed -n 's/^skip: //p' "$V/coexist.log" | head -1))"
 elif [ $r = 0 ] && grep -q 'stagger_ctl 4: bit planes' "$V/coexist.log"; then grep '^epd-coexist' "$V/coexist.log"
 elif [ $r = 0 ]; then echo "epd-coexist: skipped (no device configuration: stagger_ctl 4 did not run)"
 else grep -e '^epd-coexist' -e 'FAIL' "$V/coexist.log" | tail -30; echo "epd-coexist: FAIL"; false; fi
+# lines come to rest: on demand under a moving game (a card's GC16 claimed in time, no row work while
+# nothing waits), at idle (I7 after random motion), ink, a clock beside a still window, the crude panel
+c -DEPD_HOST -DEPD_GPU -I/usr/include/libdrm -o $B/epd-rest-test ../epd-drm.c ../epd-engine.c ../epd-gpu.c ../epd-stagger.c epd-rest-test.c -lEGL -lpthread
+r=0; $B/epd-rest-test "$WBF" > "$V/rest.log" 2>&1 || r=$?
+if [ $r = 77 ]; then echo "epd-rest: skipped ($(sed -n 's/^skip: //p' "$V/rest.log" | head -1))"
+elif [ $r = 0 ]; then grep '^epd-rest' "$V/rest.log"
+else grep '^epd-rest' "$V/rest.log" | tail -30; echo "epd-rest: FAIL"; false; fi
 c -o $B/epd-ingest-test ../epd-ingest.c epd-ingest-test.c -lEGL -lgbm -lm
 $B/epd-ingest-test || [ $? = 77 ]

@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright GlassineOS contributors */
-/* epd-coexist-test — the LUT engine beside the lanes (coexist=on, unified
- * step 5): the stream (epd-drm.c, -DEPD_HOST -DEPD_GPU) on the fake DRM
+/* epd-coexist-test — the LUT engine beside the lanes (unified steps 5
+ * and 6): the stream (epd-drm.c, -DEPD_HOST -DEPD_GPU) on the fake DRM
  * device with the device configuration (claim_state=packed, the lanes,
  * stagger_ctl 4, stagger=check) on the host GPU, every mixed frame (lanes and
  * LUT updates in one frame) made by the GPU as on the device: the drive's
  * words into WD, then the composed pass. Each one, and the 3 stagger frames
- * after one while the run lasts (one per scanout buffer), is read back whole and compared, every
+ * after one (one per scanout buffer), is read back whole and compared, every
  * word, with the CPU reference of a mixed frame (the lanes' twin's words OR
  * the engine's epd_render_rows), and both frames' hashes are chained.
  *
@@ -14,30 +14,29 @@
  *
  * Scenes, each from the idle panel (timed: an 85 Hz clock, cut steps 30 ms
  * apart; each says the case was reached):
- * (a) a GC16 on parked lines beside a scroll, inside the run's box (a card
- *     on the far side armed): it claims in a stagger frame, the run does
- *     not end, both finish; drained == the plane
- * (b) the same GC16 submitted in the quiet after the scroll: still running at
- *     the run's quiet end (the evict over the run's box, the engine handed
- *     back with it running); drained == the plane
+ * (a) a GC16 on parked lines beside a scroll, inside the armed lines' box (a
+ *     card on the far side armed): it claims in a stagger frame, both finish;
+ *     drained == the plane
+ * (b) the same GC16 submitted in the quiet after the scroll: still running
+ *     when the last line rests (the engine goes on alone with it);
+ *     drained == the plane
  * (c) a clock tick (a GC16) every 85 frames beside a scroll: every tick
- *     claims in the run, one run, none ended by an update
+ *     claims beside the lanes
  * (d) a GC16 whose lines are not quiet at its claim (ink just changed
- *     them) and arm before it claims (a card on them): it waits, claims
- *     after the run's end; nothing lost
+ *     them) and arm before it claims (a card on them): it waits, and
+ *     claims when its lines have rested; nothing lost
  * (e) without mixed frames (epd_stream_host_mixed -1: the path of a GPU that
- *     makes none): the GC16 beside a scroll ends the run (once: "mixed
- *     frame: ending the run")
- * (f) coexist=off: the GC16 beside a scroll ends the run, as before
- * (g) the inversion case: a GC16 that inverts content the lanes drove (a run
- *     of cut steps over it, its lines taken over at that run's end: their
- *     levels came from the lanes' D), mid-scroll in a later run: it claims
+ *     makes none): the GC16 beside a scroll has the lanes rest first, no
+ *     engine update starts while a line is loaded; nothing lost
+ * (g) the inversion case: a GC16 that inverts content the lanes drove (cut
+ *     steps over it, its lines taken over at rest: their levels came from
+ *     the lanes' D), mid-scroll later: it claims
  *     beside the lanes, mixed frames, drained == the plane
  * (i) the daemon's mixtick (a full GC16 every 85 frames) on the device's
  *     geometry, the strip right of a long scroll's page: every tick claims
- *     in the run, no wait for lines; the page reaching the strip's lines:
- *     the ticks wait, every wait counted by its reason (armed, wanted,
- *     changed lately)
+ *     beside the lanes, no wait for lines; the page reaching the strip's left
+ *     line: every tick claims its columns right of it (the edge rule), the
+ *     rest waits
  * (h) (c) again with the mixed frames on the CPU reference
  *     (epd_stream_host_mixed 1: the GPU's lanes OR the engine's words on the
  *     CPU), the path the GPU's frames are held to
@@ -164,7 +163,7 @@ static void beside(epd_stream *s, int end)
     epd_stream_stats(s, &s0);
     scroll(s, 3);
     dither(FAR, end);                       /* (a card on the far side: the run's box spans MID) */
-    epd_stream_submit(s, FAR, EPD_DU, 0);
+    epd_stream_submit(s, FAR, EPD_MODE_A2LEN(EPD_A2, 3), 0);
     long fa = armed_within(s, FAR, 200);
     scroll(s, 3);
     if (end) usleep(150000);                /* (the run's quiet end ~28 frames after the last step: the GC16 starts ~13 before it) */
@@ -175,13 +174,13 @@ static void beside(epd_stream *s, int end)
     epd_stream_stats(s, &sm);               /* (b: the GC16 claimed, the run not ended yet) */
     settle(s);
     epd_stream_stats(s, &s1);
-    fprintf(stderr, "epd-coexist: %s: far card lines armed %ld; runs %llu (ended quiet %llu, by an update %llu); LUT claims in stagger "
+    fprintf(stderr, "epd-coexist: %s: far card lines armed %ld; first arms %llu (all parked %llu); LUT claims in stagger "
             "frames %llu, mixed frames %llu (%llu by 60 ms after the GC16), exact waited for lines %llu; check %llu frames (%llu bad); %ld not the plane's\n",
-            sc, fa, D(stag_entries), D(stag_end_quiet), D(stag_end_other), D(stag_lut_claims), D(stag_mixed),
+            sc, fa, D(stag_entries), D(stag_exits), D(stag_lut_claims), D(stag_mixed),
             (unsigned long long)(sm.stag_mixed - s0.stag_mixed), D(wait_lines), D(stag_chk_frames), D(stag_chk_frames_bad), not_plane(s));
     CHECK(fa > 0, "%s: the far card's lines did not arm (case not reached)", sc);
-    CHECK(s1.stag_entries == s0.stag_entries + 1 && s1.stag_end_quiet == s0.stag_end_quiet + 1 && s1.stag_end_other == s0.stag_end_other,
-          "%s: runs %llu, ended quiet %llu, by an update %llu (1, 1, 0)", sc, D(stag_entries), D(stag_end_quiet), D(stag_end_other));
+    CHECK(s1.stag_entries == s0.stag_entries + 1 && s1.stag_exits == s0.stag_exits + 1, "%s: first arms %llu, all parked %llu (1, 1)",
+          sc, D(stag_entries), D(stag_exits));
     CHECK(s1.stag_lut_claims >= s0.stag_lut_claims + 1 && sm.stag_mixed > s0.stag_mixed, "%s: the GC16 did not claim in the run (claims %llu, mixed %llu)",
           sc, D(stag_lut_claims), D(stag_mixed));
     if (!end) CHECK(s1.stag_mixed - s0.stag_mixed >= 20, "%s: %llu mixed frames (the GC16's 28 in the run)", sc, D(stag_mixed));
@@ -211,12 +210,11 @@ static void ticks(epd_stream *s)
     scroll(s, 3);
     settle(s);
     epd_stream_stats(s, &s1);
-    fprintf(stderr, "epd-coexist: %s: %d ticks; runs %llu (ended quiet %llu, by an update %llu); LUT claims in stagger frames %llu, mixed frames %llu; "
-            "check %llu frames (%llu bad); %ld not the plane's\n", sc, nt, D(stag_entries), D(stag_end_quiet), D(stag_end_other),
+    fprintf(stderr, "epd-coexist: %s: %d ticks; first arms %llu (all parked %llu); LUT claims in stagger frames %llu, mixed frames %llu; "
+            "check %llu frames (%llu bad); %ld not the plane's\n", sc, nt, D(stag_entries), D(stag_exits),
             D(stag_lut_claims), D(stag_mixed), D(stag_chk_frames), D(stag_chk_frames_bad), not_plane(s));
     CHECK(nt == 5, "%s: %d ticks (5)", sc, nt);
-    CHECK(s1.stag_entries == s0.stag_entries + 1 && s1.stag_end_other == s0.stag_end_other, "%s: runs %llu, ended by an update %llu (1, 0)",
-          sc, D(stag_entries), D(stag_end_other));
+    CHECK(s1.stag_entries == s0.stag_entries + 1, "%s: first arms %llu (1)", sc, D(stag_entries));
     CHECK(s1.stag_lut_claims - s0.stag_lut_claims >= (uint64_t)nt, "%s: %llu claims in the run (every tick: %d)", sc, D(stag_lut_claims), nt);
     CHECK(s1.stag_mixed - s0.stag_mixed >= 20ull * (unsigned)nt, "%s: %llu mixed frames (each tick's GC16)", sc, D(stag_mixed));
     common(sc, s, &s0, &s1);
@@ -227,8 +225,8 @@ static void rearm(epd_stream *s)
 {
     const char *sc = "(d) lines not quiet, armed before the claim";
     epd_rect p = { 1408, 1000, 224, 48 }, c = { 1424, 1008, 192, 32 };
-    int lg = epd_stream_stag_linger;
-    epd_stream_stag_linger = 1000;          /* (the rest time: 22 ticks of 4 frames, so the ink's lines stay young here) */
+    int lg = epd_stream_stag_rest;
+    epd_stream_stag_rest = 1000;          /* (the rest time: 22 ticks of 4 frames, so the ink's lines stay young here) */
     settle(s);
     hfill(p, 0);                            /* (ink outside a run: its lines' age 0) */
     epd_stream_submit_ink(s, p, EPD_A2_OR_DU, 0);
@@ -241,23 +239,22 @@ static void rearm(epd_stream *s)
     usleep(40000);
     epd_stream_stats(s, &sw);               /* (waiting: not quiet) */
     dither(c, 1);
-    epd_stream_submit(s, c, EPD_DU, 0);    /* (black/white on its lines: they arm) */
+    epd_stream_submit(s, c, EPD_MODE_A2LEN(EPD_A2, 3), 0);   /* (a step on its lines: they arm) */
     long ca = armed_within(s, c, 200);
     scroll(s, 10);
     epd_stream_stats(s, &sa);               /* (still waiting: armed lines wait for the run's end) */
     settle(s);
     epd_stream_stats(s, &s1);
-    epd_stream_stag_linger = lg;
+    epd_stream_stag_rest = lg;
     fprintf(stderr, "epd-coexist: %s: waited for lines %llu (by 40 ms %llu), card lines armed %ld; LUT claims in stagger frames %llu "
-            "(%llu by the run's last steps); runs %llu (ended by an update %llu); check %llu frames (%llu bad); %ld not the plane's\n", sc,
+            "(%llu by the run's last steps); first arms %llu; check %llu frames (%llu bad); %ld not the plane's\n", sc,
             D(wait_lines), (unsigned long long)(sw.wait_lines - s0.wait_lines), ca, D(stag_lut_claims),
-            (unsigned long long)(sa.stag_lut_claims - s0.stag_lut_claims), D(stag_entries), D(stag_end_other), D(stag_chk_frames),
+            (unsigned long long)(sa.stag_lut_claims - s0.stag_lut_claims), D(stag_entries), D(stag_chk_frames),
             D(stag_chk_frames_bad), not_plane(s));
     CHECK(sw.wait_lines > s0.wait_lines && sw.stag_lut_claims == s0.stag_lut_claims, "%s: the GC16 did not wait for its young lines (case not reached)", sc);
     CHECK(ca > 0, "%s: the card's lines did not arm", sc);
-    CHECK(s1.stag_lut_claims == s0.stag_lut_claims, "%s: %llu claims in stagger frames (the GC16 claims after the run)", sc, D(stag_lut_claims));
-    CHECK(s1.stag_entries == s0.stag_entries + 1 && s1.stag_end_other == s0.stag_end_other, "%s: runs %llu, ended by an update %llu (1, 0)",
-          sc, D(stag_entries), D(stag_end_other));
+    CHECK(sa.stag_lut_claims == s0.stag_lut_claims, "%s: the GC16 claimed before its lines rested", sc);
+    CHECK(s1.stag_entries == s0.stag_entries + 1, "%s: first arms %llu (1)", sc, D(stag_entries));
     common(sc, s, &s0, &s1);
 }
 
@@ -287,24 +284,22 @@ static void inversion(epd_stream *s)
     scroll(s, 40);                          /* (~1.2 s: its lines rest, it claims and finishes beside the lanes) */
     settle(s);
     epd_stream_stats(s, &s1);
-    fprintf(stderr, "epd-coexist: %s: %ld not the plane's before; runs %llu (ended by an update %llu); LUT claims in stagger frames %llu, "
+    fprintf(stderr, "epd-coexist: %s: %ld not the plane's before; first arms %llu; LUT claims in stagger frames %llu, "
             "mixed frames %llu, exact waited for lines %llu; check %llu frames (%llu bad); %ld not the plane's\n", sc, inv0, D(stag_entries),
-            D(stag_end_other), D(stag_lut_claims), D(stag_mixed), D(wait_lines), D(stag_chk_frames), D(stag_chk_frames_bad), not_plane(s));
+            D(stag_lut_claims), D(stag_mixed), D(wait_lines), D(stag_chk_frames), D(stag_chk_frames_bad), not_plane(s));
     CHECK(inv0 == 0, "%s: %ld pixels not the plane's after the lanes' run", sc, inv0);
-    CHECK(s1.stag_entries == s0.stag_entries + 1 && s1.stag_end_other == s0.stag_end_other, "%s: runs %llu, ended by an update %llu (1, 0)",
-          sc, D(stag_entries), D(stag_end_other));
+    CHECK(s1.stag_entries == s0.stag_entries + 1, "%s: first arms %llu (1)", sc, D(stag_entries));
     CHECK(s1.stag_lut_claims > s0.stag_lut_claims && s1.stag_mixed - s0.stag_mixed >= 20, "%s: claims %llu, mixed frames %llu (the GC16 in the run: case not reached)",
           sc, D(stag_lut_claims), D(stag_mixed));
     common(sc, s, &s0, &s1);
 }
 
-/* (e), (f): the run ends for the GC16 */
-static void ends(epd_stream *s, int coexist)
+/* (e) */
+static void nomixed(epd_stream *s)
 {
-    const char *sc = coexist ? "(e) no mixed frames" : "(f) coexist=off";
-    int hm = epd_stream_host_mixed, co = epd_stream_coexist;
+    const char *sc = "(e) no mixed frames";
+    int hm = epd_stream_host_mixed;
     epd_stream_host_mixed = -1;
-    epd_stream_coexist = coexist;
     settle(s);
     epd_stats s0, s1;
     epd_stream_stats(s, &s0);
@@ -314,16 +309,14 @@ static void ends(epd_stream *s, int coexist)
     scroll(s, 4);
     settle(s);
     epd_stream_stats(s, &s1);
-    fprintf(stderr, "epd-coexist: %s: runs %llu (ended by an update %llu, by a mixed frame %llu); LUT claims in stagger frames %llu, "
-            "mixed frames %llu; check %llu frames (%llu bad); %ld not the plane's\n", sc, D(stag_entries), D(stag_end_other), D(stag_end_mixed),
+    fprintf(stderr, "epd-coexist: %s: first arms %llu (all parked %llu); LUT claims in stagger frames %llu, mixed frames %llu; "
+            "check %llu frames (%llu bad); %ld not the plane's\n", sc, D(stag_entries), D(stag_exits),
             D(stag_lut_claims), D(stag_mixed), D(stag_chk_frames), D(stag_chk_frames_bad), not_plane(s));
-    CHECK(s1.stag_end_other >= s0.stag_end_other + 1 && s1.stag_end_mixed - s0.stag_end_mixed == (coexist ? s1.stag_end_other - s0.stag_end_other : 0),
-          "%s: ended by an update %llu, by a mixed frame %llu", sc, D(stag_end_other), D(stag_end_mixed));
+    CHECK(s1.stag_exits - s0.stag_exits == 2, "%s: all lines parked %llu times (2: for the GC16, at the end)", sc, D(stag_exits));
     CHECK(s1.stag_lut_claims == s0.stag_lut_claims && s1.stag_mixed == s0.stag_mixed, "%s: claims %llu, mixed frames %llu in stagger frames (0, 0)",
           sc, D(stag_lut_claims), D(stag_mixed));
     common(sc, s, &s0, &s1);
     epd_stream_host_mixed = hm;
-    epd_stream_coexist = co;
 }
 
 static void dstep(epd_stream *s, epd_rect pg, int i)
@@ -361,17 +354,17 @@ static void devtick(epd_stream *s, int over)
     settle(s);
     epd_stream_stats(s, &s1);
     unsigned long long lw = D(stag_lw_lanes) + D(stag_lw_want) + D(stag_lw_young);
-    fprintf(stderr, "epd-coexist: %s: %d ticks; runs %llu (ended quiet %llu, by an update %llu); LUT claims in stagger frames %llu, mixed frames %llu; "
-            "waits for lines %llu (armed %llu, wanted %llu, changed lately %llu)\n", sc, nt, D(stag_entries), D(stag_end_quiet), D(stag_end_other),
+    fprintf(stderr, "epd-coexist: %s: %d ticks; first arms %llu (all parked %llu); LUT claims in stagger frames %llu, mixed frames %llu; "
+            "waits for lines %llu (armed %llu, wanted %llu, changed lately %llu)\n", sc, nt, D(stag_entries), D(stag_exits),
             D(stag_lut_claims), D(stag_mixed), D(wait_lines), D(stag_lw_lanes), D(stag_lw_want), D(stag_lw_young));
     CHECK(nt == 5, "%s: %d ticks (5)", sc, nt);
-    CHECK(s1.stag_end_other == s0.stag_end_other, "%s: %llu runs ended by an update", sc, D(stag_end_other));
     CHECK(lw == D(wait_lines), "%s: waits by reason %llu, the engine's %llu", sc, lw, D(wait_lines));
     if (!over)
         CHECK(D(stag_lut_claims) >= (unsigned long long)nt && D(stag_mixed) >= 20ull * (unsigned)nt && lw == 0,
               "%s: %llu claims in the run (every tick: %d), %llu mixed frames, %llu waits for lines (0)", sc, D(stag_lut_claims), nt, D(stag_mixed), lw);
     else
-        CHECK(D(stag_lw_lanes) + D(stag_lw_young) > 0, "%s: no waits for armed or changed lines", sc);
+        CHECK(D(stag_lut_claims) >= (unsigned long long)nt && D(lines_cut) >= (unsigned long long)nt, "%s: %llu claims, %llu cut at their edge (every tick: %d)",
+              sc, D(stag_lut_claims), D(lines_cut), nt);
     common(sc, s, &s0, &s1);
 }
 
@@ -389,7 +382,6 @@ int main(int argc, char **argv)
     epd_stream_stag_payrule = 1;
     epd_stream_stag_cap = 3;
     epd_stream_stag_stripe = 0;
-    epd_stream_coexist = 1;
     epd_stream_host_mixed = 0;
     memset(grey, 0xff, sizeof grey);
     epd_stream *s = epd_stream_open(argv[1], 24, 1);
@@ -418,8 +410,7 @@ int main(int argc, char **argv)
     inversion(s);
     devtick(s, 0);
     devtick(s, 1);
-    ends(s, 1);
-    ends(s, 0);
+    nomixed(s);
     epd_stats st;
     epd_stream_stats(s, &st);
     CHECK(st.stag_mixed_pdirect > 0, "no mixed frame into a buffer after a direct frame (the emit box rule's case not reached)");
