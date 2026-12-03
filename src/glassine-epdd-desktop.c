@@ -284,6 +284,13 @@
  * places N lines or more (16-px lines with WANT, fresh arms and
  * new targets; default 2048; 0 = one part always; live). The
  * "stagger phases" stats line gives each side's ns per line
+ * lane_early=off|win|flight the next frame's target phase on lines the lanes
+ * hold already, as a job on the worker pool beside this frame's GPU work
+ * (stagger_ctl 4, handoff=inbox): win = after the frame's fence, across the
+ * flip wait; flight = also during the flight of a frame that packs nothing.
+ * It starts only if it ends before the next frame's submit deadline, else the
+ * update is held one frame (never twice). Default off; live. The "stagger
+ * early" stats line counts the jobs per slot, the held updates and the late joins
  * update_job=pool|main a burst's scan, commit and the levels of its big sends
  * (>= 0.25 Mpx) in parts on a pool, the main thread taking
  * parts too and waiting (default pool; main =
@@ -5559,6 +5566,16 @@ int main(int argc, char **argv)
                             (unsigned long long)es.stag_ph_n[1], (unsigned long long)es.stag_ph_lines[1], es.stag_ph_n[1] ? es.stag_ph_ms[1] / es.stag_ph_n[1] : 0, es.stag_ph_ms_max[1],
                             es.stag_ph_lines[1] ? es.stag_ph_ms[1] * 1e6 / es.stag_ph_lines[1] : 0,
                             __atomic_load_n(&epd_stream_lane_par_lines, __ATOMIC_RELAXED));
+                if (es.stag_early_n[0] + es.stag_early_n[1] + es.stag_early_defer)
+                    fprintf(stderr, "glassine-epdd-desktop: stagger early: after the fence %llu jobs (%llu lines, avg %.3f max %.2f ms), "
+                            "in a frame's flight %llu (%llu lines, avg %.3f max %.2f ms); held one frame %llu, joined late %llu (waited %.2f ms in all); "
+                            "lane_early=%d\n",
+                            (unsigned long long)es.stag_early_n[0], (unsigned long long)es.stag_early_lines[0],
+                            es.stag_early_n[0] ? es.stag_early_ms[0] / es.stag_early_n[0] : 0, es.stag_early_ms_max[0],
+                            (unsigned long long)es.stag_early_n[1], (unsigned long long)es.stag_early_lines[1],
+                            es.stag_early_n[1] ? es.stag_early_ms[1] / es.stag_early_n[1] : 0, es.stag_early_ms_max[1],
+                            (unsigned long long)es.stag_early_defer, (unsigned long long)es.stag_early_late, es.stag_early_wait_ms,
+                            __atomic_load_n(&epd_stream_lane_early, __ATOMIC_RELAXED));
                 if (es.stag_rest_evicts)
                     fprintf(stderr, "glassine-epdd-desktop: stagger rests: %llu evicts (%llu lines), %llu lines taken over (%.1f frames after an evict on avg), "
                             "%llu takeovers forced, their row work %.1f ms in all, max %.2f ms, %llu row passes on the pool\n",

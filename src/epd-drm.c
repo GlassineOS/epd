@@ -124,7 +124,15 @@
  * dma-buf EGLImage) or go through its framebuffer like the engine's frames.
  * the suspect for the stagger's model != panel (the two views
  * alias one buffer behind Mesa's back: one view's caches can hold stale lines) */
-#define STG_CHECK_EVERY 4
+#define STG_CHECK_EVERY 4       /* (GLASSINE_STAG_CHECK_EVERY=1: every frame, the early-intake gate and test) */
+#ifdef EPD_GPU
+static unsigned stg_check_every(void)
+{
+    static unsigned v;
+    if (!v) { const char *e = getenv("GLASSINE_STAG_CHECK_EVERY"); v = e && atoi(e) > 0 ? (unsigned)atoi(e) : STG_CHECK_EVERY; }
+    return v;
+}
+#endif
 #define STG_CHECK_LOG 12
 /* and every STG_SELF_EVERY-th frame (a compared one) the self-consistency:
  * the GPU's whole state read back before the frame, the CPU reference steps
@@ -392,6 +400,27 @@ struct epd_stream {
         uint32_t *mw;
         int cmix, mtail;
     } stg;
+    /* lane_early (see "the early target phase" below): the next frame's target
+     * phase on ARMED lines, a job on the pool beside this frame's GPU work */
+    struct {
+        int out;                /* a job is out: 0 no, 1 slot A (after the fence), 2 slot B (during a frame's flight) */
+        int tail;               /* waited for, its results not merged yet (the slot it ran in, as out) */
+        int n;                  /* its parts (<= NREND) */
+        epd_rect pr;            /* the box it runs over */
+        const uint8_t *g;       /* the content plane, as at its start */
+        int gs, chk, brk;
+        long lines;             /* the lines it was to place */
+        long long t0ns;
+        long long endns;        /* the last part's end (atomic) */
+        double nsl;             /* wall ns a line, as measured (EMA) */
+        double deadline;        /* the next frame's submit deadline (0: no early job in this frame) */
+        int slotb;              /* slot B may start in this frame's flight */
+        int hold_next, hold_now, held_n, deferred;   /* content held back one frame (never twice) */
+        int b4;                 /* the last stagger frame was a ctl 4 frame */
+        int late;
+        double join_ms, jw_frame;   /* the wait for jobs (stats; this frame's, for the JIT) */
+        epd_ln_part p[NREND];
+    } early;
 #endif
 };
 
@@ -532,11 +561,11 @@ static uint32_t apply_msg(epd_stream *s, struct inmsg *m);
 enum { DT_STAG, DT_ENG, DT_PEN, DT_HEAL, DT_CPU, DT_RAW, DT_IDLE, DT_MIX, DT_N };
 static const char *const dt_name[DT_N] = { "stagger", "engine", "pen", "heal", "cpu", "raw", "idle", "mixed" };
 enum { DF_INBOX, DF_MSGS, DF_JIT, DF_LEAD, DF_SCHED, DF_PIX, DF_SER, DF_BLOCK, DF_CLAIMS, DF_CKPX, DF_PUBLISH, DF_UPLOAD,
-       DF_PACK, DF_SUBMIT, DF_FENCE, DF_CPUR, DF_ADV, DF_FIN, DF_FKPX, DF_FLIPW, DF_FLIP, DF_SLACK, DF_LAG, DF_TOTAL,
+       DF_PACK, DF_SUBMIT, DF_FENCE, DF_CPUR, DF_ADV, DF_FIN, DF_FKPX, DF_FLIPW, DF_FLIP, DF_SLACK, DF_LAG, DF_EARLY, DF_EWAIT, DF_TOTAL,
        DF_WAIT, DF_N };
 static const char *const df_name[DF_N] = { "inbox", "msgs", "jit", "lead", "sched", "pix", "ser", "blocked", "claims", "ckpx",
                                            "publish", "upload", "pack", "submit", "fence", "cpur", "adv", "fin", "fkpx",
-                                           "flipw", "flip", "slack", "lag", "total", "wait" };
+                                           "flipw", "flip", "slack", "lag", "early", "ewait", "total", "wait" };
 enum { UT_ENG, UT_STAG, UT_N };
 static const char *const ut_name[UT_N] = { "upd-engine", "upd-stagger" };
 enum { UF_ARR_FENCE, UF_FENCE_ING, UF_ING_SCAN, UF_SCAN_COMMIT, UF_COMMIT_APP, UF_APP_DRAIN, UF_DRAIN_SCHED, UF_SCHED_FLIP,
@@ -2209,10 +2238,14 @@ static int gpu_reset_seen(epd_stream *s)
  * (epd_stream_levels_lost) */
 static void stag_lost(epd_stream *s);
 static int lane_on(const epd_stream *s);
+static void early_finish(epd_stream *s, int lost);
+static void early_wait(epd_stream *s);
+static void early_slot_b(epd_stream *s);
 static void gpu_reset(epd_stream *s)
 {
     epd_engine *e = &s->e;
     epd_job_join(e);                /* (before the state is replaced) */
+    early_finish(s, 1);             /* (an early target job too) */
     s->st.gpu_resets++;
     if (lane_on(s)) stag_lost(s);
     /* (the GPU context survives a recover, so the stagger comes back: before,
@@ -3135,6 +3168,7 @@ static void stag_lost(epd_stream *s)
 {
     epd_engine *e = &s->e;
     pk_quiet(s);
+    early_finish(s, 1);                 /* (an early target job: joined, its counters in, no notes to the GPU) */
     {                                   /* (per line: the armed ones' targets as reached; no request left in T, every lane the CPU's, no WANT; H re-parked at the next entry) */
         epd_pk *k = e->pk;
         epd_dmabuf_sync(k->tfd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE, 0, 0);
@@ -3230,12 +3264,17 @@ static int stag_frame(epd_stream *s, int nb)
     double tsub = now();
     acc(&s->st.stag_sub_ms_sum, &s->st.stag_sub_ms_max, (tsub - t0) * 1e3);
     PADD(s, DF_SUBMIT, (tsub - t0) * 1e3);
+    s->early.b4 = epd_gpu_stag_packed(s->gpu) >= 0;
+    if (s->early.slotb && !mix) early_slot_b(s);    /* (slot B: a job beside this frame, if it packs nothing) */
+    if (s->early.out && s->early.brk) early_wait(s);    /* (the negative control: written before the GPU can read) */
     if (epd_stream_gpu_hang_test && (epd_stream_gpu_hang_test = 0, epd_gpu_finish(s->gpu, 0))) {
+        early_wait(s);
         gpu_abandon(s, "a test in staggered steps: gpu_hang_test");
         return -1;
     }
     int fin = epd_gpu_finish(s->gpu, GPU_HUNG_MS);
     PADD(s, DF_FENCE, (now() - tsub) * 1e3);
+    early_wait(s);                      /* (its fence passed or not: the job is joined before anything else looks at T and L) */
     if (fin) {
         gpu_abandon(s, "a staggered frame not done after " STR_MS(GPU_HUNG_MS));
         return -1;
@@ -3250,7 +3289,7 @@ static int stag_frame(epd_stream *s, int nb)
     double ms = (now() - t0) * 1e3;
     /* (C.f: this frame's + 1; a mixed frame: every one, its lanes' words are
      * the reference's; and the NBUF after one: each buffer's next frame) */
-    if (s->stg.cok && (s->stg.C.f % STG_CHECK_EVERY == 0 || s->stg.xread || s->e.nrun || s->stg.mtail)) {
+    if (s->stg.cok && (s->stg.C.f % stg_check_every() == 0 || s->stg.xread || s->e.nrun || s->stg.mtail)) {
         scan_read(s, nb, s->stg.gw);
         s->stg.cread = 1;
         if ((mix || s->stg.mtail) && s->stg.c4 && s->stg.mw) stag_mixed_check(s, mix);
@@ -3367,6 +3406,15 @@ static int inbox_pending(const epd_stream *s)
 {
     return __atomic_load_n(&s->icount, __ATOMIC_SEQ_CST);
 }
+/* the drive thread's sleep check: messages held back one frame (lane_early) do not wake it */
+static int inbox_pending_drv(const epd_stream *s)
+{
+    int c = __atomic_load_n(&s->icount, __ATOMIC_SEQ_CST);
+#ifdef EPD_GPU
+    if (s->early.hold_now && c <= s->early.held_n) return 0;
+#endif
+    return c;
+}
 
 /* the engine's view published (under mu, the drive thread) */
 static void view_publish(epd_stream *s)
@@ -3482,7 +3530,7 @@ static void wake_drive(epd_stream *s)
 static void drive_wait(epd_stream *s, const struct timespec *ts)
 {
     __atomic_store_n(&s->asleep, 1, __ATOMIC_SEQ_CST);
-    if (!inbox_pending(s) && !__atomic_load_n(&s->bdone, __ATOMIC_SEQ_CST)) {   /* (a job done: apply it first) */
+    if (!inbox_pending_drv(s) && !__atomic_load_n(&s->bdone, __ATOMIC_SEQ_CST)) {   /* (a job done: apply it first) */
         if (ts) pthread_cond_timedwait(&s->wake, &s->mu, ts);
         else pthread_cond_wait(&s->wake, &s->mu);
     }
@@ -3559,6 +3607,9 @@ static uint32_t apply_msg(epd_stream *s, struct inmsg *m)
  * epd_stream_free_ms (which reads the ring first, then the view) always sees
  * a submit in one of the two: the first run of the host test caught it in
  * neither (taken out of the ring, not yet applied: free_ms 0) */
+#ifdef EPD_GPU
+static int early_peek(epd_stream *s, epd_rect *u, int *all);
+#endif
 static void inbox_drain_(epd_stream *s);
 static void inbox_drain(epd_stream *s)
 {
@@ -3570,8 +3621,17 @@ static void inbox_drain(epd_stream *s)
 static void inbox_drain_(epd_stream *s)
 {
     static struct inmsg m[INBOX_N];     /* (the drive thread only; ~26 KB, not on a musl thread's 128 KB stack) */
+    int held = 0;
+#ifdef EPD_GPU
+    if (s->early.hold_now) {            /* (lane_early: content held back one frame, while all that is in the ring is such content) */
+        epd_rect u;
+        int all, k = early_peek(s, &u, &all);
+        if (all && k > 0 && !s->early.out) { held = 1; s->early.held_n = k; }
+        else s->early.hold_now = 0;
+    }
+#endif
     pthread_mutex_lock(&s->imu);
-    int n = s->icount;
+    int n = held ? 0 : s->icount;
     for (int i = 0; i < n; i++) m[i] = s->in[(s->ihead + i) % INBOX_N];
     pthread_mutex_unlock(&s->imu);
     for (int i = 0; i < n; i++) apply_msg(s, &m[i]);
@@ -3580,6 +3640,9 @@ static void inbox_drain_(epd_stream *s)
 #endif
     view_publish(s);
     if (!n) return;
+#ifdef EPD_GPU
+    s->early.deferred = 0;              /* (everything in the ring taken, in the window) */
+#endif
     pthread_mutex_lock(&s->imu);
     s->ihead = (s->ihead + n) % INBOX_N;
     __atomic_store_n(&s->icount, s->icount - n, __ATOMIC_SEQ_CST);
@@ -3596,6 +3659,233 @@ static void inbox_drain_(epd_stream *s)
      * wait for the inbox to empty, look again */
     if (!s->busy) pthread_cond_broadcast(&s->idle);
 }
+
+#ifdef EPD_GPU
+/* ---- the early target phase (lane_early) ----------------------------------
+ * The next frame's target phase for the lines that are ARMED already: it writes
+ * T and L only, and T is read by the GPU in one pass of a frame, the pack, and
+ * only when something was noted for it. So that part of the phase may run
+ * beside the GPU, as an async job on the pool, in two places (design: "early
+ * handover"; the sync rules stay §2.4 with one exception, I8: the job may write
+ * T on ARMED lines while a frame in flight reads no T):
+ *   slot A  after a frame's fence, while the drive thread waits for the flip
+ *           of the frame before it and flips (no frame in flight at all),
+ *   slot B  during the flight of a frame whose ctl 4 pass dispatched no pack.
+ * The job takes the inbox's leading submits (a motion step or a partial over
+ * lines the lanes hold; never a pen piece, never another message), places only
+ * the ARMED lines of their box (epd_line_place_early: no D, no W, no PARKED
+ * line, no takeover), and is joined before anything else looks at T or L:
+ * at the loop top (A), after the fence (B). Everything else of the phase (fresh
+ * arms, the takeovers, the pen) stays in the window, as before.
+ * The start rule: only when the job's predicted end (its lines x the measured
+ * wall ns a line) is before the next frame's submit deadline. If not, the
+ * content stays in the inbox for one frame (hold: the next frame goes out on
+ * time without it, and takes it in its slot B or its window), never twice.
+ * Not with lane_early off, with handoff=lock, at ctl 3, beside an evict, in a
+ * mixed frame, with the pool busy or a claim job out, or with fewer lines than
+ * lane_par_lines. A GPU loss or reset, and the end of the stream, join the job. */
+static int early_break(void)
+{
+    static int v = -1;
+    if (v < 0) v = getenv("GLASSINE_EARLY_BREAK") && atoi(getenv("GLASSINE_EARLY_BREAK")) > 0;
+    return v;
+}
+
+static void early_part(void *arg, int i)
+{
+    epd_stream *s = arg;
+    int y0, y1;
+    epd_line_part_rows(s->early.pr, i, s->early.n, &y0, &y1);
+    epd_ln_part *q = &s->early.p[i];
+    if (y1 > y0) ln_sync(s->e.pk->tfd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE, ((epd_rect){ 0, y0, EPD_W, y1 - y0 }), EPD_PK_S);
+    epd_line_place_early(&s->e, &s->stg.L, s->early.g, s->early.gs, s->early.pr, y0, y1, s->early.chk, q);
+    lane_part_sync(s, q, s->early.pr);
+    long long t = now_ns(), o = __atomic_load_n(&s->early.endns, __ATOMIC_RELAXED);
+    while (t > o && !__atomic_compare_exchange_n(&s->early.endns, &o, t, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
+/* a message the job may take: a submit that is no pen piece and joins the lanes */
+static int early_qual(const epd_stream *s, const struct inmsg *m)
+{
+    return m->kind == IN_SUBMIT && !m->ink && lane_class(s, m->mode, m->full, m->r);
+}
+
+/* the inbox's leading messages the job may take: how many, the union of their
+ * rects (padded), and whether they are the whole ring (under mu) */
+static int early_peek(epd_stream *s, epd_rect *u, int *all)
+{
+    pthread_mutex_lock(&s->imu);
+    int n = s->icount, k = 0;
+    *u = (epd_rect){ 0, 0, 0, 0 };
+    for (; k < n; k++) {
+        const struct inmsg *m = &s->in[(s->ihead + k) % INBOX_N];
+        epd_rect q = m->r;
+        if (!early_qual(s, m) || !rect_clip(&q)) break;
+        rect_union(u, epd_stag_lane_pad(q));
+    }
+    pthread_mutex_unlock(&s->imu);
+    *all = k == n;
+    return k;
+}
+
+/* the first n messages of the ring applied (under mu), the view published, the ring advanced: inbox_drain_'s tail for a prefix */
+static int early_take(epd_stream *s, int nmax)
+{
+    static struct inmsg m[INBOX_N];     /* (the drive thread only) */
+    pthread_mutex_lock(&s->imu);
+    int n = s->icount < nmax ? s->icount : nmax;
+    for (int i = 0; i < n; i++) m[i] = s->in[(s->ihead + i) % INBOX_N];
+    pthread_mutex_unlock(&s->imu);
+    int k = 0;
+    for (; k < n; k++) {
+        if (!early_qual(s, &m[k])) break;
+        apply_msg(s, &m[k]);
+    }
+    if (!k) return 0;
+    view_publish(s);
+    pthread_mutex_lock(&s->imu);
+    s->ihead = (s->ihead + k) % INBOX_N;
+    __atomic_store_n(&s->icount, s->icount - k, __ATOMIC_SEQ_CST);
+    pthread_cond_broadcast(&s->ispace);
+    pthread_mutex_unlock(&s->imu);
+    s->st.inbox_n += (uint64_t)k;
+    if ((uint64_t)k > s->st.inbox_max) s->st.inbox_max = (uint64_t)k;
+    if (PF(s)) { s->dp->cur[DF_MSGS] += k; s->dp->drains++; s->dp->msgs += k; if ((unsigned long)k > s->dp->msgs_max) s->dp->msgs_max = k; }
+    s->early.hold_now = 0;
+    if (!__atomic_load_n(&s->icount, __ATOMIC_SEQ_CST)) s->early.deferred = 0;
+    return k;
+}
+
+static int early_pool_free(epd_stream *s)
+{
+    pthread_mutex_lock(&s->wmu);
+    int f = !s->bleft;
+    pthread_mutex_unlock(&s->wmu);
+    return f;
+}
+
+/* may a job start now (slot 1: A, 2: B; under mu) */
+static int early_ok(epd_stream *s, int slot)
+{
+    if (epd_stream_lane_early < slot || !epd_stream_inbox || !s->gpu || s->stg.gl <= 0 || s->stg.fp.ctl != 4 || !s->early.b4) return 0;
+    if (s->early.out || s->early.tail || s->early.deadline <= 0 || s->quit || s->park || s->overlap_on) return 0;
+    if (!lane_on(s) || lane_evicting(s) || s->e.nrun || !s->g || epd_stream_gpu_hang_test) return 0;
+    return early_pool_free(s);
+}
+
+/* the job over box pr, its lines predicted; flight := 2 (T free for the ARMED lines) */
+static void early_launch(epd_stream *s, int slot, epd_rect pr, long lines)
+{
+    int nj = epd_stream_nwork < 1 ? 1 : epd_stream_nwork > NREND ? NREND : epd_stream_nwork;
+    s->early.pr = pr; s->early.g = s->g; s->early.gs = s->gs; s->early.chk = s->stg.cok;
+    s->early.n = nj; s->early.lines = lines; s->early.t0ns = now_ns(); s->early.late = 0;
+    s->early.brk = slot == 2 && early_break();
+    __atomic_store_n(&s->early.endns, 0, __ATOMIC_RELAXED);
+    s->early.out = slot;
+    __atomic_store_n(&s->e.pk->flight, 2, __ATOMIC_RELEASE);
+    band_start(s, early_part, s, nj);   /* (parts 0..nj-1 on workers 1..nj: the pool is free, early_ok) */
+}
+
+/* a slot's decision (under mu): take the content and start the job, hold it one frame, or leave it to the window. 1: a job started */
+static int early_try(epd_stream *s, int slot)
+{
+    if (!early_ok(s, slot)) return 0;
+    epd_rect u;
+    int all, n = early_peek(s, &u, &all);
+    if (n <= 0 || u.w <= 0) return 0;
+    /* (the lines the job may place: the ARMED lines of the bands the rects touch, from the band counters, no scan of L) */
+    long lines = 0;
+    {
+        epd_rect b = u;
+        if (s->stg.wbox.w > 0) rect_union(&b, s->stg.wbox);
+        int b0 = b.y / EPD_LN_BAND, b1 = (b.y + b.h - 1) / EPD_LN_BAND;
+        for (int k = b0 < 0 ? 0 : b0; k <= b1 && k < EPD_LN_NB; k++) lines += s->stg.L.c.armed[k];
+        long area = (long)b.h * ((b.w + EPD_LN_PX - 1) / EPD_LN_PX);     /* (no more than the rects hold) */
+        if (lines > area) lines = area;
+    }
+    if (lines < epd_stream_lane_par_lines && !early_break()) return 0;     /* (a small phase: today's path) */
+    double nsl = s->early.nsl > 0 ? s->early.nsl : 100;
+    if (!early_break() && now() + (double)lines * nsl * 1e-9 > s->early.deadline) {
+        if (!s->early.deferred && all) {    /* (held one frame: the next frame goes out without it; never twice) */
+            s->early.deferred = 1;
+            s->early.hold_next = 1;
+            s->st.stag_early_defer++;
+        }
+        return 0;
+    }
+    if (!early_take(s, n)) return 0;
+    if (s->stg.wbox.w <= 0 || !lane_want(s)) return 0;   /* (nothing of it wanted: the window has it all) */
+    early_launch(s, slot, s->stg.wbox, lines);
+    return 1;
+}
+
+/* slot B: from stag_frame, unlocked, right after the submit */
+static void early_slot_b(epd_stream *s)
+{
+    pthread_mutex_lock(&s->mu);
+    int pk = epd_gpu_stag_packed(s->gpu);
+    if (pk == 0 || (pk == 1 && early_break())) early_try(s, 2);
+    pthread_mutex_unlock(&s->mu);
+}
+
+/* the job joined (callable unlocked: it only waits) */
+static void early_wait(epd_stream *s)
+{
+    if (!s->early.out) return;
+    pthread_mutex_lock(&s->wmu);
+    int late = s->early.late = s->bleft != 0;
+    pthread_mutex_unlock(&s->wmu);
+    double tj = now();
+    band_wait(s);
+    if (late) { double w = (now() - tj) * 1e3; s->early.join_ms += w; s->early.jw_frame += w; PADD(s, DF_EWAIT, w); }
+    __atomic_store_n(&s->e.pk->flight, s->early.out == 2 ? 1 : 0, __ATOMIC_RELEASE);
+    s->early.tail = s->early.out;
+    s->early.out = 0;
+}
+
+/* under mu: the joined job's results in (the line counters, the owed boxes, the rows the GPU's next pack and the check's twin must see) */
+static void early_finish(epd_stream *s, int lost)
+{
+    early_wait(s);
+    if (!s->early.tail) return;
+    int slot = s->early.tail - 1;
+    s->early.tail = 0;
+    epd_engine *e = &s->e;
+    int ty0 = EPD_H, ty1 = 0;
+    long placed = 0;
+    for (int i = 0; i < s->early.n; i++) {
+        const epd_ln_part *q = &s->early.p[i];
+        for (int b = 0; b < EPD_LN_NB; b++) placed -= q->d.want[b];     /* (each line placed lost its WANT) */
+        epd_ln_count_add(&s->stg.L.c, &q->d);
+        s->st.stag_lane_finarmed += q->finarmed;
+        if (q->owed) {
+            epd_owe(e, (epd_rect){ q->ob[0], q->ob[1], q->ob[2] - q->ob[0], q->ob[3] - q->ob[1] });
+            s->st.stag_lane_owed += q->owed;
+        }
+        if (q->ty1 > q->ty0) { if (q->ty0 < ty0) ty0 = q->ty0; if (q->ty1 > ty1) ty1 = q->ty1; }
+    }
+    long long en = __atomic_load_n(&s->early.endns, __ATOMIC_RELAXED);
+    double ms = en > 0 ? (double)(en - s->early.t0ns) / 1e6 : 0;
+    s->st.stag_early_n[slot]++;
+    s->st.stag_early_lines[slot] += (uint64_t)placed;
+    s->st.stag_early_ms[slot] += ms;
+    if (ms > s->st.stag_early_ms_max[slot]) s->st.stag_early_ms_max[slot] = ms;
+    if (s->early.late) s->st.stag_early_late++;
+    s->st.stag_early_wait_ms = s->early.join_ms;
+    if (ms > 0 && placed > 0) {
+        double nsl = ms * 1e6 / (double)placed;
+        s->early.nsl = s->early.nsl > 0 ? 0.75 * s->early.nsl + 0.25 * nsl : nsl;
+    }
+    PADD(s, DF_EARLY, ms);
+    if (ty1 > ty0) {
+        epd_rect tr = { s->early.pr.x, ty0, s->early.pr.w, ty1 - ty0 };
+        if (!lost && s->gpu) epd_gpu_stag_target(s->gpu, tr);   /* (the pack of the next frame reads these rows) */
+        if (!lost && s->stg.cok) epd_stag_lane_mirror(&s->stg.C, e, tr);
+        if (!lost && s->stg.cok && s->stg.c4) bp4_lane_pack(&s->stg.C4, e->pk->T, tr);
+        s->stg.tch = now();
+    }
+}
+#endif
 
 /* a submitter: the message into the ring (waits for a slot when full: the
  * drive thread is stuck in link work; the inbox never drops), then the wake */
@@ -3749,7 +4039,7 @@ static void band_switches(epd_stream *s)
     if (ln) ov = 0;
     int nb = __atomic_load_n(&epd_claim_bands, __ATOMIC_RELAXED);
     if (ov != s->overlap_on) { epd_set_overlap(&s->e, ov); s->overlap_on = ov; }
-    int prio = ov || nb > 1 || __atomic_load_n(&epd_stream_upd_fifo, __ATOMIC_RELAXED) ? 51 : 50;   /* (above FIFO update jobs too) */
+    int prio = ov || nb > 1 || __atomic_load_n(&epd_stream_upd_fifo, __ATOMIC_RELAXED) || __atomic_load_n(&epd_stream_lane_early, __ATOMIC_RELAXED) ? 51 : 50;   /* (above FIFO update jobs too, and the early target job: the flip within 0.7 ms of its event) */
     if (prio == s->prio) return;
     struct sched_param sp = { .sched_priority = prio };
     if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) && epd_stream_verbose)
@@ -3789,6 +4079,11 @@ static void *thread(void *arg)
         if (PF(s)) prof_close(s);      /* (drive_prof: the last iteration's record) */
         __atomic_store_n(&s->bdone, 0, __ATOMIC_SEQ_CST);  /* (epd_schedule below looks at the job) */
         band_switches(s);
+#ifdef EPD_GPU
+        early_finish(s, 0);             /* (lane_early: slot A's job, joined before anything looks at T and L) */
+        s->early.hold_now = s->early.hold_next;     /* (content held for one frame: this one) */
+        s->early.hold_next = 0;
+#endif
         inbox_drain(s);         /* the submits since: into the engine before anything looks at it */
 #ifdef EPD_GPU
         if (s->gpu_lost && !ready && !pending) gpu_revive(s);
@@ -3911,6 +4206,13 @@ static void *thread(void *arg)
 #endif
             }
 #endif
+#ifdef EPD_GPU
+            s->early.deadline = 0; s->early.slotb = 0; s->early.jw_frame = 0;
+            if (stg && epd_stream_lane_early && pending && exp_evt > 0) {   /* (the next frame's submit deadline, for lane_early's start rule) */
+                s->early.deadline = exp_evt + period - epd_jit_lead(&jit, jc, epd_stream_jit_size) - JIT_MARGIN;
+                s->early.slotb = epd_stream_lane_early >= 2 && !s->e.nrun;
+            }
+#endif
             if (s->e.pk) __atomic_store_n(&s->e.pk->flight, 1, __ATOMIC_RELEASE);    /* (I8: the frame in flight, nothing writes D, W, T) */
             pthread_mutex_unlock(&s->mu);
             double t0 = now(), t1;
@@ -3941,9 +4243,16 @@ static void *thread(void *arg)
             if (PF(s) && !gpu_done) s->dp->cur[DF_CPUR] += (float)((now() - tc) * 1e3);
             if (PF(s)) s->dp->gpu_done = gpu_done;
             double rt = (now() - t0) * 1e3, ct = (now() - t1) * 1e3;
+#ifdef EPD_GPU
+            epd_jit_add(&jit, jc, (rt - s->early.jw_frame) / 1e3);      /* (submit + fence: not the wait for an early job) */
+#else
             epd_jit_add(&jit, jc, rt / 1e3);
+#endif
             pthread_mutex_lock(&s->mu);
             if (s->e.pk) __atomic_store_n(&s->e.pk->flight, 0, __ATOMIC_RELEASE);    /* (its fence passed: the window) */
+#ifdef EPD_GPU
+            early_finish(s, !gpu_done);         /* (slot B's job: its lines counted, the rows noted for the next pack) */
+#endif
             s->st.render_ms_sum += rt;
             if (rt > s->st.render_ms_max) s->st.render_ms_max = rt;
             s->st.copy_ms_sum += ct;
@@ -3988,6 +4297,9 @@ static void *thread(void *arg)
                 }
             }
             ready = b;
+#ifdef EPD_GPU
+            if (stg && gpu_done && pending) early_try(s, 1);   /* (slot A: beside the flip wait) */
+#endif
         }
         if (pending) {
             pthread_mutex_unlock(&s->mu);
@@ -4077,6 +4389,9 @@ static void *thread(void *arg)
          * they go on, else this sleeps untimed with busy set (a reexec
          * waiting for idle deadlocked here) */
         if (s->e.nrun || stg || s->raw_on) continue;
+#ifdef EPD_GPU
+        if (s->early.hold_now) { s->early.hold_now = 0; continue; }     /* (held content: taken at the next top, not slept on) */
+#endif
         /* nothing on the wire, nothing to send */
         /* parked (a suspend follows): busy until the link is fully down, so
          * glassine-powerd's wakeup_count handshake waits for it */
@@ -4140,6 +4455,7 @@ static void *thread(void *arg)
         pthread_mutex_lock(&s->mu);
     }
 #ifdef EPD_GPU
+    early_finish(s, 1);
     epd_lines_free(&s->stg.L);
     free(s->stg.ack); s->stg.ack = NULL;
     if (s->gpu) { epd_gpu_close(s->gpu); s->gpu = NULL; }

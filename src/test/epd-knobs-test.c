@@ -58,6 +58,11 @@ static void ref_apply(const char *cmd, epd_stream *eng)
         int n = atoi(v + 15);
         __atomic_store_n(&epd_stream_lane_par_lines, n < 0 ? 0 : n, __ATOMIC_RELAXED);
     }
+    if ((v = strstr(cmd, "lane_early="))) {            /* (added with the table: off|win|flight, anything else keeps it) */
+        if (!strncmp(v + 11, "off", 3)) __atomic_store_n(&epd_stream_lane_early, 0, __ATOMIC_RELAXED);
+        else if (!strncmp(v + 11, "win", 3)) __atomic_store_n(&epd_stream_lane_early, 1, __ATOMIC_RELAXED);
+        else if (!strncmp(v + 11, "flight", 6)) __atomic_store_n(&epd_stream_lane_early, 2, __ATOMIC_RELAXED);
+    }
     if (strstr(cmd, "link_log=on")) epd_stream_link_log = 1;
     if (strstr(cmd, "link_log=off")) epd_stream_link_log = 0;
     /* read by every claim (epd-engine.h epd_claim_kernel) */
@@ -190,7 +195,7 @@ static const char *const vals[] = {
     "on", "off", "check", "panel", "blocks", "cells", "cells16", "cells8x4", "cells64x64", "cells9", "cellsx", "wbayer",
     "0", "1", "-1", "2", "3", "4", "5", "6", "7", "8", "9", "15", "16", "64", "99", "-5", "250", "30000", "100000", "-100000",
     "default", "global", "cpu:0", "cpu:600", "cpu:", "fifo", "nice", "tex", "heap", "row", "tile", "scalar", "shared", "pixel",
-    "first", "engine", "inbox", "lock", "soa", "packed", "", "x", "onx", "offf", "o", "1x", "01", " 3",
+    "first", "engine", "inbox", "lock", "soa", "packed", "", "x", "onx", "offf", "o", "1x", "01", " 3", "win", "flight", "winx", "flightx", "wi",
 };
 #define NV (int)(sizeof vals / sizeof *vals)
 static const char *const noise[] = { "stats", "verbose", "a2=on", "idle_ms=250", "payback=on", "heal=2", "full", "mark", "boost=150", "ink=apps" };

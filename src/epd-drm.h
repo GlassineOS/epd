@@ -99,6 +99,13 @@ typedef struct {
      * ARMED), time (ms, summed, max) */
     uint64_t stag_ph_n[2], stag_ph_lines[2];
     double stag_ph_ms[2], stag_ph_ms_max[2];
+    /* early target jobs (lane_early; [0] after the fence, [1] during a frame's
+     * flight): jobs, lines placed, wall time (ms, summed, max); updates held
+     * one frame (the job would have ended after the next submit's deadline);
+     * jobs not done when the drive thread came to join them; the time it then
+     * waited (ms) */
+    uint64_t stag_early_n[2], stag_early_lines[2], stag_early_defer, stag_early_late;
+    double stag_early_ms[2], stag_early_ms_max[2], stag_early_wait_ms;
     double stag_lane_sync_ms_sum;
     double stag_warm_ms_sum, stag_warm_ms_max;
     double stag_ms_sum, stag_ms_max, stag_sub_ms_sum, stag_sub_ms_max;

@@ -96,6 +96,11 @@ extern double epd_gpu_prof[EPD_GPU_PROF_N];
  * stagger=check; waits). All queued in order: no waits but read's */
 int epd_gpu_stag_open(epd_gpu *g);
 void epd_gpu_stag_target(epd_gpu *g, epd_rect r);
+/* the last epd_gpu_stag_frame: -1 not a ctl 4 frame (ctl 3 reads T in its own
+ * passes), 0 a ctl 4 frame that dispatched no pack (nothing of it reads T),
+ * 1 one that did (it reads T over the noted rects' bounds). Early target jobs
+ * (lane_early) write T while a frame of the second kind is in flight */
+int epd_gpu_stag_packed(epd_gpu *g);
 /* the tile skip: a workgroup tile with no work for G frames, no target or
  * state change and the same params skips the pass (its no-drive output
  * only); exact (the same state as without). 1 on, 0 off, -1: GLASSINE_STAG_TSKIP */

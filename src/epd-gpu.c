@@ -192,6 +192,7 @@ struct epd_gpu {
         int mall;                       /* (the params changed: every tile stamped; not a change of content) */
         struct { int x0, x1, y0, y1; uint32_t id; } rbx[16];
         int nrbx;
+        int packed;                     /* the last epd_gpu_stag_frame: -1 not a ctl 4 frame, 0 it dispatched no pack, 1 it did */
         /* LEAD (epd_gpu_stag_lead): lr scratch rows below H, C, WD, AT
          * (0: none, LEAD off at open), the mark program with LEAD defined
          * (lp) and its uniforms */
@@ -2378,6 +2379,7 @@ static void b4_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, struct targe
         g->sg.b4.park = 0;
         g->sg.mall = 1;
     }
+    g->sg.packed = 0;
     int k0 = BP_NK, k1 = 0, y0 = EPD_H, y1 = 0;     /* the pack: the noted rects' bounds (GW texels -> plane words) */
     if (g->sg.mall) { k0 = 0; k1 = BP_NK; y0 = 0; y1 = EPD_H; }
     for (int i = 0; i < g->sg.nrbx; i++) {
@@ -2391,6 +2393,7 @@ static void b4_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, struct targe
     g->sg.mall = 0;
     if (k1 > BP_NK) k1 = BP_NK;
     if (k1 > k0 && y1 > y0) {
+        g->sg.packed = 1;
         g->glUseProgram(g->sg.b4.pp);
         bind(g, GS_T, g->sg.T);
         g->glBindImageTexture(4, g->sg.b4.Q, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32UI);
@@ -2482,6 +2485,8 @@ static void b4_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, struct targe
     }
 }
 
+int epd_gpu_stag_packed(epd_gpu *g) { return g->sg.packed; }
+
 void epd_gpu_stag_set_direct(epd_gpu *g, int on) { g->sg.direct = on != 0; }
 
 int epd_gpu_stag_mixed_ok(epd_gpu *g)
@@ -2503,6 +2508,7 @@ int epd_gpu_stag_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, int target
     struct target *tg = &g->t[target];
     int mix = g->sg.mix, ret = mix && tg->ldirect;
     g->sg.mix = 0;
+    g->sg.packed = -1;
     /* (a mixed frame: the drive's words into WD, then the composed pass; no
      * image store into the target in it, no timer query) */
     int direct = !mix && g->sg.direct && tg->itex && tg->drawn;
