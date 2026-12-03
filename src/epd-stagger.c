@@ -846,6 +846,13 @@ unsigned epd_ln_evict_bands(const epd_lines *L)
     return m;
 }
 
+unsigned epd_ln_want_bands(const epd_lines *L)
+{
+    unsigned m = 0;
+    for (int b = 0; b < EPD_LN_NB; b++) m |= (unsigned)(L->c.want[b] > 0) << b;
+    return m;
+}
+
 long epd_stag_active(const epd_stag *s)
 {
     long n = 0;

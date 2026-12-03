@@ -2396,7 +2396,7 @@ static int lanes_ok(const epd_stream *s)    /* (may a line arm) */
  * phases there and ran faster than with fresh arms alone counted, the device
  * 2026-11-29); the crossover on the device is to be measured
  * (test/epd-phase-bench.c, the "stagger phases" stats line), not known yet */
-static struct { epd_rect pr; int mark, wopen, n; unsigned all; epd_ln_part p[NREND]; } lane_pj;
+static struct { epd_rect pr; int mark, wopen, n; unsigned all, want; epd_ln_part p[NREND]; } lane_pj;
 static void lane_part_sync(epd_stream *s, const epd_ln_part *o, epd_rect pr)
 {
     epd_pk *k = s->e.pk;
@@ -2408,7 +2408,16 @@ static void lane_job(epd_stream *s, int i)
     int y0, y1;
     epd_line_part_rows(lane_pj.pr, i, lane_pj.n, &y0, &y1);
     epd_ln_part *q = &lane_pj.p[i];
-    if (y1 > y0) ln_sync(s->e.pk->tfd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE, ((epd_rect){ 0, y0, EPD_W, y1 - y0 }), EPD_PK_S);
+    /* T's rows read are those of the lines with WANT (every line with mark): the START covers the rows of
+     * the bands that hold one (the END after covers the rows written, within them); place still goes
+     * over all the part's rows, where the D clean's rows are noted */
+    int a0 = y0, a1 = y1;
+    if (!lane_pj.mark) {
+        while (a0 < a1 && !(lane_pj.want >> (a0 / EPD_LN_BAND) & 1)) a0 = (a0 / EPD_LN_BAND + 1) * EPD_LN_BAND;
+        while (a1 > a0 && !(lane_pj.want >> ((a1 - 1) / EPD_LN_BAND) & 1)) a1 = (a1 - 1) / EPD_LN_BAND * EPD_LN_BAND;
+        if (a0 > a1) a0 = a1;
+    }
+    if (a1 > a0) ln_sync(s->e.pk->tfd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE, ((epd_rect){ 0, a0, EPD_W, a1 - a0 }), EPD_PK_S);
     epd_line_place(&s->e, &s->stg.L, s->g, s->gs, lane_pj.pr, y0, y1, lane_pj.mark, lane_pj.wopen, lane_pj.all, s->stg.cok, q);
     lane_part_sync(s, q, lane_pj.pr);   /* (the part's own rows: D's clean ~4 ms on one CPU over a window) */
 }
@@ -2437,7 +2446,7 @@ static void lane_place(epd_stream *s, epd_rect pr, int mark)
      * side by side: a part's resolve then only writes W, and the END below
      * pairs this START; one part opens them itself, row by row) */
     if (fr && nj > 1) epd_pk_w_rows(e, pr.y, pr.y + pr.h);
-    lane_pj.pr = pr; lane_pj.mark = mark; lane_pj.wopen = fr && nj > 1; lane_pj.all = epd_ln_evict_bands(&s->stg.L); lane_pj.n = nj;
+    lane_pj.pr = pr; lane_pj.mark = mark; lane_pj.wopen = fr && nj > 1; lane_pj.all = epd_ln_evict_bands(&s->stg.L); lane_pj.want = epd_ln_want_bands(&s->stg.L); lane_pj.n = nj;
     if (nj > 1) {
         pool_run_n(s, lane_job, nj);
         nj = lane_pj.n = s->jn;         /* (fewer when the pool is smaller: every row is still in a part) */

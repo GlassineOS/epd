@@ -452,6 +452,8 @@ void epd_line_counts(const epd_lines *L, epd_rect pr, int want, long n[4]);
 long epd_line_bound(const epd_lines *L, epd_rect pr, int want);
 /* the bands (bit b = band b) with a line EVICTING */
 unsigned epd_ln_evict_bands(const epd_lines *L);
+/* the bands (bit b) with a WANT line */
+unsigned epd_ln_want_bands(const epd_lines *L);
 
 /* pixels with a step in flight after frame s->f - 1 (tests) */
 long epd_stag_active(const epd_stag *s);
