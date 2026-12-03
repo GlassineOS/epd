@@ -483,16 +483,17 @@ static int ln_cols(epd_rect r, int *l0, int *l1)
     return 1;
 }
 
-static inline void ln_owe(epd_ln_part *o, int x, int y)
+/* a line's owed pixels n, from x0 to x1 (exclusive) in row y */
+static inline void ln_owe_line(epd_ln_part *o, int x0, int x1, int y, unsigned n)
 {
-    if (!o->owed) { o->ob[0] = x; o->ob[2] = x + 1; o->ob[1] = y; o->ob[3] = y + 1; }
+    if (!o->owed) { o->ob[0] = x0; o->ob[2] = x1; o->ob[1] = y; o->ob[3] = y + 1; }
     else {
-        if (x < o->ob[0]) o->ob[0] = x;
-        if (x + 1 > o->ob[2]) o->ob[2] = x + 1;
+        if (x0 < o->ob[0]) o->ob[0] = x0;
+        if (x1 > o->ob[2]) o->ob[2] = x1;
         if (y < o->ob[1]) o->ob[1] = y;
         if (y + 1 > o->ob[3]) o->ob[3] = y + 1;
     }
-    o->owed++;
+    o->owed += n;
 }
 
 static inline void ln_rows(int *a, int *b, int y)
@@ -504,7 +505,153 @@ static inline void ln_rows(int *a, int *b, int y)
 /* the level the plane's byte asks for (the claim's levels_of: (g >> 4) << 1) */
 static inline unsigned ln_lev(uint8_t g) { return (unsigned)(g & 0xF0) >> 3; }
 
-void epd_line_place(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_rect pr, int y0, int y1, int mark, int wopen, int dall, int chk,
+/* The line's pixels 16 at once (the vector form; EPD_LN_SCALAR builds the scalar one the test compares
+ * it with: the same bytes). */
+#if !defined(EPD_LN_SCALAR) && (defined(__aarch64__) || defined(__SSE2__))
+#define EPD_LN_VEC 1
+typedef uint8_t ln_v __attribute__((vector_size(16)));
+static inline ln_v ln_k(uint8_t c) { return (ln_v){ c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c }; }
+/* 16 words of W equal to v: a byte mask */
+static inline ln_v ln_weq(const uint16_t *w, uint16_t v)
+{
+#ifdef __aarch64__
+    uint16x8_t k = vdupq_n_u16(v);
+    return (ln_v)vcombine_u8(vmovn_u16(vceqq_u16(vld1q_u16(w), k)), vmovn_u16(vceqq_u16(vld1q_u16(w + 8), k)));
+#else
+    __m128i k = _mm_set1_epi16((short)v);
+    return (ln_v)_mm_packs_epi16(_mm_cmpeq_epi16(_mm_loadu_si128((const __m128i *)w), k), _mm_cmpeq_epi16(_mm_loadu_si128((const __m128i *)(w + 8)), k));
+#endif
+}
+/* the low 5 bits of 16 words of D, as bytes */
+static inline ln_v ln_d5(const uint32_t *d)
+{
+#ifdef __aarch64__
+    uint32x4_t m = vdupq_n_u32(31);
+    uint16x8_t a = vcombine_u16(vmovn_u32(vandq_u32(vld1q_u32(d), m)), vmovn_u32(vandq_u32(vld1q_u32(d + 4), m)));
+    uint16x8_t b = vcombine_u16(vmovn_u32(vandq_u32(vld1q_u32(d + 8), m)), vmovn_u32(vandq_u32(vld1q_u32(d + 12), m)));
+    return (ln_v)vcombine_u8(vmovn_u16(a), vmovn_u16(b));
+#else
+    __m128i m = _mm_set1_epi32(31);
+    __m128i a = _mm_packs_epi32(_mm_and_si128(_mm_loadu_si128((const __m128i *)d), m), _mm_and_si128(_mm_loadu_si128((const __m128i *)(d + 4)), m));
+    __m128i b = _mm_packs_epi32(_mm_and_si128(_mm_loadu_si128((const __m128i *)(d + 8)), m), _mm_and_si128(_mm_loadu_si128((const __m128i *)(d + 12)), m));
+    return (ln_v)_mm_packus_epi16(a, b);
+#endif
+}
+/* any lane of a mask (0 / 0xFF per byte) set */
+static inline unsigned ln_any(ln_v m)
+{
+#ifdef __aarch64__
+    return vmaxvq_u8((uint8x16_t)m) != 0;
+#else
+    return _mm_movemask_epi8((__m128i)m) != 0;
+#endif
+}
+/* the lanes of a mask: how many are set, the first and the last (n 0: lo and hi untouched) */
+static inline unsigned ln_scan(ln_v m, unsigned *lo, unsigned *hi)
+{
+#ifdef __aarch64__
+    uint64_t mk = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8((uint8x16_t)m), 4)), 0);   /* (a nibble a lane) */
+    if (!mk) return 0;
+    *lo = (unsigned)__builtin_ctzll(mk) >> 2;
+    *hi = 15u - ((unsigned)__builtin_clzll(mk) >> 2);
+    return (unsigned)__builtin_popcountll(mk) >> 2;
+#else
+    unsigned mk = (unsigned)_mm_movemask_epi8((__m128i)m);
+    if (!mk) return 0;
+    *lo = (unsigned)__builtin_ctz(mk);
+    *hi = 31u - (unsigned)__builtin_clz(mk);
+    __m128i sad = _mm_sad_epu8(_mm_and_si128((__m128i)m, _mm_set1_epi8(1)), _mm_setzero_si128());     /* (no popcnt in the baseline: a libcall) */
+    return (unsigned)(_mm_cvtsi128_si32(sad) + _mm_extract_epi16(sad, 4));
+#endif
+}
+#endif
+
+/* An ARMED line's target write: where the plane's level differs from the target's, a black or white one
+ * is written (ARM set), a grey one is owed. Returns whether a target was written; *n the owed pixels,
+ * *lo and *hi the first and last of them (n > 0). */
+#ifdef EPD_LN_VEC
+static inline unsigned ln_armed_line(uint8_t *t, const uint8_t *gp, unsigned *lo, unsigned *hi, unsigned *n)
+{
+    ln_v g, o;
+    memcpy(&g, gp, 16);
+    memcpy(&o, t, 16);
+    ln_v gl = (g >> 3) & ln_k(0x1E);                    /* (the claim's levels_of: (g >> 4) << 1) */
+    ln_v diff = (ln_v)(gl != (o & ln_k(0x1F)));
+    ln_v bw = (ln_v)(gl == ln_k(0)) | (ln_v)(gl == ln_k(30));
+    ln_v wr = diff & bw;
+    unsigned ch = ln_any(wr);
+    if (ch) {
+        ln_v nt = (o & ~wr) | ((gl | ln_k(EPD_PK_ARM)) & wr);
+        memcpy(t, &nt, 16);
+    }
+    *n = ln_scan(diff & ~bw, lo, hi);
+    return ch;
+}
+#else
+static inline unsigned ln_armed_line(uint8_t *t, const uint8_t *gp, unsigned *lo, unsigned *hi, unsigned *n)
+{
+    unsigned ch = 0, c = 0;
+    for (int i = 0; i < EPD_LN_PX; i++) {
+        unsigned gl = ln_lev(gp[i]), old = t[i] & 31u;
+        if (gl == old) continue;
+        if (gl == 0 || gl == 30) { t[i] = (uint8_t)(gl | EPD_PK_ARM); ch = 1; }
+        else { if (!c) *lo = (unsigned)i; *hi = (unsigned)i; c++; }
+    }
+    *n = c;
+    return ch;
+}
+#endif
+
+/* A PARKED line's look before it arms: PS_EV (a word in an evict's box), PS_BUSY (a LUT update runs
+ * here), PS_FIN (a FIN word), PS_FIT (a black or white pixel's level differs: it arms); *n, *lo, *hi
+ * the owed greys; nt the 16 target bytes it would take (I9: a grey of the plane never a target; the
+ * pixel's own level, its rail on the lane, the takeover's WANT gives the grey back). With PS_EV or
+ * PS_BUSY the rest is not set. */
+enum { PS_EV = 1, PS_BUSY = 2, PS_FIN = 4, PS_FIT = 8 };
+#ifdef EPD_LN_VEC
+static inline unsigned ln_parked_scan(const uint8_t *t, const uint16_t *w, const uint32_t *d, const uint8_t *gp, uint8_t *nt, unsigned *lo, unsigned *hi, unsigned *n)
+{
+    ln_v tv, g;
+    memcpy(&tv, t, 16);
+    ln_v fin = ln_weq(w, EPD_PK_FIN), idle = ln_weq(w, EPD_PK_IDLE);
+    ln_v bz = ~(fin | idle), evb = tv & ln_k(EPD_PK_EVICT);
+    if (ln_any(bz | evb)) return ln_any(evb) ? PS_EV : PS_BUSY;       /* (the evict first) */
+    memcpy(&g, gp, 16);
+    ln_v dl = ln_d5(d);
+    ln_v lv = (tv & ln_k(31) & fin) | (dl & ~fin);       /* (epd_pk_lev) */
+    ln_v gl = (g >> 3) & ln_k(0x1E);
+    ln_v diff = (ln_v)(gl != lv);
+    ln_v bw = (ln_v)(gl == ln_k(0)) | (ln_v)(gl == ln_k(30));
+    ln_v ntv = ((gl & bw) | (lv & ~bw)) | ln_k(EPD_PK_ARM);
+    memcpy(nt, &ntv, 16);
+    *n = ln_scan(diff & ~bw, lo, hi);
+    return (ln_any(fin) ? PS_FIN : 0) | (ln_any(diff & bw) ? PS_FIT : 0);
+}
+#else
+static inline unsigned ln_parked_scan(const uint8_t *t, const uint16_t *w, const uint32_t *d, const uint8_t *gp, uint8_t *nt, unsigned *lo, unsigned *hi, unsigned *n)
+{
+    int busy = 0, fin = 0, fit = 0, ev = 0;
+    for (int i = 0; i < EPD_LN_PX; i++) {
+        busy |= w[i] != EPD_PK_IDLE && w[i] != EPD_PK_FIN;
+        fin |= w[i] == EPD_PK_FIN;
+        ev |= t[i] & EPD_PK_EVICT;
+    }
+    if (ev) return PS_EV;
+    if (busy) return PS_BUSY;
+    unsigned c = 0;
+    for (int i = 0; i < EPD_LN_PX; i++) {
+        unsigned gl = ln_lev(gp[i]), lv = (unsigned)epd_pk_lev(d[i], w[i], t[i]);
+        int bw = gl == 0 || gl == 30;
+        nt[i] = (uint8_t)((bw ? gl : lv) | EPD_PK_ARM);
+        fit |= bw && gl != lv;
+        if (!bw && gl != lv) { if (!c) *lo = (unsigned)i; *hi = (unsigned)i; c++; }
+    }
+    *n = c;
+    return (fin ? PS_FIN : 0) | (fit ? PS_FIT : 0);
+}
+#endif
+
+void epd_line_place(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_rect pr, int y0, int y1, int mark, int wopen, unsigned dbands, int chk,
                     epd_ln_part *o)
 {
     EPD_WIN(e->pk);     /* (T, D: in the window only, I8) */
@@ -519,7 +666,9 @@ void epd_line_place(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_r
         uint8_t *lr = L->l + (size_t)y * EPD_LN_W;
         size_t q = (size_t)y * EPD_PK_S;
         const uint8_t *gr = g + (size_t)y * gs;
-        if (dall) ln_rows(&o->dy0, &o->dy1, y);
+        if (dbands >> (y / EPD_LN_BAND) & 1) ln_rows(&o->dy0, &o->dy1, y);
+        int rwant = 0, rch = 0;                 /* (ARMED lines of this row: WANT cleared, a target written) */
+        long rtgt = 0;
         for (int lx = l0; lx < l1; lx++) {
             unsigned b = lr[lx], st = b & EPD_LN_STATE;
             if (!mark && !(b & EPD_LN_WANT)) continue;
@@ -532,67 +681,55 @@ void epd_line_place(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_r
                 continue;
             }
             if (st == EPD_LN_ARMED) {           /* the target write: black/white where it differs, greys owed */
-                int ch = 0;
-                for (int i = 0; i < EPD_LN_PX; i++) {
-                    unsigned gl = ln_lev(gp[i]), old = t[i] & 31u;
-                    if (gl == old) continue;
-                    if (gl == 0 || gl == 30) { t[i] = (uint8_t)(gl | EPD_PK_ARM); ch = 1; }
-                    else ln_owe(o, x0 + i, y);
-                }
+                unsigned lo, hi, n, ch = ln_armed_line(t, gp, &lo, &hi, &n);
+                if (n) ln_owe_line(o, x0 + (int)lo, x0 + (int)hi + 1, y, n);
                 if (chk) {
                     const uint16_t *w = k->W + q + x0;
                     for (int i = 0; i < EPD_LN_PX; i++) o->finarmed += w[i] == EPD_PK_FIN;
                 }
-                if (ch) { ln_rows(&o->ty0, &o->ty1, y); o->targeted++; }
-                epd_ln_put(&o->d, y, lr + lx, ch ? (b & ~(EPD_LN_WANT | 0xF8u)) : (b & ~EPD_LN_WANT));
+                /* (the line's byte: WANT off, the age off too when a target changed; the band's WANT count
+                 * is merged once a row, not by a put a line: an ARMED line stays ARMED) */
+                lr[lx] = (uint8_t)(ch ? (b & ~(EPD_LN_WANT | 0xF8u)) : (b & ~EPD_LN_WANT));
+                rwant += (b & EPD_LN_WANT) != 0;
+                rch |= ch;
+                rtgt += ch;
                 continue;
             }
             /* PARKED: place */
             uint16_t *w = k->W + q + x0;
             uint32_t *d = k->D + q + x0;
-            int busy = 0, fin = 0, fit = 0, ev = 0;
-            uint8_t lvs[EPD_LN_PX];
-            for (int i = 0; i < EPD_LN_PX; i++) {
-                busy |= w[i] != EPD_PK_IDLE && w[i] != EPD_PK_FIN;
-                fin |= w[i] == EPD_PK_FIN;
-                ev |= t[i] & EPD_PK_EVICT;
-            }
-            if (ev) {                           /* (in an evict's box, its words not acked yet: an arm would clear the request, the word never acks; placed after the takeover) */
+            uint8_t nt[EPD_LN_PX];
+            unsigned lo, hi, n = 0, ps = ln_parked_scan(t, w, d, gp, nt, &lo, &hi, &n);
+            if (ps & PS_EV) {                   /* (in an evict's box, its words not acked yet: an arm would clear the request, the word never acks; placed after the takeover) */
                 epd_ln_put(&o->d, y, lr + lx, b | EPD_LN_WANT);
                 o->waiting++;
                 continue;
             }
-            if (busy) {                         /* (a LUT update runs here: it finishes first, I5) */
+            if (ps & PS_BUSY) {                 /* (a LUT update runs here: it finishes first, I5) */
                 epd_ln_put(&o->d, y, lr + lx, b | EPD_LN_WANT);
                 o->busy++;
                 continue;
             }
-            for (int i = 0; i < EPD_LN_PX; i++) {
-                unsigned gl = ln_lev(gp[i]), lv = (unsigned)epd_pk_lev(d[i], w[i], t[i]);
-                int bw = gl == 0 || gl == 30;
-                lvs[i] = (uint8_t)lv;
-                fit |= bw && gl != lv;
-                if (!bw && gl != lv) ln_owe(o, x0 + i, y);     /* (a grey that differs: owed, whether the line arms or not) */
-            }
-            if (!fit) {                         /* (no black/white pixel differs: not armed, done; its greys owed) */
+            if (n) ln_owe_line(o, x0 + (int)lo, x0 + (int)hi + 1, y, n);   /* (a grey that differs: owed, whether the line arms or not) */
+            if (!(ps & PS_FIT)) {               /* (no black/white pixel differs: not armed, done; its greys owed) */
                 if (b & EPD_LN_WANT) epd_ln_put(&o->d, y, lr + lx, b & ~EPD_LN_WANT);
                 continue;
             }
-            if (fin) {
+            if (ps & PS_FIN) {
                 if (!wopen) { epd_pk_w_rows(e, y, y + 1); wopen = -1; }
                 else if (wopen < 0) epd_pk_w_rows(e, y, y + 1);
                 resolve_line(d, w, t);
                 o->wrote_w = 1;
             }
-            for (int i = 0; i < EPD_LN_PX; i++) {      /* (I9: a grey of the plane never a target; the pixel's own level, its rail on the lane, the takeover's WANT gives the grey back) */
-                unsigned gl = ln_lev(gp[i]);
-                t[i] = (uint8_t)((gl == 0 || gl == 30 ? gl : lvs[i]) | EPD_PK_ARM);
-            }
+            memcpy(t, nt, EPD_LN_PX);
             epd_ln_put(&o->d, y, lr + lx, EPD_LN_ARMED);           /* (WANT cleared, age 0) */
             ln_rows(&o->dy0, &o->dy1, y);
             ln_rows(&o->ty0, &o->ty1, y);
             o->armed++;
         }
+        o->d.want[y / EPD_LN_BAND] -= rwant;
+        if (rch) ln_rows(&o->ty0, &o->ty1, y);
+        o->targeted += rtgt;
     }
 }
 
@@ -826,6 +963,31 @@ void epd_line_counts(const epd_lines *L, epd_rect pr, int want, long n[4])
         for (int lx = l0; lx < l1; lx++)
             if (!want || (lr[lx] & EPD_LN_WANT)) n[lr[lx] & EPD_LN_STATE]++;
     }
+}
+
+long epd_line_bound(const epd_lines *L, epd_rect pr, int want)
+{
+    int l0, l1;
+    pr = clip(pr);
+    if (!ln_cols(pr, &l0, &l1)) return 0;
+    long all = (long)(l1 - l0) * pr.h, w = 0;
+    if (!want) return all;
+    for (int b = pr.y / EPD_LN_BAND; b <= (pr.y + pr.h - 1) / EPD_LN_BAND; b++) w += L->c.want[b];
+    return w < all ? w : all;
+}
+
+unsigned epd_ln_evict_bands(const epd_lines *L)
+{
+    unsigned m = 0;
+    for (int b = 0; b < EPD_LN_NB; b++) m |= (unsigned)(L->c.evicting[b] > 0) << b;
+    return m;
+}
+
+unsigned epd_ln_want_bands(const epd_lines *L)
+{
+    unsigned m = 0;
+    for (int b = 0; b < EPD_LN_NB; b++) m |= (unsigned)(L->c.want[b] > 0) << b;
+    return m;
 }
 
 long epd_stag_active(const epd_stag *s)

@@ -344,9 +344,9 @@ void epd_stag_lane_mirror(epd_stag *s, const epd_engine *e, epd_rect r);
  * pixel's own level where the plane is grey, | ARM for its 16 pixels, FIN
  * resolved first), left with WANT if it may not, else WANT cleared (its
  * differing greys owed); EVICTING: WANT kept. wopen: the caller opened W's rows for the
- * resolves (pool parts; else the first resolve does, epd_pk_w_rows). dall:
- * every row of the part's D noted for the clean (an evict is out), else
- * only rows with a fresh arm. chk: count FIN words on ARMED lines (stays 0).
+ * resolves (pool parts; else the first resolve does, epd_pk_w_rows). dbands:
+ * bit b set: every row of the part's D in band b noted for the clean (a line
+ * EVICTING there; epd_ln_evict_bands), else only rows with a fresh arm. chk: count FIN words on ARMED lines (stays 0).
  * The caller syncs T's rows [ty0, ty1) and D's [dy0, dy1), then notes the
  * rect for the GPU.
  * epd_line_mark: WANT on every line of lane_pad(r) (placed later)
@@ -390,6 +390,7 @@ enum { EPD_LN_PARKED = 0, EPD_LN_ARMED = 1, EPD_LN_EVICTING = 2 };   /* (3: unus
 #define EPD_LN_CUT 32               /* (epd_line_cut: the most cut off a side, pixels) */
 #define EPD_LN_AGE(b) ((unsigned)(b) >> 3)
 #define EPD_LN_AGEMAX 31u
+_Static_assert(EPD_LN_NB <= 32, "the band masks (epd_ln_evict_bands) are 32 bits");
 typedef struct { int armed[EPD_LN_NB], evicting[EPD_LN_NB], want[EPD_LN_NB]; } epd_ln_count;
 typedef struct { uint8_t *l; epd_ln_count c; } epd_lines;
 int epd_lines_init(epd_lines *L);   /* 0 / -1 (no memory); every line PARKED */
@@ -411,7 +412,7 @@ static inline void epd_ln_count_add(epd_ln_count *c, const epd_ln_count *d)
     for (int b = 0; b < EPD_LN_NB; b++) { c->armed[b] += d->armed[b]; c->evicting[b] += d->evicting[b]; c->want[b] += d->want[b]; }
 }
 typedef struct {
-    int dy0, dy1;               /* D rows to clean (fresh arms; all with dall) */
+    int dy0, dy1;               /* D rows to clean (fresh arms; every row of the bands asked for with dbands) */
     int ty0, ty1;               /* T rows written */
     int wrote_w;                /* a FIN word resolved (W written: epd_pk_w_sync) */
     int ob[4];                  /* the owed box x0, y0, x1, y1 (owed > 0) */
@@ -420,7 +421,7 @@ typedef struct {
     uint64_t finarmed;          /* (chk) FIN words on ARMED lines */
     epd_ln_count d;             /* the counters' changes (the caller merges them) */
 } epd_ln_part;
-void epd_line_place(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_rect pr, int y0, int y1, int mark, int wopen, int dall, int chk,
+void epd_line_place(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_rect pr, int y0, int y1, int mark, int wopen, unsigned dbands, int chk,
                     epd_ln_part *o);
 /* the target phase's part i of n: rows [*y0, *y1) of pr (the parts cover pr's
  * rows once, in order; banded == serial bit for bit, epd-line-test) */
@@ -444,6 +445,15 @@ unsigned epd_line_cut(const epd_lines *L, epd_rect r, unsigned age, unsigned bad
 /* how many lines of pr in each state (n[EPD_LN_PARKED] and so on; want: those
  * with WANT only) */
 void epd_line_counts(const epd_lines *L, epd_rect pr, int want, long n[4]);
+/* what epd_line_counts' PARKED + ARMED can be at most, from the band counters
+ * alone (no scan of the lines): want: the WANT lines of the bands pr touches
+ * (the lines of pr when it is 0), at most the lines of pr. Exact when those
+ * bands hold nothing wanting outside pr and no line of pr is EVICTING */
+long epd_line_bound(const epd_lines *L, epd_rect pr, int want);
+/* the bands (bit b = band b) with a line EVICTING */
+unsigned epd_ln_evict_bands(const epd_lines *L);
+/* the bands (bit b) with a WANT line */
+unsigned epd_ln_want_bands(const epd_lines *L);
 
 /* pixels with a step in flight after frame s->f - 1 (tests) */
 long epd_stag_active(const epd_stag *s);
