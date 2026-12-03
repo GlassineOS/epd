@@ -423,6 +423,11 @@ typedef struct {
 } epd_ln_part;
 void epd_line_place(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_rect pr, int y0, int y1, int mark, int wopen, unsigned dbands, int chk,
                     epd_ln_part *o);
+/* the early target phase (lane_early, epd-drm.c): the ARMED lines of pr with
+ * WANT get their new targets, as epd_line_place does for them, and nothing
+ * else is touched (no D, no W; PARKED and EVICTING lines keep their WANT).
+ * Runs while a frame in flight reads no T (EPD_WIN_T) */
+void epd_line_place_early(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_rect pr, int y0, int y1, int chk, epd_ln_part *o);
 /* the target phase's part i of n: rows [*y0, *y1) of pr (the parts cover pr's
  * rows once, in order; banded == serial bit for bit, epd-line-test) */
 static inline void epd_line_part_rows(epd_rect pr, int i, int n, int *y0, int *y1)

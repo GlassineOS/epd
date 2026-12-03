@@ -421,7 +421,9 @@ typedef struct epd_pk {
     /* the window (I8): 1 while a frame is in flight (epd-drm.c's drive loop,
      * its unlocked frame section: the upload, the submit and the fence, or the
      * CPU render). Nothing writes D, W or T then; EPD_WIN checks it at the
-     * write sites in host builds (EPD_HOST), a no-op elsewhere */
+     * write sites in host builds (EPD_HOST), a no-op elsewhere.
+     * 2: an early target job (lane_early) is out: T of ARMED lines (and L) are
+     * its, D and W stay the window's (EPD_WIN fails, EPD_WIN_T does not) */
     int flight;
 } epd_pk;
 #ifdef EPD_HOST
@@ -429,8 +431,12 @@ void epd_win_fail(const char *file, int line);      /* (aborts) */
 void epd_job_fail(const char *file, int line);      /* (aborts: the drive_overlap job over a line the GPU owns) */
 #define EPD_WIN(pk) do { const epd_pk *wk_ = (pk); \
         if (wk_ && __atomic_load_n(&wk_->flight, __ATOMIC_ACQUIRE)) epd_win_fail(__FILE__, __LINE__); } while (0)
+/* T of ARMED lines: also while an early job is out (flight 2), not while a frame in flight may read T (1) */
+#define EPD_WIN_T(pk) do { const epd_pk *wk_ = (pk); \
+        if (wk_ && __atomic_load_n(&wk_->flight, __ATOMIC_ACQUIRE) == 1) epd_win_fail(__FILE__, __LINE__); } while (0)
 #else
 #define EPD_WIN(pk) ((void)0)
+#define EPD_WIN_T(pk) ((void)0)
 #endif
 /* claim_prefetch (; epd_claim_prefetch, -1 = GLASSINE_CLAIM_PREFETCH=1
  * at epd_init, default off): the in-place claim prefetches row y + 1's

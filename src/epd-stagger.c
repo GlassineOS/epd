@@ -651,6 +651,26 @@ static inline unsigned ln_parked_scan(const uint8_t *t, const uint16_t *w, const
 }
 #endif
 
+/* An ARMED line's target placement, shared by the window's phase and the early one: the target write, the
+ * owed greys, the line's byte (WANT off, the age off too when a target changed; the band's WANT count is merged
+ * once a row by the caller, not by a put a line: an ARMED line stays ARMED). */
+static inline void ln_place_armed(epd_pk *k, epd_ln_part *o, uint8_t *lr, int lx, unsigned b, size_t q, const uint8_t *gr, int y, int chk,
+                                  int *rwant, int *rch, long *rtgt)
+{
+    int x0 = lx * EPD_LN_PX;
+    uint8_t *t = k->T + q + x0;
+    unsigned lo, hi, n, ch = ln_armed_line(t, gr + x0, &lo, &hi, &n);
+    if (n) ln_owe_line(o, x0 + (int)lo, x0 + (int)hi + 1, y, n);
+    if (chk) {
+        const uint16_t *w = k->W + q + x0;
+        for (int i = 0; i < EPD_LN_PX; i++) o->finarmed += w[i] == EPD_PK_FIN;
+    }
+    lr[lx] = (uint8_t)(ch ? (b & ~(EPD_LN_WANT | 0xF8u)) : (b & ~EPD_LN_WANT));
+    *rwant += (b & EPD_LN_WANT) != 0;
+    *rch |= ch;
+    *rtgt += ch;
+}
+
 void epd_line_place(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_rect pr, int y0, int y1, int mark, int wopen, unsigned dbands, int chk,
                     epd_ln_part *o)
 {
@@ -681,18 +701,7 @@ void epd_line_place(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_r
                 continue;
             }
             if (st == EPD_LN_ARMED) {           /* the target write: black/white where it differs, greys owed */
-                unsigned lo, hi, n, ch = ln_armed_line(t, gp, &lo, &hi, &n);
-                if (n) ln_owe_line(o, x0 + (int)lo, x0 + (int)hi + 1, y, n);
-                if (chk) {
-                    const uint16_t *w = k->W + q + x0;
-                    for (int i = 0; i < EPD_LN_PX; i++) o->finarmed += w[i] == EPD_PK_FIN;
-                }
-                /* (the line's byte: WANT off, the age off too when a target changed; the band's WANT count
-                 * is merged once a row, not by a put a line: an ARMED line stays ARMED) */
-                lr[lx] = (uint8_t)(ch ? (b & ~(EPD_LN_WANT | 0xF8u)) : (b & ~EPD_LN_WANT));
-                rwant += (b & EPD_LN_WANT) != 0;
-                rch |= ch;
-                rtgt += ch;
+                ln_place_armed(k, o, lr, lx, b, q, gr, y, chk, &rwant, &rch, &rtgt);
                 continue;
             }
             /* PARKED: place */
@@ -988,6 +997,36 @@ unsigned epd_ln_want_bands(const epd_lines *L)
     unsigned m = 0;
     for (int b = 0; b < EPD_LN_NB; b++) m |= (unsigned)(L->c.want[b] > 0) << b;
     return m;
+}
+
+/* the early target phase (lane_early): epd_line_place's ARMED branch alone (the same ln_place_armed, one
+ * implementation), over the lines with WANT. T and L only: no D, no W, no PARKED line (a fresh arm belongs to
+ * the window), no EVICTING one (it keeps its WANT, placed after its takeover). */
+void epd_line_place_early(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_rect pr, int y0, int y1, int chk, epd_ln_part *o)
+{
+    EPD_WIN_T(e->pk);   /* (T: in the window, or while a frame in flight reads no T) */
+    epd_pk *k = e->pk;
+    memset(o, 0, sizeof *o);
+    o->dy0 = o->ty0 = EPD_H;
+    int l0, l1;
+    if (!ln_cols(pr, &l0, &l1)) return;
+    if (y0 < pr.y) y0 = pr.y;
+    if (y1 > pr.y + pr.h) y1 = pr.y + pr.h;
+    for (int y = y0; y < y1; y++) {
+        uint8_t *lr = L->l + (size_t)y * EPD_LN_W;
+        size_t q = (size_t)y * EPD_PK_S;
+        const uint8_t *gr = g + (size_t)y * gs;
+        int rwant = 0, rch = 0;
+        long rtgt = 0;
+        for (int lx = l0; lx < l1; lx++) {
+            unsigned b = lr[lx];
+            if ((b & EPD_LN_STATE) != EPD_LN_ARMED || !(b & EPD_LN_WANT)) continue;
+            ln_place_armed(k, o, lr, lx, b, q, gr, y, chk, &rwant, &rch, &rtgt);
+        }
+        o->d.want[y / EPD_LN_BAND] -= rwant;
+        if (rch) ln_rows(&o->ty0, &o->ty1, y);
+        o->targeted += rtgt;
+    }
 }
 
 long epd_stag_active(const epd_stag *s)
