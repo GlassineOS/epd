@@ -4260,6 +4260,7 @@ void epd_stream_set_content(epd_stream *s, const uint8_t *grey, int stride)
 static uint32_t stream_submit(epd_stream *s, epd_rect r, int mode, int full, int ink);
 uint32_t epd_stream_submit(epd_stream *s, epd_rect r, int mode, int full) { return stream_submit(s, r, mode, full, 0); }
 uint32_t epd_stream_submit_ink(epd_stream *s, epd_rect r, int mode, int full) { return stream_submit(s, r, mode, full, 1); }
+#define FLASH_PAD 16     /* px (stream_submit, full 2) */
 static uint32_t stream_submit(epd_stream *s, epd_rect r, int mode, int full, int ink)
 {
     if (r.x < 0) { r.w += r.x; r.x = 0; }
@@ -4267,6 +4268,14 @@ static uint32_t stream_submit(epd_stream *s, epd_rect r, int mode, int full, int
     if (r.x + r.w > EPD_W) r.w = EPD_W - r.x;
     if (r.y + r.h > EPD_H) r.h = EPD_H - r.y;
     if (r.w <= 0 || r.h <= 0 || !s->g) return 0;
+    if (full == 2) {
+        /* a flash of the stale pixels (a run's end): the lanes drive a word (8 px) and the lead (8 px) past
+         * the update they carry, so up to 16 px around a moved box are stale too (DC up to ~100 frames,
+         * epd-resid-test); only stale pixels are driven, so the wider rect costs nothing elsewhere */
+        int x0 = r.x - FLASH_PAD, y0 = r.y - FLASH_PAD, x1 = r.x + r.w + FLASH_PAD, y1 = r.y + r.h + FLASH_PAD;
+        r.x = x0 < 0 ? 0 : x0; r.y = y0 < 0 ? 0 : y0;
+        r.w = (x1 > EPD_W ? EPD_W : x1) - r.x; r.h = (y1 > EPD_H ? EPD_H : y1) - r.y;
+    }
     struct inmsg m = { .kind = IN_SUBMIT, .r = r, .mode = mode, .full = full, .ink = ink };
     memcpy(m.org, origin_tl, sizeof m.org);
     if (epd_stream_inbox) { inbox_put(s, &m); return m.id; }     /* (the stream's id; the engine's stays inside) */
@@ -4317,6 +4326,14 @@ void epd_stream_dc_map(epd_stream *s, int16_t *dc, uint8_t *level, uint8_t *op, 
     pk_quiet(s);
     epd_state_get(&s->e, level, NULL, NULL, op, dc, NULL);
     if (r) *r = s->e.op_r;
+    pthread_mutex_unlock(&s->mu);
+}
+
+void epd_stream_stale_map(epd_stream *s, uint8_t *stale)
+{
+    pthread_mutex_lock(&s->mu);
+    pk_quiet(s);
+    epd_state_get(&s->e, NULL, NULL, NULL, NULL, NULL, stale);
     pthread_mutex_unlock(&s->mu);
 }
 

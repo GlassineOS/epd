@@ -146,6 +146,8 @@ void epd_stream_dc(epd_stream *s, int limit, int *max_abs, long *over);
 /* the DC record (panel order, EPD_W x EPD_H) and the levels, copied under the lock */
 /* op (may be NULL): the panel model, drive frames from black 0..*r (op_r) */
 void epd_stream_dc_map(epd_stream *s, int16_t *dc, uint8_t *level, uint8_t *op, int *r);
+/* the pixels no exact update (GC16/GL16 to their level) has reached since a partial touched them: 1 each (EPD_W * EPD_H) */
+void epd_stream_stale_map(epd_stream *s, uint8_t *stale);
 /* matched cuts (epd_set_matched) on/off; pixels given a matched length so far */
 void epd_stream_set_matched(epd_stream *s, int on);
 void epd_stream_set_matched_rule(epd_stream *s, int from, int cap);    /* epd_set_matched_rule */

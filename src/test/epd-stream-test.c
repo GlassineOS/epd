@@ -922,8 +922,15 @@ static int stagger_suite(const char *wbf)
             scroll(s, 2, 2 + k);
             for (int y = 60; y < 1360; y++)
                 for (int x = 0; x < EPD_W; x++) grey[(size_t)y * EPD_W + x] = ((x / 13 + y / 19 + k) % 3) ? 0xff : 0;
+            epd_stats sa, sb;
+            epd_stream_stats(s, &sa);
             epd_stream_submit(s, (epd_rect){ 0, 60, EPD_W, 1300 }, EPD_MODE_A2LEN(EPD_A2, 3), 0);
-            usleep(20000);
+            /* (off once the lanes took the step, not after a fixed 20 ms: that missed the step on a busy host) */
+            for (int w = 0; w < 200; w++) {
+                usleep(500);
+                epd_stream_stats(s, &sb);
+                if (sb.stag_lane_arms > sa.stag_lane_arms) break;
+            }
             epd_stream_stagger = 0;
             epd_stream_wait_idle(s);
             usleep(300000);
