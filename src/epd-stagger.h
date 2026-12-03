@@ -445,6 +445,11 @@ unsigned epd_line_cut(const epd_lines *L, epd_rect r, unsigned age, unsigned bad
 /* how many lines of pr in each state (n[EPD_LN_PARKED] and so on; want: those
  * with WANT only) */
 void epd_line_counts(const epd_lines *L, epd_rect pr, int want, long n[4]);
+/* what epd_line_counts' PARKED + ARMED can be at most, from the band counters
+ * alone (no scan of the lines): want: the WANT lines of the bands pr touches
+ * (the lines of pr when it is 0), at most the lines of pr. Exact when those
+ * bands hold nothing wanting outside pr and no line of pr is EVICTING */
+long epd_line_bound(const epd_lines *L, epd_rect pr, int want);
 /* the bands (bit b = band b) with a line EVICTING */
 unsigned epd_ln_evict_bands(const epd_lines *L);
 

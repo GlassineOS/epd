@@ -2425,10 +2425,11 @@ static void lane_place(epd_stream *s, epd_rect pr, int mark)
      * line EVICTING (the whole-box clean while any evict was out was 3.07 ms
      * a frame in a scroll) */
     double t0 = now();
-    long nst[4];
-    epd_line_counts(&s->stg.L, pr, !mark, nst);
-    long npl = nst[EPD_LN_PARKED] + nst[EPD_LN_ARMED];
-    int fr = nst[EPD_LN_PARKED] > 0;
+    /* the lines to place, from the band counters (no scan of the box's lines under the lock): at most
+     * what the box and the WANT counts of its bands allow. It only picks one part or the pool, and the
+     * result is the same either way (banded == serial) */
+    long npl = epd_line_bound(&s->stg.L, pr, !mark);
+    int fr = npl > 0;                   /* (a line may be PARKED, and armed) */
     int thr = __atomic_load_n(&epd_stream_lane_par_lines, __ATOMIC_RELAXED);
     int nj = thr > 0 && npl >= thr && epd_stream_nwork > 1 ? epd_stream_nwork : 1;
     if (nj > NREND) nj = NREND;
