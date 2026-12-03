@@ -117,6 +117,15 @@ $B/epd-stagger-test "$WBF" > "$V/stagger-cpu.log" && tail -1 "$V/stagger-cpu.log
 c -o $B/epd-line-test ../epd-engine.c ../epd-stagger.c epd-line-test.c
 $B/epd-line-test "$WBF" > "$V/line.log" && tail -1 "$V/line.log" || { tail -20 "$V/line.log"; false; }
 c -o $B/epd-jit-test epd-jit-test.c
+# the early target phase (lane_early): epd_line_place_early == epd_line_place on the ARMED lines with WANT and
+# nothing else touched, in parts == one part, the host assertions (EPD_WIN_T, EPD_WIN)
+c -DEPD_HOST -o $B/epd-early-line-test ../epd-engine.c ../epd-stagger.c epd-early-line-test.c -lpthread
+$B/epd-early-line-test "$WBF" 12 > "$V/early-line.log" && tail -1 "$V/early-line.log" || { tail -20 "$V/early-line.log"; false; }
+if ${CC:-cc} -O1 -g -fsanitize=thread -DEPD_HOST -o $B/epd-early-line-tsan ../epd-engine.c ../epd-stagger.c epd-early-line-test.c -lpthread 2>/dev/null; then
+    TSAN_OPTIONS="halt_on_error=1" $B/epd-early-line-tsan "$WBF" 4 > "$V/early-line-tsan.log" 2>&1 && echo "epd-early-line: the parts on threads under ThreadSanitizer: no race" || { tail -30 "$V/early-line-tsan.log"; false; }
+else
+    echo "epd-early-line tsan: skipped (no -fsanitize=thread)"
+fi
 $B/epd-jit-test
 
 # the drive loop against epd-drm.c's fake DRM device (-DEPD_HOST)
@@ -279,6 +288,17 @@ elif [ $r = 0 ] && grep -q 'stagger_ctl 4: bit planes' "$sl" && grep -q 'epd-str
         grep -q 'epd-stream host: ok' "$V/stream-stagger-ov.log" && grep 'epd-stream host: stagger (lanes' "$V/stream-stagger-ov.log" | sed 's/^/drive_overlap: /' ||
         { tail -30 "$V/stream-stagger-ov.log"; echo "epd-stream stagger (drive_overlap): FAIL"; false; }
 else tail -30 "$sl"; echo "epd-stream stagger: FAIL"; false; fi
+# lane_early (the next frame's target phase on ARMED lines beside the GPU's work): content at random times
+# against the fence and the flip with the knob off, win, flight; stagger=check on every frame, 0 differ; then the
+# negative control (an early write forced into a frame that packs the same rows must be reported)
+if [ $r = 0 ] && grep -q 'stagger_ctl 4: bit planes' "$sl"; then
+    r=0; GLASSINE_CLAIM_STATE=packed STAG_CTL4=1 STAG_STRIPE=0 $B/epd-stream-stagger "$WBF" 1 early > "$V/early.log" 2>&1 || r=$?
+    if [ $r = 0 ] && grep -q 'epd-stream host: early ok' "$V/early.log"; then grep 'epd-stream host: early' "$V/early.log"
+    else tail -30 "$V/early.log"; echo "epd-stream early: FAIL"; false; fi
+    r=0; GLASSINE_EARLY_BREAK=1 GLASSINE_CLAIM_STATE=packed STAG_CTL4=1 STAG_STRIPE=0 $B/epd-stream-stagger "$WBF" 1 early-break > "$V/early-break.log" 2>&1 || r=$?
+    if [ $r = 0 ] && grep -q 'epd-stream host: early ok' "$V/early-break.log"; then grep 'epd-stream host: early (' "$V/early-break.log"
+    else tail -30 "$V/early-break.log"; echo "epd-stream early (negative control): FAIL"; false; fi
+else echo "epd-stream early: skipped (no device configuration)"; fi
 # the LUT engine beside the lanes (the same device configuration on the fake
 # device; mixed frames on the GPU, each compared whole with the CPU reference): a GC16 beside a scroll
 # (past its end), a clock tick every 85 frames, a GC16 whose lines arm before its claim, the

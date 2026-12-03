@@ -1036,6 +1036,109 @@ static int stagger_suite(const char *wbf)
     fprintf(stderr, "epd-stream host: %s (%d failures)\n", fails ? "FAIL" : "ok", fails);
     return fails != 0;
 }
+
+/* scene `early` (-DEPD_GPU; lane_early): content that arrives at random times
+ * against the fence and the flip (the plane rewritten and submitted 0..28 ms
+ * apart, now and then two in a row), with lane_early off, then win, then
+ * flight, stagger=check on every frame: every frame's words read back and
+ * compared with the reference twin's (0 differ, no self or state difference),
+ * the early jobs really ran, drained == the plane, no evict waited out.
+ * Scene `early-break` (GLASSINE_EARLY_BREAK=1): the negative control, an early
+ * write forced into the flight of a frame that packs the same rows: the check
+ * must report differences. */
+static unsigned e_rs = 7;
+static unsigned e_rnd(void) { e_rs ^= e_rs << 13; e_rs ^= e_rs >> 17; e_rs ^= e_rs << 5; return e_rs; }
+static void e_content(int i, epd_rect r)
+{
+    for (int y = r.y; y < r.y + r.h; y++)
+        for (int x = 0; x < EPD_W; x++) {
+            int k = (x / 11 + y / 17 + i * 4) % 6;
+            grey[(size_t)y * EPD_W + x] = k ? 0xff : 0;
+        }
+}
+/* (a rect of 150..1300 rows from row 60: the jobs' predicted lengths fall on both sides of the deadline) */
+static epd_rect e_rect(void)
+{
+    static const int hs[4] = { 150, 330, 600, 1300 };
+    return (epd_rect){ 0, 60, EPD_W, hs[e_rnd() % 4] };
+}
+static void e_run(epd_stream *s, int n)
+{
+    for (int i = 0; i < n; i++) {
+        epd_rect r = e_rect();
+        e_content(i, r);
+        epd_stream_submit(s, r, EPD_MODE_A2LEN(EPD_A2, 3), 0);
+        if (e_rnd() % 7 == 0) {                 /* (a second one right behind) */
+            r = e_rect();
+            e_content(i + 1000, r);
+            epd_stream_submit(s, r, EPD_MODE_A2LEN(EPD_A2, 3), 0);
+        }
+        usleep(e_rnd() % 28000);
+    }
+}
+#undef D
+#define D(f) ((unsigned long long)(s1.f - s0.f))
+static int early_suite(const char *wbf, int brk)
+{
+    double t0 = hnow();
+    setenv("GLASSINE_STAG_CHECK_EVERY", "1", 1);
+    epd_stream_gpu = 1;
+    epd_stream_stagger = 1;
+    epd_stream_stag_check = 1;
+    epd_stream_stag_ctl = 4;
+    epd_stream_stag_payrule = 1;
+    epd_stream_stag_cap = 3;
+    epd_stream_stag_stripe = 0;
+    if (getenv("EARLY_SEED")) e_rs = (unsigned)atoi(getenv("EARLY_SEED")) | 1;
+    int rounds = getenv("EARLY_ROUNDS") ? atoi(getenv("EARLY_ROUNDS")) : 90;
+    epd_stream *s = hopen(wbf, 1);
+    if (epd_stream_gpu_dead(s)) { fprintf(stderr, "epd-stream host: early: no GPU drive frames (skipped)\n"); epd_stream_close(s); return 0; }
+    hfill((epd_rect){ 1800, 1380, 40, 20 }, 0);
+    epd_stream_submit(s, (epd_rect){ 1800, 1380, 40, 20 }, EPD_DU, 0);
+    epd_stream_wait_idle(s);
+    static const char *const nm[3] = { "off", "win", "flight" };
+    for (int mode = brk ? 2 : 0; mode <= 2; mode++) {
+        epd_stream_lane_early = mode;
+        epd_stats s0, s1;
+        epd_stream_stats(s, &s0);
+        e_run(s, rounds);
+        epd_stream_wait_idle(s);
+        usleep(300000);
+        epd_stream_wait_idle(s);
+        epd_stream_stats(s, &s1);
+        static int16_t dc[EPD_W * EPD_H];
+        static uint8_t lv[EPD_W * EPD_H];
+        int r;
+        epd_stream_dc_map(s, dc, lv, NULL, &r);
+        long ng = 0;
+        for (size_t i = 0; i < sizeof lv; i++) ng += lv[i] != (grey[i] & 0xF0) >> 3;
+        unsigned long long cf = D(stag_chk_frames), bad = D(stag_chk_frames_bad), sb = D(stag_chk_self_bad), stb = D(stag_chk_state_bad);
+        unsigned long long ja = D(stag_early_n[0]), jb = D(stag_early_n[1]), df = D(stag_early_defer), lt = D(stag_early_late);
+        fprintf(stderr, "epd-stream host: early (%s%s): %llu steps, check %llu frames (%llu differ, state %llu, self %llu); "
+                "jobs after the fence %llu, in a flight %llu, held %llu, joined late %llu; %ld pixels not the plane's\n",
+                nm[mode], brk ? ", forced write" : "", D(stag_subs), cf, bad, stb, sb, ja, jb, df, lt, ng);
+        CHECK(D(stag_subs) >= 4, "early (%s): %llu steps (the case not reached)", nm[mode], D(stag_subs));
+        CHECK(cf > 0, "early (%s): no frames compared", nm[mode]);
+        if (brk) {
+            if (ja + jb == 0) CHECK(0, "early (%s): no early job ran (the control did not fire)", nm[mode]);
+            else CHECK(bad + sb + stb > 0, "early (%s): a write forced into a frame that packs the same rows was not reported (%llu jobs)", nm[mode], ja + jb);
+        } else {
+            CHECK(bad == 0 && sb == 0 && stb == 0, "early (%s): check differences", nm[mode]);
+            CHECK(ng == 0, "early (%s): drained, %ld pixels not the plane's", nm[mode], ng);
+            CHECK(!D(stag_rest_late), "early (%s): %llu evicts waited out", nm[mode], D(stag_rest_late));
+            if (mode == 0) CHECK(ja + jb == 0, "early (off): %llu jobs ran", ja + jb);
+            if (mode == 1) CHECK(ja + df > 0 && jb == 0, "early (win): %llu jobs after the fence, %llu held, %llu in a flight (the case not reached)", ja, df, jb);
+            if (mode == 2) CHECK(ja + jb > 0, "early (flight): no job ran (the case not reached)");
+        }
+    }
+    memset(grey, 0xff, sizeof grey);
+    epd_stream_lane_early = 0;
+    epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 0);
+    epd_stream_wait_idle(s);
+    epd_stream_close(s);
+    fprintf(stderr, "epd-stream host: early %s (%d failures, %.1f s)\n", fails ? "FAIL" : "ok", fails, hnow() - t0);
+    return fails != 0;
+}
 #endif
 #endif
 
@@ -1070,6 +1173,8 @@ int main(int argc, char **argv)
     if (!strcmp(scene, "host")) return host_suite(argv[1]);
 #ifdef EPD_GPU
     if (!strcmp(scene, "stagger")) return stagger_suite(argv[1]);
+    if (!strcmp(scene, "early")) return early_suite(argv[1], 0);
+    if (!strcmp(scene, "early-break")) return early_suite(argv[1], 1);
 #endif
 #endif
     int hv = atoi(argv[2]);
