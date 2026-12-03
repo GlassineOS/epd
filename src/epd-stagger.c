@@ -828,6 +828,17 @@ void epd_line_counts(const epd_lines *L, epd_rect pr, int want, long n[4])
     }
 }
 
+long epd_line_bound(const epd_lines *L, epd_rect pr, int want)
+{
+    int l0, l1;
+    pr = clip(pr);
+    if (!ln_cols(pr, &l0, &l1)) return 0;
+    long all = (long)(l1 - l0) * pr.h, w = 0;
+    if (!want) return all;
+    for (int b = pr.y / EPD_LN_BAND; b <= (pr.y + pr.h - 1) / EPD_LN_BAND; b++) w += L->c.want[b];
+    return w < all ? w : all;
+}
+
 unsigned epd_ln_evict_bands(const epd_lines *L)
 {
     unsigned m = 0;

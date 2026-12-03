@@ -791,6 +791,30 @@ static void part1(int steps)
     run_end("part 1's run end");
 }
 
+/* epd_line_bound (what picks the pool in the target phase): never below the exact count of PARKED + ARMED
+ * lines, never above the lines of the box; the whole panel's WANT lines counted from the bands alone */
+static void bound_test(void)
+{
+    long nb = 0, nex = 0;
+    for (int i = 0; i < 400; i++) {
+        epd_rect r = i % 8 == 0 ? (epd_rect){ 0, 0, EPD_W, EPD_H } : rnd_rect(i % 3 ? 500 : EPD_W, i % 5 ? 300 : EPD_H), pr = epd_stag_lane_pad(r);
+        for (int want = 0; want < 2; want++) {
+            long n[4];
+            epd_line_counts(&L, pr, want, n);
+            long ex = n[EPD_LN_PARKED] + n[EPD_LN_ARMED], b = epd_line_bound(&L, pr, want), all = (long)(pr.w / EPD_LN_PX) * pr.h;
+            if (b < ex || b > all) FAIL("bound: %ld for a box of %ld lines holding %ld (want %d)", b, all, ex, want);
+            nb++;
+            nex += b == ex;
+        }
+    }
+    long n[4];
+    epd_line_counts(&L, (epd_rect){ 0, 0, EPD_W, EPD_H }, 1, n);
+    long w = n[0] + n[1] + n[2];
+    if (epd_line_bound(&L, (epd_rect){ 0, 0, EPD_W, EPD_H }, 1) != w) FAIL("bound: the whole panel's WANT lines %ld, from the bands %ld", w, epd_line_bound(&L, (epd_rect){ 0, 0, EPD_W, EPD_H }, 1));
+    if (epd_line_bound(&L, (epd_rect){ 0, 0, EPD_W, EPD_H }, 0) != (long)EPD_LN_N) FAIL("bound: the whole panel's lines");
+    printf("epd-line: bound: %ld counts from the band counters, none below the exact count (%ld equal)\n", nb, nex);
+}
+
 /* epd_line_place's dbands: the D rows to clean are those with a fresh arm and every row of the bands asked for */
 static void dband_test(void)
 {
@@ -896,6 +920,7 @@ int main(int argc, char **argv)
              n_arm, n_tgt, n_wait, n_busy, n_take_want, n_owed, n_lut, n_rest, n_lost, n_greyarm, n_lostwant);
     if (!n_band) FAIL("no banded phase compared with the serial one");
     else printf("epd-line: the target phase in parts on threads == one part, bit for bit (T, D, W, L, counters): %ld places\n", n_band);
+    bound_test();
     dband_test();
     printf("epd-line: %s (%ld failures)\n", bad ? "FAILED" : "ok", bad);
     return bad ? 1 : 0;
