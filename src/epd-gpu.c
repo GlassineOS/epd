@@ -2426,7 +2426,11 @@ static void b4_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, struct targe
             g->glDispatchCompute((GLuint)(k1 - k0 + 31) / 32, (GLuint)(y1 - y0 + 3) / 4 + 2, 1);
         }
         if (tm) g->sg.end_q(0x88BF);
-        g->glMemoryBarrier(GL_ALL_BARRIER_BITS);
+        /* (an even frame's visit follows: it reads and writes S only, the pack reads T and writes
+         * Q only, and the barrier after the visit orders both against the lanes. Every barrier
+         * bit but the texture/buffer updates is a whole-batch flush in Mesa's freedreno
+         * (fd_memory_barrier), so a barrier saved is a submit saved; narrowing its bits is not) */
+        if (f % 2) g->glMemoryBarrier(GL_ALL_BARRIER_BITS);
         ms[0] = -1;
     }
     int M = bp4_vm(p), hc = p->htop > 0 ? (p->htop < p->pcap ? p->htop : p->pcap) : 0;
