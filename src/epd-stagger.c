@@ -504,7 +504,7 @@ static inline void ln_rows(int *a, int *b, int y)
 /* the level the plane's byte asks for (the claim's levels_of: (g >> 4) << 1) */
 static inline unsigned ln_lev(uint8_t g) { return (unsigned)(g & 0xF0) >> 3; }
 
-void epd_line_place(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_rect pr, int y0, int y1, int mark, int wopen, int dall, int chk,
+void epd_line_place(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_rect pr, int y0, int y1, int mark, int wopen, unsigned dbands, int chk,
                     epd_ln_part *o)
 {
     EPD_WIN(e->pk);     /* (T, D: in the window only, I8) */
@@ -519,7 +519,7 @@ void epd_line_place(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_r
         uint8_t *lr = L->l + (size_t)y * EPD_LN_W;
         size_t q = (size_t)y * EPD_PK_S;
         const uint8_t *gr = g + (size_t)y * gs;
-        if (dall) ln_rows(&o->dy0, &o->dy1, y);
+        if (dbands >> (y / EPD_LN_BAND) & 1) ln_rows(&o->dy0, &o->dy1, y);
         for (int lx = l0; lx < l1; lx++) {
             unsigned b = lr[lx], st = b & EPD_LN_STATE;
             if (!mark && !(b & EPD_LN_WANT)) continue;
@@ -826,6 +826,13 @@ void epd_line_counts(const epd_lines *L, epd_rect pr, int want, long n[4])
         for (int lx = l0; lx < l1; lx++)
             if (!want || (lr[lx] & EPD_LN_WANT)) n[lr[lx] & EPD_LN_STATE]++;
     }
+}
+
+unsigned epd_ln_evict_bands(const epd_lines *L)
+{
+    unsigned m = 0;
+    for (int b = 0; b < EPD_LN_NB; b++) m |= (unsigned)(L->c.evicting[b] > 0) << b;
+    return m;
 }
 
 long epd_stag_active(const epd_stag *s)

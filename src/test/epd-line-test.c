@@ -791,6 +791,38 @@ static void part1(int steps)
     run_end("part 1's run end");
 }
 
+/* epd_line_place's dbands: the D rows to clean are those with a fresh arm and every row of the bands asked for */
+static void dband_test(void)
+{
+    reset_page(1);
+    epd_rect pr = { 0, 64, EPD_W, 256 };        /* rows 64 .. 319: bands 1 .. 4 */
+    for (int y = pr.y; y < pr.y + pr.h; y++) memset(G + (size_t)y * EPD_W, 0, EPD_W);
+    epd_ln_part o;
+    epd_line_place(&E, &L, G, EPD_W, pr, pr.y, pr.y + pr.h, 1, 0, 0, 0, &o);
+    epd_ln_count_add(&L.c, &o.d);
+    if (o.wrote_w) epd_pk_w_sync(&E);
+    if (!o.armed || o.dy0 != pr.y || o.dy1 != pr.y + pr.h) FAIL("dbands: %ld lines armed, D rows %d..%d (the case not reached)", o.armed, o.dy0, o.dy1);
+    for (int y = pr.y; y < pr.y + pr.h; y++) memset(G + (size_t)y * EPD_W, 0xFF, EPD_W);
+    static const unsigned masks[] = { 0, 1u << 2, 1u << 2 | 1u << 3, 1u << 0 | 1u << 7, 1u << 1 | 1u << 4, ~0u };
+    for (unsigned i = 0; i < sizeof masks / sizeof *masks; i++) {
+        epd_line_place(&E, &L, G, EPD_W, pr, pr.y, pr.y + pr.h, 1, 0, masks[i], 0, &o);
+        epd_ln_count_add(&L.c, &o.d);
+        int lo = EPD_H, hi = 0;
+        for (int b = 1; b <= 4; b++)
+            if (masks[i] >> b & 1) {
+                if (b * EPD_LN_BAND < lo) lo = b * EPD_LN_BAND;
+                if ((b + 1) * EPD_LN_BAND > hi) hi = (b + 1) * EPD_LN_BAND;
+            }
+        if (lo < pr.y) lo = pr.y;
+        if (hi > pr.y + pr.h) hi = pr.y + pr.h;
+        int none = hi <= lo;
+        if (o.armed) FAIL("dbands %#x: %ld lines armed (the lines were armed already)", masks[i], o.armed);
+        else if (none ? o.dy1 > o.dy0 : (o.dy0 != lo || o.dy1 != hi))
+            FAIL("dbands %#x: D rows %d..%d, wanted %d..%d", masks[i], o.dy0, o.dy1, none ? 0 : lo, none ? 0 : hi);
+    }
+    printf("epd-line: dbands: the D rows to clean are the fresh arms' and the bands asked for, nothing else\n");
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) { fprintf(stderr, "usage: %s <eink_waveform.wbf> [steps] [seed]\n", argv[0]); return 2; }
@@ -864,6 +896,7 @@ int main(int argc, char **argv)
              n_arm, n_tgt, n_wait, n_busy, n_take_want, n_owed, n_lut, n_rest, n_lost, n_greyarm, n_lostwant);
     if (!n_band) FAIL("no banded phase compared with the serial one");
     else printf("epd-line: the target phase in parts on threads == one part, bit for bit (T, D, W, L, counters): %ld places\n", n_band);
+    dband_test();
     printf("epd-line: %s (%ld failures)\n", bad ? "FAILED" : "ok", bad);
     return bad ? 1 : 0;
 }
