@@ -1078,8 +1078,11 @@ static void e_run(epd_stream *s, int n)
 }
 #undef D
 #define D(f) ((unsigned long long)(s1.f - s0.f))
-static int early_suite(const char *wbf, int brk)
+static int early_suite(const char *wbf, int kind)    /* 0 the learned estimate, 1 the negative control, 2 jobs always fit, 3 never fit */
 {
+    int brk = kind == 1;
+    if (kind == 2) setenv("GLASSINE_EARLY_NSL", "1", 1);
+    if (kind == 3) setenv("GLASSINE_EARLY_NSL", "1000000", 1);
     double t0 = hnow();
     setenv("GLASSINE_STAG_CHECK_EVERY", "1", 1);
     epd_stream_gpu = 1;
@@ -1113,10 +1116,10 @@ static int early_suite(const char *wbf, int brk)
         long ng = 0;
         for (size_t i = 0; i < sizeof lv; i++) ng += lv[i] != (grey[i] & 0xF0) >> 3;
         unsigned long long cf = D(stag_chk_frames), bad = D(stag_chk_frames_bad), sb = D(stag_chk_self_bad), stb = D(stag_chk_state_bad);
-        unsigned long long ja = D(stag_early_n[0]), jb = D(stag_early_n[1]), df = D(stag_early_defer), lt = D(stag_early_late);
+        unsigned long long ja = D(stag_early_n[0]), jb = D(stag_early_n[1]), df = D(stag_early_defer), lt = D(stag_early_late), ms = D(stag_early_missed);
         fprintf(stderr, "epd-stream host: early (%s%s): %llu steps, check %llu frames (%llu differ, state %llu, self %llu); "
-                "jobs after the fence %llu, in a flight %llu, held %llu, joined late %llu; %ld pixels not the plane's\n",
-                nm[mode], brk ? ", forced write" : "", D(stag_subs), cf, bad, stb, sb, ja, jb, df, lt, ng);
+                "jobs after the fence %llu, in a flight %llu, held %llu (then no job %llu), joined late %llu; %ld pixels not the plane's\n",
+                nm[mode], kind == 1 ? ", forced write" : kind == 2 ? ", jobs always fit" : kind == 3 ? ", jobs never fit" : "", D(stag_subs), cf, bad, stb, sb, ja, jb, df, ms, lt, ng);
         CHECK(D(stag_subs) >= 4, "early (%s): %llu steps (the case not reached)", nm[mode], D(stag_subs));
         CHECK(cf > 0, "early (%s): no frames compared", nm[mode]);
         if (brk) {
@@ -1127,8 +1130,10 @@ static int early_suite(const char *wbf, int brk)
             CHECK(ng == 0, "early (%s): drained, %ld pixels not the plane's", nm[mode], ng);
             CHECK(!D(stag_rest_late), "early (%s): %llu evicts waited out", nm[mode], D(stag_rest_late));
             if (mode == 0) CHECK(ja + jb == 0, "early (off): %llu jobs ran", ja + jb);
-            if (mode == 1) CHECK(ja + df > 0 && jb == 0, "early (win): %llu jobs after the fence, %llu held, %llu in a flight (the case not reached)", ja, df, jb);
-            if (mode == 2) CHECK(ja + jb > 0, "early (flight): no job ran (the case not reached)");
+            if (mode == 1) CHECK(jb == 0, "early (win): %llu jobs in a flight", jb);
+            if (kind == 2 && mode == 1) CHECK(ja > 0, "early (win, always fit): no job after the fence (%llu held)", df);
+            if (kind == 2 && mode == 2) CHECK(ja > 0 && jb > 0, "early (flight, always fit): %llu jobs after the fence, %llu in a flight (%llu held)", ja, jb, df);
+            if (kind == 3 && mode > 0) CHECK(ja + jb == 0 && df == 0 && ms == 0, "early (%s, never fit): %llu jobs, %llu held (a hold for content that never fits)", nm[mode], ja + jb, df);
         }
     }
     memset(grey, 0xff, sizeof grey);
@@ -1175,6 +1180,8 @@ int main(int argc, char **argv)
     if (!strcmp(scene, "stagger")) return stagger_suite(argv[1]);
     if (!strcmp(scene, "early")) return early_suite(argv[1], 0);
     if (!strcmp(scene, "early-break")) return early_suite(argv[1], 1);
+    if (!strcmp(scene, "early-fit")) return early_suite(argv[1], 2);
+    if (!strcmp(scene, "early-never")) return early_suite(argv[1], 3);
 #endif
 #endif
     int hv = atoi(argv[2]);

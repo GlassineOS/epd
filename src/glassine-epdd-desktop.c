@@ -5566,7 +5566,7 @@ int main(int argc, char **argv)
                             (unsigned long long)es.stag_ph_n[1], (unsigned long long)es.stag_ph_lines[1], es.stag_ph_n[1] ? es.stag_ph_ms[1] / es.stag_ph_n[1] : 0, es.stag_ph_ms_max[1],
                             es.stag_ph_lines[1] ? es.stag_ph_ms[1] * 1e6 / es.stag_ph_lines[1] : 0,
                             __atomic_load_n(&epd_stream_lane_par_lines, __ATOMIC_RELAXED));
-                if (es.stag_early_n[0] + es.stag_early_n[1] + es.stag_early_defer)
+                if (es.stag_early_n[0] + es.stag_early_n[1] + es.stag_early_defer + es.stag_early_no[0])
                     fprintf(stderr, "glassine-epdd-desktop: stagger early: after the fence %llu jobs (%llu lines, avg %.3f max %.2f ms), "
                             "in a frame's flight %llu (%llu lines, avg %.3f max %.2f ms); held one frame %llu, joined late %llu (waited %.2f ms in all); "
                             "lane_early=%d\n",
@@ -5576,6 +5576,12 @@ int main(int argc, char **argv)
                             es.stag_early_n[1] ? es.stag_early_ms[1] / es.stag_early_n[1] : 0, es.stag_early_ms_max[1],
                             (unsigned long long)es.stag_early_defer, (unsigned long long)es.stag_early_late, es.stag_early_wait_ms,
                             __atomic_load_n(&epd_stream_lane_early, __ATOMIC_RELAXED));
+                if (es.stag_early_no[0] + es.stag_early_no[1] + es.stag_early_no[2] + es.stag_early_no[3] + es.stag_early_no[4] + es.stag_early_no[5] + es.stag_early_no[6])
+                    fprintf(stderr, "glassine-epdd-desktop: stagger early refused: deadline %llu, pool busy %llu, small %llu, not qualified %llu, evict/mixed %llu, "
+                            "packed frame %llu, no estimate %llu; held and then no job %llu\n",
+                            (unsigned long long)es.stag_early_no[0], (unsigned long long)es.stag_early_no[1], (unsigned long long)es.stag_early_no[2],
+                            (unsigned long long)es.stag_early_no[3], (unsigned long long)es.stag_early_no[4], (unsigned long long)es.stag_early_no[5],
+                            (unsigned long long)es.stag_early_no[6], (unsigned long long)es.stag_early_missed);
                 if (es.stag_rest_evicts)
                     fprintf(stderr, "glassine-epdd-desktop: stagger rests: %llu evicts (%llu lines), %llu lines taken over (%.1f frames after an evict on avg), "
                             "%llu takeovers forced, their row work %.1f ms in all, max %.2f ms, %llu row passes on the pool\n",

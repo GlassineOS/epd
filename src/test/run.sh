@@ -295,6 +295,11 @@ if [ $r = 0 ] && grep -q 'stagger_ctl 4: bit planes' "$sl"; then
     r=0; GLASSINE_CLAIM_STATE=packed STAG_CTL4=1 STAG_STRIPE=0 $B/epd-stream-stagger "$WBF" 1 early > "$V/early.log" 2>&1 || r=$?
     if [ $r = 0 ] && grep -q 'epd-stream host: early ok' "$V/early.log"; then grep 'epd-stream host: early' "$V/early.log"
     else tail -30 "$V/early.log"; echo "epd-stream early: FAIL"; false; fi
+    for sc in early-fit early-never; do
+        r=0; GLASSINE_CLAIM_STATE=packed STAG_CTL4=1 STAG_STRIPE=0 $B/epd-stream-stagger "$WBF" 1 $sc > "$V/$sc.log" 2>&1 || r=$?
+        if [ $r = 0 ] && grep -q 'epd-stream host: early ok' "$V/$sc.log"; then grep 'epd-stream host: early (' "$V/$sc.log"
+        else tail -30 "$V/$sc.log"; echo "epd-stream $sc: FAIL"; false; fi
+    done
     r=0; GLASSINE_EARLY_BREAK=1 GLASSINE_CLAIM_STATE=packed STAG_CTL4=1 STAG_STRIPE=0 $B/epd-stream-stagger "$WBF" 1 early-break > "$V/early-break.log" 2>&1 || r=$?
     if [ $r = 0 ] && grep -q 'epd-stream host: early ok' "$V/early-break.log"; then grep 'epd-stream host: early (' "$V/early-break.log"
     else tail -30 "$V/early-break.log"; echo "epd-stream early (negative control): FAIL"; false; fi

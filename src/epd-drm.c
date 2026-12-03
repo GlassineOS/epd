@@ -412,7 +412,11 @@ struct epd_stream {
         long lines;             /* the lines it was to place */
         long long t0ns;
         long long endns;        /* the last part's end (atomic) */
-        double nsl;             /* wall ns a line, as measured (EMA) */
+        double nsl_w;           /* wall ns a line of the window's own phase (EMA; phases of >= lane_par_lines lines), 0: not known */
+        double nsl;             /* wall ns a line of the early jobs (EMA), 0 until one ran */
+        double budget;          /* the time from a fence to the next submit deadline (a slot A's room) */
+        int hold_open;          /* a hold waits for its content to start as a job */
+        unsigned probe;         /* refusals on the job estimate since the last re-probe */
         double deadline;        /* the next frame's submit deadline (0: no early job in this frame) */
         int slotb;              /* slot B may start in this frame's flight */
         int hold_next, hold_now, held_n, deferred;   /* content held back one frame (never twice) */
@@ -2517,6 +2521,12 @@ static void lane_place(epd_stream *s, epd_rect pr, int mark)
     int c = nj > 1;
     s->st.stag_ph_n[c]++;
     s->st.stag_ph_lines[c] += (uint64_t)npl;
+#ifdef EPD_GPU
+    if (npl >= thr && thr > 0 && ms > 0) {      /* (the early job's estimate: the window's own wall time a line) */
+        double nsl = ms * 1e6 / (double)npl;
+        s->early.nsl_w = s->early.nsl_w > 0 ? 0.75 * s->early.nsl_w + 0.25 * nsl : nsl;
+    }
+#endif
     acc(&s->st.stag_ph_ms[c], &s->st.stag_ph_ms_max[c], ms);
 }
 
@@ -2536,6 +2546,15 @@ static void lane_take(epd_stream *s, epd_rect r)
  * available: the WANT lines go to the engine, a black/white box per band in
  * the last motion step's mode (its fit leaves the greys to their owed
  * GC16s); what the full queue refuses keeps WANT (I1) */
+#ifdef EPD_GPU
+/* GLASSINE_EARLY_NSL=N: the per-line estimate fixed at N ns (tests; no learning) */
+static double early_nsl_env(void)
+{
+    static double v = -1;
+    if (v < 0) { const char *e = getenv("GLASSINE_EARLY_NSL"); v = e && atof(e) > 0 ? atof(e) : 0; }
+    return v;
+}
+#endif
 static int stag_mixed_ok(const epd_stream *s);
 static void set_busy(epd_stream *s, int b);
 static int lines_busy(void *ctx, epd_rect r, int exact, epd_rect *c);
@@ -3642,6 +3661,7 @@ static void inbox_drain_(epd_stream *s)
     if (!n) return;
 #ifdef EPD_GPU
     s->early.deferred = 0;              /* (everything in the ring taken, in the window) */
+    if (s->early.hold_open && !s->early.hold_next) { s->early.hold_open = 0; s->st.stag_early_missed++; }   /* (held, and then no job) */
 #endif
     pthread_mutex_lock(&s->imu);
     s->ihead = (s->ihead + n) % INBOX_N;
@@ -3769,8 +3789,9 @@ static int early_ok(epd_stream *s, int slot)
 {
     if (epd_stream_lane_early < slot || !epd_stream_inbox || !s->gpu || s->stg.gl <= 0 || s->stg.fp.ctl != 4 || !s->early.b4) return 0;
     if (s->early.out || s->early.tail || s->early.deadline <= 0 || s->quit || s->park || s->overlap_on) return 0;
-    if (!lane_on(s) || lane_evicting(s) || s->e.nrun || !s->g || epd_stream_gpu_hang_test) return 0;
-    return early_pool_free(s);
+    if (!lane_on(s) || lane_evicting(s) || s->e.nrun || !s->g || epd_stream_gpu_hang_test) { s->st.stag_early_no[4]++; return 0; }
+    if (!early_pool_free(s)) { s->st.stag_early_no[1]++; return 0; }
+    return 1;
 }
 
 /* the job over box pr, its lines predicted; flight := 2 (T free for the ARMED lines) */
@@ -3786,13 +3807,27 @@ static void early_launch(epd_stream *s, int slot, epd_rect pr, long lines)
     band_start(s, early_part, s, nj);   /* (parts 0..nj-1 on workers 1..nj: the pool is free, early_ok) */
 }
 
-/* a slot's decision (under mu): take the content and start the job, hold it one frame, or leave it to the window. 1: a job started */
+/* the estimate a job's start is judged by, wall ns a line: what the jobs measured (beside the GPU they may be
+ * slower than the window's phase), else the window's own phase; 0: nothing known yet (no job, no hold). Every
+ * 16th refusal on the jobs' own estimate probes with the window's: a job estimate that blocks all starts is not
+ * final (the EMA learns from the jobs that run) */
+static double early_est(epd_stream *s)
+{
+    double f = early_nsl_env();
+    if (f > 0) return f;
+    if (s->early.nsl > 0 && s->early.nsl_w > 0 && s->early.nsl > s->early.nsl_w && ++s->early.probe % 16 == 0) return s->early.nsl_w;
+    return s->early.nsl > 0 ? s->early.nsl : s->early.nsl_w;
+}
+
+/* a slot's decision (under mu): take the content and start the job, hold it one frame, or leave it to the window. 1: a job started.
+ * Content is held only if the job would fit the NEXT slot (a fence to the deadline: early.budget) by the same estimate; one that
+ * never fits goes to the window at once, so lane_early costs nothing then */
 static int early_try(epd_stream *s, int slot)
 {
     if (!early_ok(s, slot)) return 0;
     epd_rect u;
     int all, n = early_peek(s, &u, &all);
-    if (n <= 0 || u.w <= 0) return 0;
+    if (n <= 0 || u.w <= 0) { s->st.stag_early_no[3]++; return 0; }
     /* (the lines the job may place: the ARMED lines of the bands the rects touch, from the band counters, no scan of L) */
     long lines = 0;
     {
@@ -3803,18 +3838,25 @@ static int early_try(epd_stream *s, int slot)
         long area = (long)b.h * ((b.w + EPD_LN_PX - 1) / EPD_LN_PX);     /* (no more than the rects hold) */
         if (lines > area) lines = area;
     }
-    if (lines < epd_stream_lane_par_lines && !early_break()) return 0;     /* (a small phase: today's path) */
-    double nsl = s->early.nsl > 0 ? s->early.nsl : 100;
-    if (!early_break() && now() + (double)lines * nsl * 1e-9 > s->early.deadline) {
-        if (!s->early.deferred && all) {    /* (held one frame: the next frame goes out without it; never twice) */
-            s->early.deferred = 1;
-            s->early.hold_next = 1;
-            s->st.stag_early_defer++;
+    if (lines < epd_stream_lane_par_lines && !early_break()) { s->st.stag_early_no[2]++; return 0; }     /* (a small phase: today's path) */
+    double est = early_est(s);
+    if (!early_break()) {
+        if (est <= 0) { s->st.stag_early_no[6]++; return 0; }       /* (nothing measured yet: the window's phase teaches the estimate) */
+        double need = (double)lines * est * 1e-9;
+        if (now() + need > s->early.deadline) {
+            s->st.stag_early_no[0]++;
+            if (!s->early.deferred && all && need <= s->early.budget) {    /* (fits the next slot: held one frame, never twice) */
+                s->early.deferred = 1;
+                s->early.hold_next = 1;
+                s->early.hold_open = 1;
+                s->st.stag_early_defer++;
+            }
+            return 0;
         }
-        return 0;
     }
-    if (!early_take(s, n)) return 0;
-    if (s->stg.wbox.w <= 0 || !lane_want(s)) return 0;   /* (nothing of it wanted: the window has it all) */
+    if (!early_take(s, n)) { s->st.stag_early_no[3]++; return 0; }
+    if (s->stg.wbox.w <= 0 || !lane_want(s)) { s->st.stag_early_no[3]++; return 0; }   /* (nothing of it wanted: the window has it all) */
+    s->early.hold_open = 0;
     early_launch(s, slot, s->stg.wbox, lines);
     return 1;
 }
@@ -3825,6 +3867,7 @@ static void early_slot_b(epd_stream *s)
     pthread_mutex_lock(&s->mu);
     int pk = epd_gpu_stag_packed(s->gpu);
     if (pk == 0 || (pk == 1 && early_break())) early_try(s, 2);
+    else if (pk == 1 && epd_stream_lane_early >= 2) s->st.stag_early_no[5]++;
     pthread_mutex_unlock(&s->mu);
 }
 
@@ -3872,7 +3915,7 @@ static void early_finish(epd_stream *s, int lost)
     if (ms > s->st.stag_early_ms_max[slot]) s->st.stag_early_ms_max[slot] = ms;
     if (s->early.late) s->st.stag_early_late++;
     s->st.stag_early_wait_ms = s->early.join_ms;
-    if (ms > 0 && placed > 0) {
+    if (ms > 0 && placed > 0 && early_nsl_env() <= 0) {
         double nsl = ms * 1e6 / (double)placed;
         s->early.nsl = s->early.nsl > 0 ? 0.75 * s->early.nsl + 0.25 * nsl : nsl;
     }
@@ -4211,6 +4254,7 @@ static void *thread(void *arg)
             if (stg && epd_stream_lane_early && pending && exp_evt > 0) {   /* (the next frame's submit deadline, for lane_early's start rule) */
                 s->early.deadline = exp_evt + period - epd_jit_lead(&jit, jc, epd_stream_jit_size) - JIT_MARGIN;
                 s->early.slotb = epd_stream_lane_early >= 2 && !s->e.nrun;
+                s->early.budget = period - epd_jit_lead(&jit, jc, epd_stream_jit_size) - JIT_MARGIN;
             }
 #endif
             if (s->e.pk) __atomic_store_n(&s->e.pk->flight, 1, __ATOMIC_RELEASE);    /* (I8: the frame in flight, nothing writes D, W, T) */
