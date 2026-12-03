@@ -154,6 +154,7 @@ struct epd_gpu {
         GLuint itex;                    /* the same memory as an immutable texture (image
                                          * stores: the staggered steps' direct frames), 0 none */
         int drawn;                      /* drawn whole once: the template is in it */
+        int ldirect;                    /* its last frame was a direct one (image stores over the data area) */
     } t[EPD_GPU_TARGETS];
     int nt;
     /* staggered cut steps (epd_gpu_stag_*): hot state H (RGBA32UI EPD_W/8 x
@@ -199,6 +200,9 @@ struct epd_gpu {
         GLint lm_box, lm_fid;
         GLint e_pw, e_box, e_lbox;
         int direct;                             /* frames written straight into the target (GLASSINE_STAG_DIRECT, default 1) */
+        /* the next frame is a mixed one (epd_gpu_stag_mix): the LUT box of
+         * its running updates (words x lines; their rows are up) */
+        int mix, mbox[4];
         /* timer queries (epd_gpu_stag_timer): the pass, the template pass */
         GLuint tq[2];
         void (*gen_q)(GLsizei, GLuint *), (*begin_q)(GLenum, GLuint), (*end_q)(GLenum);
@@ -776,10 +780,15 @@ static int emit_box(struct target *tg, const int lanes[4], const int lutb[4], in
     return u[0] < u[1] && u[2] < u[3];
 }
 
-void epd_gpu_render(epd_gpu *g, const epd_engine *e, int target)
+/* the LUT rows of e's running updates (each run's current frame; idle
+ * rows zero) uploaded into lut on unit 2, and their box (words x lines,
+ * EMIT_EMPTY when none runs) into b: the slot frames' and the mixed frames'
+ * LUT term. The upload comes first in either frame (before any dispatch or
+ * draw that samples lut) */
+static void lut_rows(epd_gpu *g, const epd_engine *e, int b[4])
 {
-    struct target *tg = &g->t[target];
-    int n = 0, b[4] = { EPD_LINE, 0, EPD_LINES, 0 };   /* words of the running updates */
+    int n = 0;
+    b[0] = EPD_LINE; b[1] = 0; b[2] = EPD_LINES; b[3] = 0;
     for (int s = 0; s < EPD_MAX_UPD; s++) {
         const epd_run *r = &e->run[s];
         if (!r->nframes) {              /* idle: zero (stale codes, epd_gpu_finishing) */
@@ -802,6 +811,20 @@ void epd_gpu_render(epd_gpu *g, const epd_engine *e, int target)
         bind(g, 2, g->lut);     /* (its own: the stagger's units overlap 0-2, AT on 2) */
         g->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1024, n, GL_RED_INTEGER, GL_UNSIGNED_BYTE, g->lutrows);
     }
+}
+
+/* W cleaned to memory before a pass samples it (the engine's W: its clean) */
+static void w_clean(epd_gpu *g, const epd_engine *e)
+{
+    if (g->hext) epd_pk_w_sync(e);
+    else if (g->hdirty) { heap_sync(g, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE); g->hdirty = 0; }
+}
+
+void epd_gpu_render(epd_gpu *g, const epd_engine *e, int target)
+{
+    struct target *tg = &g->t[target];
+    int b[4];                           /* words of the running updates */
+    lut_rows(g, e, b);
     /* draw what runs now and what this target got last time (its data bits go):
      * the emit box of a frame with no lanes, the LUT box b */
     int u[4];
@@ -814,8 +837,7 @@ void epd_gpu_render(epd_gpu *g, const epd_engine *e, int target)
      * read them (the LUT upload hit AT, GL_INVALID_OPERATION,
      * the GPU dropped after every tile-skip run) */
     bind(g, 0, g->tpl);
-    if (g->hext) epd_pk_w_sync(e);      /* W cleaned to memory, then sampled (the engine's W: its clean) */
-    else if (g->hdirty) { heap_sync(g, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE); g->hdirty = 0; }
+    w_clean(g, e);                      /* W cleaned to memory, then sampled */
     bind(g, 1, g->Wt);
     bind(g, 2, g->lut);
     g->glUseProgram(g->prog);
@@ -828,6 +850,7 @@ void epd_gpu_render(epd_gpu *g, const epd_engine *e, int target)
         g->glScissor(u[0], u[2], u[1] - u[0], u[3] - u[2]);
     g->glDrawArrays(GL_TRIANGLES, 0, 3);
     tg->drawn = 1;
+    tg->ldirect = 0;
 }
 
 int epd_gpu_finish(epd_gpu *g, int timeout_ms)
@@ -2461,11 +2484,29 @@ static void b4_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, struct targe
 
 void epd_gpu_stag_set_direct(epd_gpu *g, int on) { g->sg.direct = on != 0; }
 
-void epd_gpu_stag_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, int target)
+int epd_gpu_stag_mixed_ok(epd_gpu *g)
+{
+    return g->sg.on && g->sg.pemit && g->sg.b4.on > 0;
+}
+
+int epd_gpu_stag_mix(epd_gpu *g, const epd_engine *e)
+{
+    if (!epd_gpu_stag_mixed_ok(g)) return -1;
+    lut_rows(g, e, g->sg.mbox);         /* (first: before the frame's first dispatch) */
+    w_clean(g, e);
+    g->sg.mix = 1;
+    return 0;
+}
+
+int epd_gpu_stag_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, int target)
 {
     struct target *tg = &g->t[target];
-    int direct = g->sg.direct && tg->itex && tg->drawn;
-    int b4 = 0, tm = epd_gpu_stag_timer && g->sg.tq[0];
+    int mix = g->sg.mix, ret = mix && tg->ldirect;
+    g->sg.mix = 0;
+    /* (a mixed frame: the drive's words into WD, then the composed pass; no
+     * image store into the target in it, no timer query) */
+    int direct = !mix && g->sg.direct && tg->itex && tg->drawn;
+    int b4 = 0, tm = !mix && epd_gpu_stag_timer && g->sg.tq[0];
     epd_stag_par p3;
     if (p->ctl == 4) {                  /* (stagger_ctl 4: the bit planes; not available: ctl 3) */
         if (!b4_open(g)) {
@@ -2489,7 +2530,7 @@ void epd_gpu_stag_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, int targe
         int lo = (4096 * fm + p->G - 1) / p->G, hi = (4096 * (fm + 1) + p->G - 1) / p->G - 1;
         if ((hi >> 9) - (lo >> 9) + 1 > nj) nj = (hi >> 9) - (lo >> 9) + 1;
     }
-    if (nj > 5 && nj != 8) return;
+    if (nj > 5 && nj != 8) return 0;
     int stw = p->stripe > 0 && p->G > 1;  /* (64 px stripes: a word's pixels all in its stripe's group) */
     const uint16_t *ctab = stw && p->cellw ? epd_stag_cells(p->cellw, p->cellh, p->cellord) : NULL;  /* (cells, their tables) */
     int cel = ctab != NULL;
@@ -2500,7 +2541,7 @@ void epd_gpu_stag_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, int targe
     }
     int crm = cel && g->sg.swy == 64 && epd_gpu_stag_cremap;   /* (a workgroup a tile: its cells in rank order) */
     if (g->sg.dgen != epd_stag_dgen) {  /* (a new dither pattern: the tables, the whole panel) */
-        if (stag_dtabs(g)) return;
+        if (stag_dtabs(g)) return 0;
         g->sg.mall = 1;
     }
     if (stw) nj = 8;
@@ -2554,7 +2595,7 @@ void epd_gpu_stag_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, int targe
     }
     g->sg.nrbx = 0;
     GLuint cs = stag_prog(g, key);
-    if (!cs) return;
+    if (!cs) return 0;
     prof(g, -1);
     g->glUseProgram(cs);
     U1I(cs, "f6", (int)(f & 63));
@@ -2664,12 +2705,15 @@ void epd_gpu_stag_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, int targe
     prof(g, EPD_GPU_PROF_CLAIM);
 emit:;
     /* the emit box: the lanes' words cover the whole data area (WD is written
-     * whole); the LUT box is empty until mixed frames (step 5.3: the box of
-     * the engine's running updates, its rows and W uploaded before the first
-     * dispatch, Wt and lut bound for the draw below) */
+     * whole, so the box of a frame after a direct one, which stored the whole
+     * data area, is covered as it is); the LUT box: a mixed frame's running
+     * updates (their rows and W went up in epd_gpu_stag_mix, before the
+     * first dispatch), else empty */
     int b[4] = { DATA_COL0, DATA_COL0 + GW, DATA_LINE0, DATA_LINE0 + EPD_H }, lb[4] = EMIT_EMPTY, u[4];
+    if (mix) memcpy(lb, g->sg.mbox, sizeof lb);
     if (direct) {                       /* (written whole: a slot frame after it redraws the data area) */
         memcpy(tg->prev, b, sizeof b);
+        tg->ldirect = 1;
         g->glUseProgram(g->prog);
         if (tm && !b4) {
             GLuint64 ns = 0;
@@ -2677,13 +2721,20 @@ emit:;
             epd_gpu_stag_ms[0] += ns / 1e6;
             epd_gpu_stag_ms[2]++;
         }
-        return;
+        return 0;
     }
     /* the words into the target: the composed pass over the emit box (the
      * whole data area + what it got last); one writer per scanout word, no
-     * image store into it in this frame */
+     * image store into it in this frame. A mixed frame binds every unit the
+     * pass samples (the passes above bound their own over 0-3) */
     emit_box(tg, b, lb, u);
+    tg->ldirect = 0;
     bind(g, GS_WD, g->sg.WD);
+    if (mix) {
+        bind(g, 0, g->tpl);
+        bind(g, 1, g->Wt);
+        bind(g, 2, g->lut);
+    }
     g->glBindFramebuffer(GL_FRAMEBUFFER, tg->fbo);
     g->glViewport(0, 0, tg->w, tg->h);
     g->glUseProgram(g->sg.pemit);
@@ -2709,6 +2760,7 @@ emit:;
         epd_gpu_stag_ms[1] += e / 1e6;
         if (!b4) epd_gpu_stag_ms[2]++;
     }
+    return ret;
 }
 
 /* (8012e9b direct check: 1 hand-back of 17 read 73k pixels as 0
