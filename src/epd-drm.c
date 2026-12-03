@@ -3665,8 +3665,8 @@ static void inbox_drain_(epd_stream *s)
  * The next frame's target phase for the lines that are ARMED already: it writes
  * T and L only, and T is read by the GPU in one pass of a frame, the pack, and
  * only when something was noted for it. So that part of the phase may run
- * beside the GPU, as an async job on the pool, in two places (design: "early
- * handover"; the sync rules stay §2.4 with one exception, I8: the job may write
+ * beside the GPU, as an async job on the pool, in two places (early
+ * handover); the sync rules stay, with one exception: the job may write
  * T on ARMED lines while a frame in flight reads no T):
  *   slot A  after a frame's fence, while the drive thread waits for the flip
  *           of the frame before it and flips (no frame in flight at all),
