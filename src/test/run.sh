@@ -128,6 +128,14 @@ $B/epd-stream-test "$WBF" 1 host > "$V/stream.log" 2>&1 && grep "epd-stream host
 # that count come from the device: epd-phase-bench WBF -c 4-7 -n 31)
 c -o $B/epd-phase-bench ../epd-engine.c ../epd-stagger.c epd-phase-bench.c -lpthread
 $B/epd-phase-bench "$WBF" -n 3 > "$V/phase.log" 2>&1 && grep -E 'crossover|ok$' "$V/phase.log" || { tail -20 "$V/phase.log"; false; }
+# the target phase's body against its frozen form (ref/ln-place-ref.c), byte for byte over random maps, parts 1..8, both
+# the vector form and the scalar one (-DEPD_LN_SCALAR); the bench's numbers come from the device: epd-place-bench WBF -c 4-7
+c -o $B/epd-place-test ../epd-engine.c ../epd-stagger.c ref/ln-place-ref.c epd-place-test.c -lpthread
+$B/epd-place-test "$WBF" 8 > "$V/place.log" && tail -1 "$V/place.log" || { tail -20 "$V/place.log"; false; }
+c -DEPD_LN_SCALAR -o $B/epd-place-test-scalar ../epd-engine.c ../epd-stagger.c ref/ln-place-ref.c epd-place-test.c -lpthread
+$B/epd-place-test-scalar "$WBF" 4 > "$V/place-s.log" && tail -1 "$V/place-s.log" || { tail -20 "$V/place-s.log"; false; }
+c -o $B/epd-place-bench ../epd-engine.c ../epd-stagger.c ref/ln-place-ref.c epd-place-bench.c -lpthread
+$B/epd-place-bench "$WBF" -n 3 > "$V/place-b.log" 2>&1 && tail -1 "$V/place-b.log" || { tail -20 "$V/place-b.log"; false; }
 c -o $B/epd-claim-bench epd-claim-bench.c -lpthread -lm
 $B/epd-claim-bench "$WBF" -t 3 -n 300 > "$V/claim.log" 2>&1 && tail -1 "$V/claim.log" || { tail -20 "$V/claim.log"; false; }
 KERNEL=packed $B/epd-claim-bench "$WBF" -t 3 -n 300 > "$V/claim-packed.log" 2>&1 && tail -1 "$V/claim-packed.log" || { tail -20 "$V/claim-packed.log"; false; }

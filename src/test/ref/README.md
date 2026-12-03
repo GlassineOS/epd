@@ -20,3 +20,10 @@ says which. run.sh recomputes them and fails on any line that differs. Changes t
 code paths (the arrays' state, the runs layout, staging buffers) must keep every value.
 A deliberate change of output regenerates the file (`UNIFIED_REF_WRITE=1`, on a host with a
 GPU) in the same commit, with the reason in the commit message.
+
+# The target phase's frozen body
+
+`ln-place-ref.c` is `epd_line_place` as it was before the vector forms (renamed
+`epd_line_place_ref`, with the helpers it used). `../epd-place-test.c` compares the live body
+against it byte for byte over random maps; `../epd-place-bench.c` times both. Never edit it to
+make the test pass; a deliberate change of the phase's output re-freezes it in the same commit.
