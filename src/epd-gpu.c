@@ -1891,6 +1891,7 @@ void epd_gpu_stag_target(epd_gpu *g, epd_rect r)
  * : a 4-px lead let a 32 x 1 drive lose words). The twin:
  * bp4_lane_rows; the gate: epd-stagger-test STAG_BP4_GPU */
 double epd_gpu_bp4_ms[4];
+unsigned long epd_gpu_bp4_split;
 #define B4_HEAD \
     "#version 310 es\n" \
     "precision highp int; precision highp usampler2D; precision highp uimage2D; precision highp image2D; precision highp sampler2D;\n" \
@@ -2353,6 +2354,12 @@ void epd_gpu_bp4_read(epd_gpu *g, uint32_t *u)
     g->glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
+/* (the pack's split: rects that stay apart after merging are packed one dispatch each when the area
+ * between them, in plane words, is at least B4_PACK_SPLIT per extra dispatch, and at most B4_PACK_MAXD
+ * of them; the number is a guess of a dispatch's fixed cost, to be measured on the device) */
+#define B4_PACK_SPLIT 8192
+#define B4_PACK_MAXD 4
+
 /* frame f of ctl 4: the masks (a new layout), the park (open, a reset), the
  * pack over the noted rects, the visit, the drive (direct: into the target) */
 static void b4_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, struct target *tg, int direct, int tm)
@@ -2378,25 +2385,46 @@ static void b4_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, struct targe
         g->sg.b4.park = 0;
         g->sg.mall = 1;
     }
-    int k0 = BP_NK, k1 = 0, y0 = EPD_H, y1 = 0;     /* the pack: the noted rects' bounds (GW texels -> plane words) */
-    if (g->sg.mall) { k0 = 0; k1 = BP_NK; y0 = 0; y1 = EPD_H; }
-    for (int i = 0; i < g->sg.nrbx; i++) {
-        int a = g->sg.rbx[i].x0 / 4, b = (g->sg.rbx[i].x1 + 3) / 4;
-        if (a < k0) k0 = a;
-        if (b > k1) k1 = b;
-        if (g->sg.rbx[i].y0 < y0) y0 = g->sg.rbx[i].y0;
-        if (g->sg.rbx[i].y1 > y1) y1 = g->sg.rbx[i].y1;
-    }
+    /* the pack: the noted rects (GW texels -> plane words), one dispatch over their bounds, or one
+     * a rect (merged where they overlap) when they lie far apart: the area between is then not packed */
+    epd_rect pq[16];
+    int np = 0;
+    if (g->sg.mall) pq[np++] = (epd_rect){ 0, 0, BP_NK, EPD_H };
+    else
+        for (int i = 0; i < g->sg.nrbx; i++) {
+            int a = g->sg.rbx[i].x0 / 4, b = (g->sg.rbx[i].x1 + 3) / 4;
+            if (b > BP_NK) b = BP_NK;
+            if (b > a && g->sg.rbx[i].y1 > g->sg.rbx[i].y0)
+                pq[np++] = (epd_rect){ a, g->sg.rbx[i].y0, b - a, g->sg.rbx[i].y1 - g->sg.rbx[i].y0 };
+        }
     g->sg.nrbx = 0;
     g->sg.mall = 0;
-    if (k1 > BP_NK) k1 = BP_NK;
-    if (k1 > k0 && y1 > y0) {
+    if (np > 1) {
+        np = merge_rects(pq, np);
+        if (np > 1) {
+            long sum = 0;
+            epd_rect un = pq[0];
+            for (int i = 0; i < np; i++) {
+                sum += area(pq[i]);
+                int x0 = un.x < pq[i].x ? un.x : pq[i].x, y0 = un.y < pq[i].y ? un.y : pq[i].y;
+                int x1 = un.x + un.w > pq[i].x + pq[i].w ? un.x + un.w : pq[i].x + pq[i].w;
+                int y1 = un.y + un.h > pq[i].y + pq[i].h ? un.y + un.h : pq[i].y + pq[i].h;
+                un = (epd_rect){ x0, y0, x1 - x0, y1 - y0 };
+            }
+            if (np > B4_PACK_MAXD || area(un) - sum < B4_PACK_SPLIT * (np - 1)) { pq[0] = un; np = 1; }
+        }
+    }
+    if (np > 1) epd_gpu_bp4_split++;
+    if (np) {
         g->glUseProgram(g->sg.b4.pp);
         bind(g, GS_T, g->sg.T);
         g->glBindImageTexture(4, g->sg.b4.Q, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32UI);
-        g->glUniform4i(g->sg.b4.u_box, k0, k1, y0, y1);
         if (tm) g->sg.begin_q(0x88BF, g->sg.b4.tq[0]);
-        g->glDispatchCompute((GLuint)(k1 - k0 + 31) / 32, (GLuint)(y1 - y0 + 3) / 4 + 2, 1);
+        for (int i = 0; i < np; i++) {
+            int k0 = pq[i].x, k1 = pq[i].x + pq[i].w, y0 = pq[i].y, y1 = pq[i].y + pq[i].h;
+            g->glUniform4i(g->sg.b4.u_box, k0, k1, y0, y1);
+            g->glDispatchCompute((GLuint)(k1 - k0 + 31) / 32, (GLuint)(y1 - y0 + 3) / 4 + 2, 1);
+        }
         if (tm) g->sg.end_q(0x88BF);
         g->glMemoryBarrier(GL_ALL_BARRIER_BITS);
         ms[0] = -1;

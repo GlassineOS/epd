@@ -138,6 +138,8 @@ int epd_gpu_stag_acks(epd_gpu *g, uint8_t *ack, int y0, int y1);
 int epd_gpu_bp4_open(epd_gpu *g);
 void epd_gpu_bp4_read(epd_gpu *g, uint32_t *u);
 extern double epd_gpu_bp4_ms[4];
+/* (tests) frames whose pack ran one dispatch a rect instead of one over their bounds */
+extern unsigned long epd_gpu_bp4_split;
 /* (tests) with epd_gpu_stag_timer, each frame waits for its GPU timer queries
  * (GL_EXT_disjoint_timer_query) and adds the pass's and the template pass's
  * GPU ms to epd_gpu_stag_ms[0], [1]; [2] counts the frames. A frame goes

@@ -251,6 +251,8 @@ c -DEPD_GPU -I/usr/include/libdrm -o $B/epd-gpu-test ../epd-gpu.c ../epd-engine.
 $B/epd-gpu-test "$WBF" > "$V/gpu.log" && tail -1 "$V/gpu.log" || skip77 "$V/gpu.log"
 c -DEPD_GPU -I/usr/include/libdrm -o $B/epd-stagger-gpu ../epd-gpu.c ../epd-engine.c ../epd-stagger.c epd-stagger-test.c -lEGL -lpthread
 $B/epd-stagger-gpu "$WBF" 120 > "$V/stagger.log" && tail -2 "$V/stagger.log" || skip77 "$V/stagger.log"
+# the same with a second, far away rect noted a frame (ctl 4's pack: one dispatch a rect), against the twin
+STAG_SPLIT=1 STAG_CTL4=1 STAG_GPU_ONLY=1 GLASSINE_CLAIM_STATE=packed $B/epd-stagger-gpu "$WBF" 120 > "$V/stagger-split.log" 2>&1 && tail -2 "$V/stagger-split.log" || skip77 "$V/stagger-split.log"
 # the stream's stagger in the device configuration (lanes, ctl 4, the blue noise, pay=panel) on the
 # fake DRM device: its own checks (check frames 0 bad, lanes armed, no evict waited out); timed, so a
 # behaviour check, not a reference value

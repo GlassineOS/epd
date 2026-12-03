@@ -1533,6 +1533,12 @@ static void gpu_part(int frames)
                 if (evs == 2)                   /* (the box held: its content stays; masked anyway) */
                     for (int y = pb.y; y < pb.y + pb.h; y++) memcpy(TG + (size_t)y * EPD_W + pb.x, PU + (size_t)y * EPD_W + pb.x, (size_t)pb.w);
                 tg_set(g, r, evs == 1 || evs == 2 || endev);
+                if (getenv("STAG_SPLIT") && upd && !full && r.w < EPD_W / 2) {   /* (a second rect far away, noted in the same frame: the pack's split) */
+                    epd_rect r2 = { 1200, 1000, 400, 300 };
+                    for (int y = r2.y; y < r2.y + r2.h; y++)
+                        memcpy(TG + (size_t)y * EPD_W + r2.x, pg + (size_t)(y0 + y) * EPD_W + r2.x, (size_t)r2.w);
+                    tg_set(g, r2, evs == 1 || evs == 2 || endev);
+                }
             }
             if (f == frames - 20) {             /* the end: everything evicted */
                 pend = ln_evict(g, ALL);
@@ -2173,6 +2179,12 @@ int main(int argc, char **argv)
         quality(4, 3, 12, 240, 60, 42);
     }
     gpu_part(argc > 2 ? atoi(argv[2]) : 120);
+#endif
+#ifdef EPD_GPU
+    if (B4) {                                   /* (the pack's split: far apart rects, one dispatch each; STAG_SPLIT=1 notes a second rect, the frames compared with the twin as ever) */
+        printf("ctl 4 pack: %lu frames packed in one dispatch a rect\n", epd_gpu_bp4_split);
+        if (getenv("STAG_SPLIT") && !epd_gpu_bp4_split) { printf("FAIL: the pack's split never ran (the case not reached)\n"); bad = 1; }
+    }
 #endif
     printf("%s\n", bad ? "FAILED" : "all ok");
     return bad ? 1 : 0;
