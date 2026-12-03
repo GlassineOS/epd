@@ -71,8 +71,6 @@ static void ref_apply(const char *cmd, epd_stream *eng)
     }
     if (strstr(cmd, "drive_overlap=on")) __atomic_store_n(&epd_stream_drive_overlap, 1, __ATOMIC_RELAXED);
     if (strstr(cmd, "drive_overlap=off")) __atomic_store_n(&epd_stream_drive_overlap, 0, __ATOMIC_RELAXED);
-    if (strstr(cmd, "coexist=on")) __atomic_store_n(&epd_stream_coexist, 1, __ATOMIC_RELAXED);     /* (added with the table) */
-    if (strstr(cmd, "coexist=off")) __atomic_store_n(&epd_stream_coexist, 0, __ATOMIC_RELAXED);
     /* (upd_parse's) */
     if (strstr(cmd, "worker_rt=fifo")) __atomic_store_n(&epd_stream_worker_rt, 0, __ATOMIC_RELAXED);
     if (strstr(cmd, "worker_rt=nice")) __atomic_store_n(&epd_stream_worker_rt, 1, __ATOMIC_RELAXED);
@@ -107,9 +105,8 @@ static void ref_apply(const char *cmd, epd_stream *eng)
         epd_stream_stag_stripe = epd_stream_stag_blocks || wb || !strncmp(v + 15, "cells", 5) || atoi(v + 15) == 64 ? 64 : 0;   /* (a bad shape: stripes) */
     }
     if ((v = strstr(cmd, "stagger_cap="))) epd_stream_stag_cap = atoi(v + 12) < 0 ? -1 : atoi(v + 12);
-    if ((v = strstr(cmd, "stagger_linger="))) epd_stream_stag_linger = atoi(v + 15);
+    if ((v = strstr(cmd, "stagger_rest="))) epd_stream_stag_rest = atoi(v + 13);
     if ((v = strstr(cmd, "stagger_warm="))) epd_stream_stag_warm = strncmp(v + 13, "off", 3) != 0;
-    if ((v = strstr(cmd, "stagger_entry="))) epd_stream_stag_entry = !strncmp(v + 14, "first", 5);
     if (strstr(cmd, "gpu_hang_test=1")) {
         epd_stream_gpu_hang_test = 1;
         fprintf(stderr, "glassine-epdd-desktop: gpu_hang_test: the next GPU frame is taken as hung (abandon, then the revive)\n");

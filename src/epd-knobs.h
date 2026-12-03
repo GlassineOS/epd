@@ -85,9 +85,8 @@ enum { EPD_KN_LIVE, EPD_KN_OPEN };
     X(epd_stream_stag_htop,    2, 2, "hammer_top", EPD_KN_INT, 0, 7, "", "", EPD_KN_LIVE) \
     X(epd_stream_gpu_hang_test, 0, 0, "gpu_hang_test", EPD_KN_FN, 0, 0, "", "", EPD_KN_LIVE) /* (=1 only) */ \
     X(epd_stream_stag_a21,     0, 0, "stagger_a21", EPD_KN_WORD, EPD_KN_KEEP, 0, "off|on", "", EPD_KN_LIVE) \
-    X(epd_stream_stag_linger, 250, 250, "stagger_linger", EPD_KN_INT, INT_MIN, INT_MAX, "", "", EPD_KN_LIVE) \
+    X(epd_stream_stag_rest,  250, 250, "stagger_rest", EPD_KN_INT, INT_MIN, INT_MAX, "", "", EPD_KN_LIVE) /* (ms) */ \
     X(epd_stream_stag_warm,    1, 1, "stagger_warm", EPD_KN_WORD, 1, 0, "off|on", "", EPD_KN_LIVE) \
-    X(epd_stream_stag_entry,   1, 1, "stagger_entry", EPD_KN_WORD, 0, 0, "engine|first", "", EPD_KN_LIVE) \
     X(epd_stream_jit,          1, 1, "jit", EPD_KN_WORD, EPD_KN_KEEP, 0, "off|on", "", EPD_KN_LIVE) \
     X(epd_stream_jit_size,     1, 1, "jit_size", EPD_KN_WORD, EPD_KN_KEEP, 0, "off|on", "", EPD_KN_LIVE) \
     X(epd_stream_inbox,        1, 1, "handoff", EPD_KN_WORD, EPD_KN_KEEP, 0, "lock|inbox", "", EPD_KN_LIVE) \
@@ -96,8 +95,7 @@ enum { EPD_KN_LIVE, EPD_KN_OPEN };
     X(epd_stream_link_log,     0, 0, "link_log", EPD_KN_WORD, EPD_KN_KEEP, 0, "off|on", "", EPD_KN_LIVE) \
     X(epd_stream_link_warm_ms, 30000, 30000, "link_warm", EPD_KN_INT, 0, INT_MAX, "", "", EPD_KN_LIVE) \
     X(epd_stream_qos,         -1, -1, "qos", EPD_KN_FN, 0, 0, "", "", EPD_KN_LIVE) /* (global, off, cpu:N; from the next link-up) */ \
-    X(epd_stream_drive_overlap, 0, 0, "drive_overlap", EPD_KN_WORD, EPD_KN_KEEP, 0, "off|on", "GLASSINE_DRIVE_OVERLAP", EPD_KN_LIVE) /* (env: epd-drm.c at open) */ \
-    X(epd_stream_coexist,      0, 0, "coexist", EPD_KN_WORD, EPD_KN_KEEP, 0, "off|on", "GLASSINE_COEXIST", EPD_KN_LIVE) /* (env: epd-drm.c at open; refuses drive_overlap) */ \
+    X(epd_stream_drive_overlap, 0, 0, "drive_overlap", EPD_KN_WORD, EPD_KN_KEEP, 0, "off|on", "GLASSINE_DRIVE_OVERLAP", EPD_KN_LIVE) /* (env: epd-drm.c at open; refused while the stagger is on) */ \
     X(epd_stream_lane_par_lines, 2048, 2048, "lane_par_lines", EPD_KN_INT, 0, INT_MAX, "", "", EPD_KN_LIVE) /* (the target phase on the pool from this many lines to place; 0 = never) */ \
     X(epd_stream_upd_fifo,     0, 0, "", EPD_KN_INT, 0, 1, "", "", EPD_KN_LIVE) /* (the daemon: update_job + update_rt) */ \
     X(epd_stream_worker_rt,    0, 0, "worker_rt", EPD_KN_WORD, EPD_KN_KEEP, 0, "fifo|nice", "GLASSINE_WORKER_RT", EPD_KN_LIVE) /* (env: epd-drm.c at open, and the daemon) */

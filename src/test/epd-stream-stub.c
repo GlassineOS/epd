@@ -84,8 +84,6 @@ void epd_stream_shortfall(epd_stream *s, int limit, double *mean, long *over) { 
 unsigned long long epd_stream_matched_px(epd_stream *s) { (void)s; return 0; }
 int epd_stream_free_ms(epd_stream *s, epd_rect r) { (void)s; (void)r; return 0; }   /* updates finish at once */
 __attribute__((weak)) int epd_stream_unclaimed(epd_stream *s, epd_rect r) { (void)s; (void)r; return 0; }
-__attribute__((weak)) int epd_stream_busy(epd_stream *s, epd_rect r) { (void)s; (void)r; return 0; }
-__attribute__((weak)) int epd_stream_quiet(epd_stream *s, epd_rect r) { (void)s; (void)r; return 1; }
 void epd_stream_last_submit(epd_stream *s, double *l, double *t) { (void)s; *l = *t = 0; }
 void epd_stream_assume(epd_stream *s, int level5) { (void)s; (void)level5; }
 void epd_stream_set_temp(epd_stream *s, int celsius) { (void)s; (void)celsius; }

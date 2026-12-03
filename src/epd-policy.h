@@ -25,19 +25,14 @@
  * covered them; bursts right after a window change never start a motion run
  * (the windows repainting one after another after a workspace switch are not
  * scrolling).
- * Popups (pol_popup: an override-redirect window mapped — menus, the panel
- * popups): never a flash of the whole panel (the quick settings card is
- * >= flash_min of the screen and blinked). Default "popup=du": a dithered DU
- * first (A2 on the engine: ~120 ms, a black/white card at once), the GC16
- * partial of the real greys right behind. "popup=fast": the GC16 partial alone
- * (one transition, but GC16 walks even black/white pixels through its
- * greys: popups faded in; du looked better). "popup=gc16": no popup rule.
- * With popup=du, what a popup uncovered (pol_popup_gone) gets the same quick
- * repaint (dithered DU, then the GC16). In a run a popup is the DU only and
- * its box waits on the dirty list for the cleanup's GC16 (on the engine the
- * DU rides the run's lanes); a popup's or an uncovered area's box the pen
- * inked within idle_ms waits the same way (ink first: no exact refresh under
- * an active pen).
+ * A popup is damage like any other. pol_popup / pol_popup_gone are a hint: the
+ * damage right after one is not debounced and not flashed, and a wide still
+ * change then is shown black/white at once (fast_exact: a dithered or
+ * thresholded DU, popupdu=dither|bw), the grab and the GC16 partial of its
+ * exact greys right behind. Nothing is held for it, and the engine is not
+ * asked: its GC16 waits there for lines the lanes have left. A popup's first
+ * paint gets its exact half at once whatever that paint is (in a run the step
+ * that carries it).
  * ASLEEP "sleep" (glassine-powerd suspend): banner shown, no updates until "wake"
  * A pending full refresh ("full", start, gamma change, resume) is a request flag,
  * served at the next step in any awake state.
@@ -93,7 +88,7 @@ static inline int shell_owns(box r, box s)
 #define STALL_MS 1000           /* a run whose last frame still moved fast (>= STALL_V) holds this long
                                  * through a pause of the app's frames (stall_ms=; 0 = off;
                                  * a stall must not end the run with a GC16 and a new ramp) */
-#define RUN_END_MERGE 0.9       /* coexist: a dirty box this much (area) inside a run's box joins its end refresh */
+#define RUN_END_MERGE 0.9       /* a dirty box this much (area) inside a run's box joins its end refresh */
 #define STALL_V 0.3             /* screens/s: "still fast" (a fling that ends decays below it first) */
 #define WHEEL_HOLD_MS 1000      /* a wheel / touchpad scroll holds its run this long after a wheel event, as a
                                  * finger down does (wheel_hold_ms=; swipe gaps 0.3-1.2 s) */
@@ -177,9 +172,7 @@ enum { BUSY_AUTO = 0, BUSY_ON = 1, BUSY_OFF = 2 };
 #define RUN_FLOOR_MS 24         /* pace=engine: bursts at least this far apart (two drive frames) */
 #define ENG_HOLD_MAX_MS 1500    /* pace=engine: a run's quiet starts when the engine is free, at most this long after the last damage */
 #define ENG_PACE_MAX_MS 1000    /* pace=engine: the engine's wait holds a read at most this long after the last one */
-#define POPUP_MS 1000           /* a popup mapped this recently paints fast (pol_popup) */
-#define BUSY_HOLD_MAX_MS 2000   /* the cleanup waits at most this long for a popup box's busy pixels (area_busy) */
-#define POPUP_BESIDE 16384      /* px: changes outside the popup that still ride its paint */
+#define POPUP_MS 1000           /* a popup mapped or gone this recently: no debounce, no flash, black/white first (hinted) */
 #define GTW ((1404 + GTILE - 1) / GTILE)
 #define GTH ((1872 + GTILE - 1) / GTILE)
 
@@ -283,14 +276,13 @@ typedef struct {
     int quiet_after;
     double run_wait;            /* "run_wait=F" (1.5; 0 = a fixed idle_ms) */
     int run_wait_max;           /* "run_wait_max=MS" (1200) */
-    int popup_fast;             /* pol_popup areas: 2 DU + GC16 (popup=du, default), 1 one GC16 partial, 0 off */
     int ink_redraw;             /* ink_redraw=du: an app's re-render inside what the pen just inked is a DU,
                                  * one GC16 partial after POST_INK_MS (no gc16_busy run); default on
                                  * off: the old sized choice */
     int ink_held;               /* the dirty list holds such a DU (its cleanup waits for POST_INK_MS) */
     int ink_clean;              /* ink_clean=damage (1, default): see INK_DEBT_PAUSE_MS; =stroke (0): a
                                  * GC16 partial after every stroke (the old behaviour) */
-    int popup_dither;           /* popup=du's DU: 1 dithered greys (popupdu=dither, default), 0 thresholded (popupdu=bw) */
+    int popup_dither;           /* fast_exact's DU: 1 dithered greys (popupdu=dither, default), 0 thresholded (popupdu=bw) */
     double du_max, flash_min;
     int adaptive;               /* motion=adaptive (engine only: has_engine) */
     int has_engine;             /* the caller has the mainline engine (WF_DU4, A2 cuts) */
@@ -340,7 +332,6 @@ typedef struct {
     uint8_t ghost[GTW * GTH];   /* DUs per tile since its last flash */
     boxlist cand;               /* areas of recent window changes (pol_window) */
     boxlist stale;              /* changed inside cand since: a flash at the cleanup */
-    int64_t last_restack;
     int64_t rw_t[RW_N];         /* recent damage gaps: when, how long */
     int rw_gap[RW_N], rw_i;
     double clean_motion;        /* CLEAN_DEBT_RATIO; "clean_motion=F", 0 = off */
@@ -362,7 +353,7 @@ typedef struct {
     int wheel_hold;             /* "wheel_hold_ms=": the run holds this long after one, as under a finger */
     int stall_ms;               /* "stall_ms=": see STALL_MS */
     int64_t stall_t;            /* Content: the run's last frame moved >= STALL_V (when; 0 = it slowed or stood) */
-    boxlist popup;              /* popups mapped within POPUP_MS */
+    boxlist popup;              /* popups mapped within POPUP_MS, not painted yet */
     /* the first still frame's debounce (pol_debounce_left; sway frames only) */
     int debounce_ms, debounce_gap, debounce_cap, debounce_tap_ms, debounce_tap_px, debounce_osk, osk_up;
     int debounce_drag;                  /* debounce_drag=0|1: a tile handle is held (glassine-swayd): nothing waits */
@@ -371,20 +362,8 @@ typedef struct {
     int tap_x, tap_y, tap_on;   /* the last contact (pol_tap, portrait px); on: tap_up not reached */
     int64_t tap_up;             /* when it lifted */
     int64_t last_popup;
-    int64_t popup_cut;          /* the last_popup whose card a burst cut out and DU'd (once a popup) */
     int64_t last_gone;          /* a popup unmapped (pol_popup_gone) */
     int64_t last_window;        /* a window change (pol_window only: no popup) */
-    /* (the daemon: the stream's coexist=on, epd-knobs.h) a popup mapped or
-     * gone is no window change for any burst: what follows it classifies as
-     * it would without the popup (restacked); its card is still R_POPUP */
-    int coexist;
-    /* the engine: are the pixels under b still busy (a run's lanes, an update
-     * not claimed or still running over b)? NULL: never. A popup paint over
-     * busy pixels is the in-run one (the DU, the box on the dirty list), and
-     * the cleanup waits until those boxes are free (busy_held) */
-    int (*area_busy)(box b);
-    boxlist busy_held;          /* popup paints held because their pixels were busy */
-    int64_t busy_t;             /* the first of them */
     void (*log)(const char *fmt, ...);   /* optional verbose log */
 } policy;
 
@@ -415,7 +394,7 @@ typedef struct { int64_t now; boxlist ch; box pwin; int pm; int moving; double s
  * measured shift needed. The first burst in that run's window that is no such
  * step ends the run at once, as its end picture (no wait for the quiet).
  * Not with burst=du or a quality app (auto_paint), nor in an app forced to one paint
- * (still=range above GC16): those keep their own rule. The popup and ink rows come first. */
+ * (still=range above GC16): those keep their own rule. The ink row comes first. */
 enum { CONTENT_NONE = 0, CONTENT_PAGE = 1, CONTENT_MOTION = 2 };
 /* pages=on|N (an app's eink.conf line, default off; KOReader, from a host study
  * of its frames): an app that REPLACES its page rather than moving it. A swipe
@@ -442,7 +421,7 @@ enum { CONTENT_NONE = 0, CONTENT_PAGE = 1, CONTENT_MOTION = 2 };
 void pol_init(policy *p, int W, int H);
 /* settings only (GLASSINE_EPDD env, "@" lines of eink.conf):
  * cut=auto|N dither=on|off burst=auto|du clean=partial|full du_max=F flash_min=F
- * run_ms=N run_fold=N run_end=flash|partial quiet_ms=N quiet_after=N popup=fast|du|gc16
+ * run_ms=N run_fold=N run_end=flash|partial quiet_ms=N quiet_after=N
  * pace=engine|fixed motion=binary|adaptive curve=on|off ladder=a,b,c,d,e[,f] steps=a,b,c[,d]
  * run_wait=F run_wait_max=MS (a run ends after F x the app's frame gap; 0 = idle_ms)
  * ptr_rest_ms=MS (no cleanup until the pointer rested this long; PTR_REST_MS)

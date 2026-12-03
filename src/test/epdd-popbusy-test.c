@@ -9,11 +9,11 @@
  * shows only the black and white pixels, the greys are owed to a GC16, as the
  * engine's fit), and runs for its waveform's time. Scenario: a scroll run, its
  * end and flash, 120 ms later a popup (the card and two bar buttons), gone
- * 2 s later, the cleanups. Checked: no grab waits behind the flash (no I10
- * wait longer than a frame), the card's DU goes out at the popup's paint and
- * claims when its pixels come free, its greys come at the quiet cleanup (a
- * GC16 that reads them, after the DU ran), and at the end the content plane
- * and the panel are the app's picture, every pixel. */
+ * 2 s later. Checked: the card's DU, grab and GC16 at
+ * its paint; the grab waits for the DU's claim (I10: here behind the flash),
+ * the GC16 claims after the DU ran; the bars' not held back by it (the
+ * deferral is per area); and at the end the content plane and the panel are
+ * the app's picture, every pixel. */
 #define clock_gettime popbusy_clock_gettime     /* (the daemon's clock: virtual) */
 #define main desktop_main
 #include "../glassine-epdd-desktop.c"
@@ -60,12 +60,6 @@ int epd_stream_unclaimed(epd_stream *s, epd_rect r)
 {
     (void)s;
     for (int i = 0; i < nu; i++) if (u[i].claim < 0 && ov(u[i].r, r)) return 1;
-    return 0;
-}
-int epd_stream_busy(epd_stream *s, epd_rect r)
-{
-    (void)s;
-    for (int i = 0; i < nu; i++) if ((u[i].claim < 0 || u[i].end > vnow) && ov(u[i].r, r)) return 1;
     return 0;
 }
 static int bw(uint8_t g) { return g >> 4 == 0 || g >> 4 == 15; }
@@ -196,7 +190,6 @@ int main(void)
     pol_init(&pol, PH, PW);
     pol.has_engine = 1;
     pol.whole = 1;
-    pol.area_busy = area_busy;          /* (as desktop_main) */
     pol_config(&pol, "burst=auto du_max=0.030 flash_min=0.350 clean=partial cut=auto/0 dither=on idle_ms=400 pace=engine "
                      "motion=adaptive run_ms=100 run_fold=1 run_end=partial quiet_ms=0 quiet_after=5000 mmin=a2_2 mmax=a2_2");
     static uint8_t app[PH * PW];
@@ -265,12 +258,23 @@ int main(void)
     int gc = -1;
     for (int i = du + 1; du >= 0 && i < n_gone && gc < 0; i++)
         if (EPD_MODE_BASE(u[i].mode) == EPD_GC16 && !u[i].owed && ov(u[i].r, pr(card))) gc = i;
-    CHECK(gc >= 0 && u[gc].sub >= u[du].end, "the card's greys: GC16 #%d submitted at %lld, the DU ran until %lld", gc,
-          gc >= 0 ? (long long)u[gc].sub : -1LL, du >= 0 ? (long long)u[du].end : -1LL);
-    /* no grab waited behind the flash (I10: none longer than a frame; the bars'
-     * own DU claims at the next frame) */
+    CHECK(gc >= 0 && u[gc].sub >= u[du].claim && u[gc].sub < u[du].claim + 2 * FRAME_MS && u[gc].claim >= u[du].end,
+          "the card's greys: GC16 #%d submitted at %lld, claimed %lld; the DU claimed %lld, ran until %lld", gc,
+          gc >= 0 ? (long long)u[gc].sub : -1LL, gc >= 0 ? (long long)u[gc].claim : -1LL, du >= 0 ? (long long)u[du].claim : -1LL,
+          du >= 0 ? (long long)u[du].end : -1LL);
     unsigned long waits = dfr.waits - w0, wsum = dfr.ms_sum - s0, wmax = dfr.ms_max;
-    CHECK(wmax <= FRAME_MS, "I10 after the popup: %lu waits, %lu ms total, max %lu (want none longer than a frame)", waits, wsum, wmax);
+    /* the card's grab waits for its DU's claim (behind the flash),
+     * nothing else does: the bars' grabs and GC16s in the same burst go out
+     * within a frame (the deferral is per area, not per action list) */
+    int bars_late = 0, ngc = 0;               /* (ngc: GC16s after the popup, each behind a grab) */
+    for (int i = n_pop; i < nu; i++) ngc += EPD_MODE_BASE(u[i].mode) == EPD_GC16 && !u[i].owed;
+    for (int i = n_pop; i < n_gone; i++)
+        if (EPD_MODE_BASE(u[i].mode) == EPD_GC16 && !u[i].owed && (ov(u[i].r, pr(bar1)) || ov(u[i].r, pr(bar2))) && !ov(u[i].r, pr(card)))
+            bars_late += u[i].sub > popup_paint_t + FRAME_MS;
+    int64_t card_w = du >= 0 ? u[du].claim - popup_paint_t : -1;
+    CHECK(!bars_late && ngc > 0 && wsum - wmax <= (unsigned long)(FRAME_MS * (ngc - 1)) && wmax + FRAME_MS >= (unsigned long)card_w && wmax <= (unsigned long)card_w + FRAME_MS,
+                  "I10 after the popup: %d bar GC16s later than a frame, %lu waits, %lu ms total, max %lu (want the card's grab only: "
+                  "its DU's claim %lld ms after the paint, every other <= %d ms: %d GC16s)", bars_late, waits, wsum, wmax, (long long)card_w, FRAME_MS, ngc);
     /* nothing lost: the content plane and the panel are the app's picture */
     long gbad = 0, pbad = 0;
     for (size_t i = 0; i < sizeof shadow; i++) { gbad += shadow[i] != app[i]; pbad += panel[i] != app[i]; }

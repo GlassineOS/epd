@@ -466,9 +466,8 @@ static int host_suite(const char *wbf)
     CHECK(wmax < 20, "wake: a submit waited %.2f ms for the drive thread (a lost wakeup = its 50 ms timed wait)", wmax);
     epd_stream_close(s);
 
-    /* free_ms: right after a submit (the message still in the inbox), mid-run, idle;
-     * epd_stream_busy at the same points (and beside the rect: free) */
-    int fm[2][3], bz[2][4];
+    /* free_ms: right after a submit (the message still in the inbox), mid-run, idle */
+    int fm[2][3];
     for (int inbox = 1; inbox >= 0; inbox--) {
         s = hopen(wbf, inbox);
         epd_rect r = { 300, 300, 200, 200 };
@@ -478,14 +477,10 @@ static int host_suite(const char *wbf)
         hfill(r, 0xff);
         epd_stream_submit(s, r, EPD_DU, 0);
         fm[inbox][0] = epd_stream_free_ms(s, r);
-        bz[inbox][0] = epd_stream_busy(s, r);
-        bz[inbox][3] = epd_stream_busy(s, (epd_rect){ 600, 300, 200, 200 });
         usleep(120000);
         fm[inbox][1] = epd_stream_free_ms(s, r);
-        bz[inbox][1] = epd_stream_busy(s, r);
         epd_stream_wait_idle(s);
         fm[inbox][2] = epd_stream_free_ms(s, r);
-        bz[inbox][2] = epd_stream_busy(s, r);
         epd_stream_close(s);
     }
     fprintf(stderr, "epd-stream host: free_ms: after the submit %d / %d ms, 120 ms in %d / %d, idle %d / %d (inbox / lock)\n",
@@ -493,10 +488,6 @@ static int host_suite(const char *wbf)
     CHECK(fm[1][0] > 0 && fm[1][0] == fm[0][0], "free_ms right after the submit: inbox %d vs lock %d ms", fm[1][0], fm[0][0]);
     CHECK(fm[1][1] > 0 && fm[1][1] < fm[1][0] && abs(fm[1][1] - fm[0][1]) <= 24, "free_ms mid-run: inbox %d vs lock %d ms", fm[1][1], fm[0][1]);
     CHECK(fm[1][2] == 0 && fm[0][2] == 0, "free_ms idle: %d / %d", fm[1][2], fm[0][2]);
-    for (int inbox = 0; inbox < 2; inbox++)
-        CHECK(bz[inbox][0] == 1 && bz[inbox][1] == 1 && bz[inbox][2] == 0 && bz[inbox][3] == 0,
-              "busy (%s): after the submit %d, mid-run %d, idle %d, beside %d (want 1 1 0 0)", inbox ? "inbox" : "lock",
-              bz[inbox][0], bz[inbox][1], bz[inbox][2], bz[inbox][3]);
 
     /* idle: wait_idle right after the submit */
     s = hopen(wbf, 1);
@@ -681,28 +672,6 @@ static int host_suite(const char *wbf)
         epd_stream_close(s);
     }
 
-    {   /* coexist=on refuses drive_overlap=on: a host build aborts at the loop
-         * top that sees both (a child, so the suite goes on) */
-        fflush(stderr);
-        pid_t pid = fork();
-        if (pid == 0) {
-            alarm(20);
-            freopen("/dev/null", "w", stderr);
-            epd_stream_coexist = 1;
-            epd_stream_drive_overlap = 1;
-            epd_stream *c = hopen(wbf, 1);
-            hfill((epd_rect){ 8, 8, 16, 16 }, 0);
-            epd_stream_submit(c, (epd_rect){ 8, 8, 16, 16 }, EPD_DU, 0);
-            epd_stream_wait_idle(c);
-            _exit(0);
-        }
-        int wst = 0;
-        if (pid > 0) waitpid(pid, &wst, 0);
-        int ab = pid > 0 && WIFSIGNALED(wst) && WTERMSIG(wst) == SIGABRT;
-        fprintf(stderr, "epd-stream host: coexist + drive_overlap: %s\n", ab ? "refused (the host build aborted)" : "NOT refused");
-        CHECK(ab, "coexist + drive_overlap: the child was not aborted (status 0x%x)", wst);
-    }
-
 #ifdef LIVE
     update_suite(wbf);
 #endif
@@ -713,9 +682,9 @@ static int host_suite(const char *wbf)
 #ifdef EPD_GPU
 /* scene `stagger` (-DEPD_GPU): GPU drive frames, the stagger
  * with stagger=check: a scroll of cut A2/3 steps 30 ms apart, a GC16 popup in
- * the middle (a non-cut update: the run ends), more scroll, a white GC16.
- * Runs started and ended, arms taken, no check difference (frames, state,
- * self), no evict waited out, every pixel white at the end. One scroll with a
+ * the middle (an exact update on the lanes' lines: it waits for their rest), more scroll, a white GC16.
+ * First arms and all parked again, arms taken, no check difference (frames, state,
+ * self), no takeover forced, every pixel white at the end. One scroll with a
  * writer thread changing the plane at full rate (the target phase writes T
  * only in the window: the check stays 0 bad) */
 static void scroll(epd_stream *s, int n, int ph)
@@ -789,24 +758,17 @@ static int chk_clean(const epd_stats *a, const epd_stats *b)
 }
 #define D(f) ((unsigned long long)(s1.f - s0.f))
 
-/* coexist=on (unified step 5a): black/white partials never end a run.
- * (a) during a scroll, a DU (a popup's dithered card) and a pen piece off the
- * run's lines join it: no run ended by an update, one run, the lanes check
- * clean, drained = the plane. (b) a card and a GC16 over it in one window:
- * the card's lines arm, the GC16 waits for the run's end and claims none of
- * them (I5 at the claim, host builds). (c) a card over grey content arms
- * (place: a grey never keeps a line from arming). quiet(box): true on the
- * idle panel and after the rest time, false over an armed card, the view's
- * answer never quiet where the exact one is not */
-static void coexist_suite(epd_stream *s)
+/* updates off the lanes' lines during a scroll: (a) a DU (a popup's dithered
+ * card) and a pen piece are LUT updates at once, in stagger frames; (b) a cut
+ * step and a GC16 over it in one window: the step's lines arm, the GC16 waits
+ * for their rest and claims none of them (I5 at the claim); (c) a step over
+ * grey content arms (place: a grey never keeps a line from arming) */
+static void beside_suite(epd_stream *s)
 {
-    int co0 = epd_stream_coexist;
-    epd_stream_coexist = getenv("STAG_COEXIST") ? atoi(getenv("STAG_COEXIST")) : 1;   /* (0: the same scenes as step 3 runs them) */
     epd_rect card = { 200, 1366, 320, 32 }, pen = { 900, 12, 96, 30 };
     settle(s);
-    int q0 = epd_stream_quiet(s, card), qx0 = epd_stream_quiet_exact(s, card);
     {   /* (a) */
-        epd_stats s0, s1;
+        epd_stats s0, sm, s1;
         epd_stream_stats(s, &s0);
         scroll(s, 4, 1);
         for (int y = card.y; y < card.y + card.h; y++)
@@ -814,26 +776,18 @@ static void coexist_suite(epd_stream *s)
         epd_stream_submit(s, card, EPD_DU, 0);
         hfill(pen, 0);
         epd_stream_submit_ink(s, pen, EPD_A2_OR_DU, 0);
-        long ca = armed_within(s, card, 200), pa = armed_within(s, pen, 200);
-        int q1 = epd_stream_quiet(s, card), qx1 = epd_stream_quiet_exact(s, card);
         scroll(s, 4, 2);
+        epd_stream_stats(s, &sm);
         settle(s);
-        int q2 = epd_stream_quiet(s, card), qx2 = epd_stream_quiet_exact(s, card);
         epd_stream_stats(s, &s1);
         long ng = not_plane(s);
-        fprintf(stderr, "epd-stream host: coexist (off the run): %llu joined, runs %llu (ended quiet %llu, by an update %llu), card lines armed %ld, "
-                "pen lines armed %ld, check %llu frames (%llu bad); quiet idle %d/%d, card armed %d/%d, rested %d/%d (view/exact); %ld pixels not the plane's\n",
-                D(stag_joined), D(stag_entries), D(stag_end_quiet), D(stag_end_other), ca, pa, D(stag_chk_frames), D(stag_chk_frames_bad),
-                q0, qx0, q1, qx1, q2, qx2, ng);
-        CHECK(s1.stag_end_other == s0.stag_end_other, "coexist (off the run): %llu runs ended by an update", D(stag_end_other));
-        CHECK(s1.stag_joined >= s0.stag_joined + 2, "coexist (off the run): %llu joined (the DU and the pen piece: 2)", D(stag_joined));
-        CHECK(s1.stag_entries == s0.stag_entries + 1 && s1.stag_end_quiet == s0.stag_end_quiet + 1, "coexist (off the run): %llu runs, %llu ended quiet (1, 1)",
-              D(stag_entries), D(stag_end_quiet));
-        CHECK(ca > 0 && pa > 0, "coexist (off the run): the card's lines armed %ld, the pen's %ld", ca, pa);
-        CHECK(chk_clean(&s0, &s1), "coexist (off the run): lanes check differences or no checked frames");
-        CHECK(ng == 0, "coexist (off the run): drained, %ld pixels not the plane's", ng);
-        CHECK(q0 == 1 && qx0 == 1 && q2 == 1 && qx2 == 1, "coexist (quiet): idle %d/%d, rested %d/%d (all 1)", q0, qx0, q2, qx2);
-        CHECK(q1 == 0 && qx1 == 0, "coexist (quiet): over the armed card %d/%d (0, 0)", q1, qx1);
+        fprintf(stderr, "epd-stream host: beside (off the lines): %llu joined, %llu LUT claims in stagger frames, first arms %llu, check %llu frames (%llu bad); %ld pixels not the plane's\n",
+                D(stag_joined), (unsigned long long)(sm.stag_lut_claims - s0.stag_lut_claims), D(stag_entries), D(stag_chk_frames), D(stag_chk_frames_bad), ng);
+        if (epd_stream_stag_ctl == 4)       /* (mixed frames) */
+            CHECK(sm.stag_lut_claims >= s0.stag_lut_claims + 2, "beside (off the lines): %llu LUT claims (the DU and the pen piece: 2)",
+                  (unsigned long long)(sm.stag_lut_claims - s0.stag_lut_claims));
+        CHECK(chk_clean(&s0, &s1), "beside (off the lines): lanes check differences or no checked frames");
+        CHECK(ng == 0, "beside (off the lines): drained, %ld pixels not the plane's", ng);
     }
     {   /* (b) */
         epd_stats s0, s1;
@@ -844,57 +798,39 @@ static void coexist_suite(epd_stream *s)
             for (int x = g.x; x < g.x + g.w; x++) grey[(size_t)y * EPD_W + x] = 0x60 + ((x / 25) % 6) * 0x20;
         for (int y = c2.y; y < c2.y + c2.h; y++)
             for (int x = c2.x; x < c2.x + c2.w; x++) grey[(size_t)y * EPD_W + x] = ((x / 2 + y) & 1) ? 0xff : 0;
-        epd_stream_submit(s, c2, EPD_DU, 0);    /* (one window: the card, the GC16 behind it) */
+        epd_stream_submit(s, c2, EPD_MODE_A2LEN(EPD_A2, 3), 0);    /* (one window: the step, the GC16 behind it) */
         epd_stream_submit(s, g, EPD_GC16, 0);
         long ca = armed_within(s, c2, 200);
-        int qv = 1, qx = 1, viol = 0;
-        for (int k = 0; k < 20; k++) {          /* (the view never quiet where the exact answer is not) */
-            int a = epd_stream_quiet(s, g), b = epd_stream_quiet_exact(s, g);
-            qv &= a; qx &= b; viol += a && !b;
-            usleep(2000);
-        }
         scroll(s, 4, 4);
         settle(s);
         epd_stream_stats(s, &s1);
         long ng = not_plane(s);
-        fprintf(stderr, "epd-stream host: coexist (one window): %llu joined, %llu exact waited, runs %llu (ended quiet %llu, by an update %llu), "
-                "card lines armed %ld, exact claims over the lanes' lines %llu, check %llu frames (%llu bad); quiet during the run %d/%d, "
-                "view quiet where exact not %d; %ld pixels not the plane's\n",
-                D(stag_joined), D(stag_exact_wait), D(stag_entries), D(stag_end_quiet), D(stag_end_other), ca, D(stag_claim_lanes),
-                D(stag_chk_frames), D(stag_chk_frames_bad), qv, qx, viol, ng);
-        CHECK(ca > 0, "coexist (one window): the card's lines did not arm");
-        CHECK(s1.stag_joined > s0.stag_joined && s1.stag_exact_wait > s0.stag_exact_wait, "coexist (one window): joined %llu, exact waited %llu",
-              D(stag_joined), D(stag_exact_wait));
-        CHECK(s1.stag_end_other == s0.stag_end_other, "coexist (one window): %llu runs ended by an update", D(stag_end_other));
-        CHECK(s1.stag_claim_lanes == s0.stag_claim_lanes, "coexist (one window): %llu exact claims over lines the lanes hold or want", D(stag_claim_lanes));
-        CHECK(!viol && !qv, "coexist (quiet): the view said quiet %d times where the exact answer did not; during the run %d", viol, qv);
-        CHECK(chk_clean(&s0, &s1), "coexist (one window): lanes check differences or no checked frames");
-        CHECK(ng == 0, "coexist (one window): drained, %ld pixels not the plane's", ng);
+        fprintf(stderr, "epd-stream host: beside (one window): %llu waits for lines, step lines armed %ld, exact claims over the lanes' lines %llu, "
+                "check %llu frames (%llu bad); %ld pixels not the plane's\n",
+                D(wait_lines), ca, D(stag_claim_lanes), D(stag_chk_frames), D(stag_chk_frames_bad), ng);
+        CHECK(ca > 0, "beside (one window): the step's lines did not arm");
+        CHECK(s1.wait_lines > s0.wait_lines, "beside (one window): the GC16 did not wait for its lines");
+        CHECK(s1.stag_claim_lanes == s0.stag_claim_lanes, "beside (one window): %llu exact claims over lines the lanes hold or want", D(stag_claim_lanes));
+        CHECK(chk_clean(&s0, &s1), "beside (one window): lanes check differences or no checked frames");
+        CHECK(ng == 0, "beside (one window): drained, %ld pixels not the plane's", ng);
     }
     {   /* (c) */
-        epd_stats s0, s1;
         epd_rect gr = { 1100, 1364, 400, 36 }, c3 = { 1150, 1368, 300, 28 };
         hfill(gr, 0x80);
         epd_stream_submit(s, gr, EPD_GC16, 0);
         settle(s);
-        epd_stream_stats(s, &s0);
         scroll(s, 4, 5);
         for (int y = c3.y; y < c3.y + c3.h; y++)       /* (dithered, a standing grey every 4th pixel) */
             for (int x = c3.x; x < c3.x + c3.w; x++) grey[(size_t)y * EPD_W + x] = (x & 3) == 3 ? 0x80 : ((x ^ y) & 1) ? 0xff : 0;
-        epd_stream_submit(s, c3, EPD_DU, 0);
+        epd_stream_submit(s, c3, EPD_MODE_A2LEN(EPD_A2, 3), 0);
         long ca = armed_within(s, c3, 200);
         scroll(s, 4, 6);
         settle(s);
-        epd_stream_stats(s, &s1);
         long ng = not_plane(s);
-        fprintf(stderr, "epd-stream host: coexist (card over greys): %llu joined, runs ended by an update %llu, card lines armed %ld, "
-                "%llu lane pixels owed; %ld pixels not the plane's\n", D(stag_joined), D(stag_end_other), ca, D(stag_lane_owed), ng);
-        CHECK(ca > 0, "coexist (card over greys): the card's lines did not arm");
-        CHECK(s1.stag_end_other == s0.stag_end_other && s1.stag_joined > s0.stag_joined, "coexist (card over greys): joined %llu, ended by an update %llu",
-              D(stag_joined), D(stag_end_other));
-        CHECK(ng == 0, "coexist (card over greys): drained, %ld pixels not the plane's", ng);
+        fprintf(stderr, "epd-stream host: beside (a step over greys): its lines armed %ld; %ld pixels not the plane's\n", ca, ng);
+        CHECK(ca > 0, "beside (a step over greys): its lines did not arm");
+        CHECK(ng == 0, "beside (a step over greys): drained, %ld pixels not the plane's", ng);
     }
-    epd_stream_coexist = co0;
 }
 #undef D
 
@@ -969,17 +905,16 @@ static int stagger_suite(const char *wbf)
         epd_stream_dc_map(s, dc1, lv1, NULL, &r1);
         long ng = 0;
         for (size_t i = 0; i < sizeof lv1; i++) ng += lv1[i] != (grey[i] & 0xF0) >> 3;
-        fprintf(stderr, "epd-stream host: stagger (on the run): %llu joined, %llu exact waited, runs ended quiet %llu other %llu; %ld pixels not the plane's\n",
-                (unsigned long long)(s1.stag_joined - s0.stag_joined), (unsigned long long)(s1.stag_exact_wait - s0.stag_exact_wait),
-                (unsigned long long)(s1.stag_end_quiet - s0.stag_end_quiet), (unsigned long long)(s1.stag_end_other - s0.stag_end_other), ng);
+        fprintf(stderr, "epd-stream host: stagger (on the lanes' lines): %llu joined, %llu waits for lines; %ld pixels not the plane's\n",
+                (unsigned long long)(s1.stag_joined - s0.stag_joined), (unsigned long long)(s1.wait_lines - s0.wait_lines), ng);
         CHECK(s1.stag_joined > s0.stag_joined, "stagger (on the run): the DU did not join the run");
-        CHECK(s1.stag_exact_wait > s0.stag_exact_wait, "stagger (on the run): the GC16 did not wait for the run");
-        CHECK(s1.stag_end_other == s0.stag_end_other && s1.stag_end_quiet > s0.stag_end_quiet, "stagger (on the run): the run did not end quiet");
+        CHECK(s1.wait_lines > s0.wait_lines, "stagger (on the run): the GC16 did not wait for its lines");
+        CHECK(s1.stag_exits > s0.stag_exits, "stagger (on the run): its lines did not all rest");
         CHECK(ng == 0, "stagger (on the run): drained, %ld pixels not the plane's", ng);
     }
-    {   /* a run ended early (an exact update off its lines right behind a
-         * cut step): the lanes' unreached targets take WANT at the takeover,
-         * the run's end hands them to the engine (WANT boxes); drained = the plane */
+    {   /* stagger=off right behind a cut step: the lanes' unreached targets
+         * take WANT at the takeover and go to the engine (WANT boxes);
+         * drained = the plane */
         epd_stats s0, s1;
         epd_stream_stats(s, &s0);
         s1 = s0;
@@ -988,12 +923,12 @@ static int stagger_suite(const char *wbf)
             for (int y = 60; y < 1360; y++)
                 for (int x = 0; x < EPD_W; x++) grey[(size_t)y * EPD_W + x] = ((x / 13 + y / 19 + k) % 3) ? 0xff : 0;
             epd_stream_submit(s, (epd_rect){ 0, 60, EPD_W, 1300 }, EPD_MODE_A2LEN(EPD_A2, 3), 0);
-            for (int y = 1380; y < 1400; y++)
-                for (int x = 1800; x < 1840; x++) grey[(size_t)y * EPD_W + x] = 0x80 + k * 0x10;
-            epd_stream_submit(s, (epd_rect){ 1800, 1380, 40, 20 }, EPD_GC16, 0);
+            usleep(20000);
+            epd_stream_stagger = 0;
             epd_stream_wait_idle(s);
             usleep(300000);
             epd_stream_wait_idle(s);
+            epd_stream_stagger = 1;
             epd_stream_stats(s, &s1);
         }
         static int16_t dc2[EPD_W * EPD_H];
@@ -1002,12 +937,11 @@ static int stagger_suite(const char *wbf)
         epd_stream_dc_map(s, dc2, lv2, NULL, &r2);
         long ng = 0;
         for (size_t i = 0; i < sizeof lv2; i++) ng += lv2[i] != (grey[i] & 0xF0) >> 3;
-        fprintf(stderr, "epd-stream host: stagger (ended early): runs ended other %llu; %llu lines took WANT at a takeover, %llu WANT boxes; %ld pixels not the plane's\n",
-                (unsigned long long)(s1.stag_end_other - s0.stag_end_other), (unsigned long long)(s1.stag_take_want - s0.stag_take_want),
+        fprintf(stderr, "epd-stream host: stagger (off mid-step): %llu lines took WANT at a takeover, %llu WANT boxes; %ld pixels not the plane's\n",
+                (unsigned long long)(s1.stag_take_want - s0.stag_take_want),
                 (unsigned long long)(s1.stag_want_boxes - s0.stag_want_boxes), ng);
-        CHECK(s1.stag_end_other > s0.stag_end_other, "stagger (ended early): no run ended by the update (the case not reached)");
-        CHECK(s1.stag_take_want > s0.stag_take_want && s1.stag_want_boxes > s0.stag_want_boxes, "stagger (ended early): no WANT handed to the engine");
-        CHECK(ng == 0, "stagger (ended early): drained, %ld pixels not the plane's", ng);
+        CHECK(s1.stag_take_want > s0.stag_take_want && s1.stag_want_boxes > s0.stag_want_boxes, "stagger (off mid-step): no WANT handed to the engine");
+        CHECK(ng == 0, "stagger (off mid-step): drained, %ld pixels not the plane's", ng);
     }
     {   /* the target phase in the window (design 3.6, I8): a writer thread
          * changes the plane at full rate during a scroll; the check (GPU
@@ -1060,15 +994,13 @@ static int stagger_suite(const char *wbf)
         epd_stream_stats(s, &s1);
         unsigned long long subs = s1.stag_subs - s0.stag_subs, pool = s1.stag_ph_n[1] - s0.stag_ph_n[1], one = s1.stag_ph_n[0] - s0.stag_ph_n[0];
         unsigned long long pl = s1.stag_ph_lines[1] - s0.stag_ph_lines[1], ol = s1.stag_ph_lines[0] - s0.stag_ph_lines[0];
-        fprintf(stderr, "epd-stream host: stagger (phase parts): %llu steps; phases on the pool %llu (%llu lines), in one part %llu (%llu lines); "
-                "run starts' phases %llu (%llu lines)\n", subs, pool, pl, one, ol,
-                (unsigned long long)(s1.stag_ph_ent - s0.stag_ph_ent), (unsigned long long)(s1.stag_ph_ent_lines - s0.stag_ph_ent_lines));
+        fprintf(stderr, "epd-stream host: stagger (phase parts): %llu steps; phases on the pool %llu (%llu lines), in one part %llu (%llu lines)\n", subs, pool, pl, one, ol);
         CHECK(subs >= 4, "stagger (phase parts): %llu steps (the case not reached)", subs);
         CHECK(pool + 1 >= subs, "stagger (phase parts): %llu of %llu steps' phases on the pool (mid-run new targets not counted as lines to place?)", pool, subs);
         CHECK(!one || ol / one < (unsigned long long)epd_stream_lane_par_lines, "stagger (phase parts): one-part phases of %llu lines on avg, past lane_par_lines",
               one ? ol / one : 0);
     }
-    if (!epd_stream_drive_overlap) coexist_suite(s);    /* (coexist refuses drive_overlap: not in that pass) */
+    beside_suite(s);
     memset(grey, 0xff, sizeof grey);
     epd_stream_submit(s, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 0);
     epd_stream_wait_idle(s);
@@ -1081,15 +1013,15 @@ static int stagger_suite(const char *wbf)
     long nw = 0;
     for (size_t i = 0; i < sizeof lv; i++) nw += lv[i] != 30;
     fprintf(stderr, "epd-stream host: stagger (lanes): %llu runs (%llu exits), %llu steps, %llu frames; check %llu frames (%llu bad, %llu px), "
-            "state bad %llu, self %llu (%llu bad); lanes: %llu arms, acks after %llu frames in all, %llu late, syncs %.2f ms; "
-            "ends quiet %llu other %llu; pool: %llu arms, %llu run-end passes; lines: %llu left wanting, %llu took WANT at a takeover, %llu WANT boxes; "
+            "state bad %llu, self %llu (%llu bad); lanes: %llu arms, acks after %llu frames in all, %llu forced, syncs %.2f ms; "
+            "pool: %llu arms, %llu rest passes; lines: %llu left wanting, %llu took WANT at a takeover, %llu WANT boxes; "
             "%ld pixels not white, %s, %.1f s\n",
             (unsigned long long)st.stag_entries, (unsigned long long)st.stag_exits, (unsigned long long)st.stag_subs,
             (unsigned long long)st.stag_frames, (unsigned long long)st.stag_chk_frames, (unsigned long long)st.stag_chk_frames_bad,
             (unsigned long long)st.stag_chk_px_bad, (unsigned long long)st.stag_chk_state_bad, (unsigned long long)st.stag_chk_self,
             (unsigned long long)st.stag_chk_self_bad,
-            (unsigned long long)st.stag_lane_arms, (unsigned long long)st.stag_lane_ack_frames, (unsigned long long)st.stag_lane_ack_late,
-            st.stag_lane_sync_ms_sum, (unsigned long long)st.stag_end_quiet, (unsigned long long)st.stag_end_other,
+            (unsigned long long)st.stag_lane_arms, (unsigned long long)st.stag_lane_ack_frames, (unsigned long long)st.stag_rest_late,
+            st.stag_lane_sync_ms_sum,
             (unsigned long long)st.stag_lane_par, (unsigned long long)st.stag_lane_xpar,
             (unsigned long long)st.stag_lane_wait, (unsigned long long)st.stag_take_want, (unsigned long long)st.stag_want_boxes,
             nw, direct ? "direct path" : "inbox", hnow() - t0);
@@ -1097,7 +1029,7 @@ static int stagger_suite(const char *wbf)
           (unsigned long long)st.stag_exits);
     CHECK(st.stag_chk_frames > 0 && !st.stag_chk_frames_bad && !st.stag_chk_state_bad && !st.stag_chk_self_bad,
           "stagger: check differences");
-    CHECK(!st.stag_lane_ack_late, "stagger: %llu evicts waited out", (unsigned long long)st.stag_lane_ack_late);
+    CHECK(!st.stag_rest_late, "stagger: %llu evicts waited out", (unsigned long long)st.stag_rest_late);
     CHECK(st.stag_lane_arms > 0, "stagger: no arms");
     CHECK(nw == 0, "stagger: %ld pixels not white", nw);
     epd_stream_close(s);

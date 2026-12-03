@@ -742,15 +742,49 @@ static const uint8_t *claim_tgf_pk(const epd_claim_plan *pl, int y, epd_claim_ba
     return buf;
 }
 
-void epd_owe(epd_engine *e, epd_rect r)
+static long rect_area(epd_rect a) { return (long)a.w * a.h; }
+static epd_rect rect_box(epd_rect a, epd_rect b)
+{
+    int x0 = a.x < b.x ? a.x : b.x, y0 = a.y < b.y ? a.y : b.y;
+    int x1 = a.x + a.w > b.x + b.w ? a.x + a.w : b.x + b.w, y1 = a.y + a.h > b.y + b.h ? a.y + a.h : b.y + b.h;
+    return (epd_rect){ x0, y0, x1 - x0, y1 - y0 };
+}
+static epd_rect rect_and(epd_rect a, epd_rect b)        /* (w or h <= 0: none) */
+{
+    int x0 = a.x > b.x ? a.x : b.x, y0 = a.y > b.y ? a.y : b.y;
+    int x1 = a.x + a.w < b.x + b.w ? a.x + a.w : b.x + b.w, y1 = a.y + a.h < b.y + b.h ? a.y + a.h : b.y + b.h;
+    return (epd_rect){ x0, y0, x1 - x0, y1 - y0 };
+}
+static int rect_within(epd_rect a, epd_rect b)          /* a inside b */
+{
+    return a.x >= b.x && a.y >= b.y && a.x + a.w <= b.x + b.w && a.y + a.h <= b.y + b.h;
+}
+
+/* r lies inside a pending GC16 or GL16, or a cut claim's rect that waits
+ * (lines_busy set): its owner is there */
+static int owed_dup(epd_engine *e, epd_rect r)
+{
+    if (!e->lines_busy) return 0;
+    for (int i = 0; i < e->nstrip; i++) if (rect_within(r, e->strip[i])) { e->owed_dup++; return 1; }
+    for (int i = 0; i < e->npend; i++) {
+        const epd_pend *p = &e->pend[i];
+        int b = EPD_MODE_BASE(p->mode);
+        if ((b == EPD_GC16 || b == EPD_GL16) && rect_within(r, p->r)) { e->owed_dup++; return 1; }
+    }
+    return 0;
+}
+static void box_put(epd_rect *q, int *n, epd_rect r)
 {
     if (r.w <= 0 || r.h <= 0) return;
+    if (*n < EPD_OWED_Q) q[(*n)++] = r;
+    else q[EPD_OWED_Q - 1] = rect_box(q[EPD_OWED_Q - 1], r);    /* (full: joins the last) */
+}
+
+void epd_owe(epd_engine *e, epd_rect r)
+{
+    if (r.w <= 0 || r.h <= 0 || owed_dup(e, r)) return;
     e->owed_boxes++;
-    if (e->nowed < EPD_OWED_Q) { e->owed[e->nowed++] = r; return; }
-    epd_rect *q = &e->owed[EPD_OWED_Q - 1];     /* (full: joins the last) */
-    int x0 = q->x < r.x ? q->x : r.x, y0 = q->y < r.y ? q->y : r.y;
-    int x1 = q->x + q->w > r.x + r.w ? q->x + q->w : r.x + r.w, y1 = q->y + q->h > r.y + r.h ? q->y + q->h : r.y + r.h;
-    *q = (epd_rect){ x0, y0, x1 - x0, y1 - y0 };
+    box_put(e->owed, &e->nowed, r);
 }
 
 void epd_set_content(epd_engine *e, const uint8_t *grey, int stride)
@@ -789,23 +823,16 @@ static int fold_rank(int mode)
     }
     return 0;
 }
-static long rect_area(epd_rect a) { return (long)a.w * a.h; }
-static epd_rect rect_box(epd_rect a, epd_rect b)
+/* a partial black/white update (A2, DU): what a lane can show */
+int epd_bw_partial(int mode, int full)
 {
-    int x0 = a.x < b.x ? a.x : b.x, y0 = a.y < b.y ? a.y : b.y;
-    int x1 = a.x + a.w > b.x + b.w ? a.x + a.w : b.x + b.w, y1 = a.y + a.h > b.y + b.h ? a.y + a.h : b.y + b.h;
-    return (epd_rect){ x0, y0, x1 - x0, y1 - y0 };
+    int b = EPD_MODE_BASE(mode);
+    return !full && (b == EPD_DU || b == EPD_A2 || b == EPD_A2_OR_DU);
 }
-static epd_rect rect_and(epd_rect a, epd_rect b)        /* (w or h <= 0: none) */
-{
-    int x0 = a.x > b.x ? a.x : b.x, y0 = a.y > b.y ? a.y : b.y;
-    int x1 = a.x + a.w < b.x + b.w ? a.x + a.w : b.x + b.w, y1 = a.y + a.h < b.y + b.h ? a.y + a.h : b.y + b.h;
-    return (epd_rect){ x0, y0, x1 - x0, y1 - y0 };
-}
-static int rect_within(epd_rect a, epd_rect b)          /* a inside b */
-{
-    return a.x >= b.x && a.y >= b.y && a.x + a.w <= b.x + b.w && a.y + a.h <= b.y + b.h;
-}
+/* an update over r neither joins nor waits behind q, an exact one that waits
+ * for its lines: a black/white one (fast first), or one inside q's rect (its
+ * lines may be quiet long before all of q's are) */
+static int passes(const epd_pend *q, epd_rect r, int bw) { return q->lw && (bw || rect_within(r, q->r)); }
 
 /* The fold: a new update takes in every pending one it overlaps that has not
  * started driving (not kept, not out as a job), so at most one update per area
@@ -829,11 +856,14 @@ static int rect_within(epd_rect a, epd_rect b)          /* a inside b */
  * - order: a pending left out (kept, a job, or not foldable) that overlaps the
  * box outside the new rect would see the folded content move behind it: then
  * nothing is folded (the old queue; the next submit tries again).
+ * An exact update that waits for its lines (lw) is left out by a black/white
+ * one or one inside its rect: folded, that would wait with it.
  * Running updates are never touched. Counts: merged, one per folded pending. */
 static void fold(epd_engine *e, epd_rect *rp, int *modep, int *fullp, int *flashp)
 {
     const epd_rect r0 = *rp;
     if (!e->npend || !fold_rank(*modep)) return;
+    const int bw = epd_bw_partial(*modep, *fullp);
     uint8_t in[EPD_MAX_PENDING];
     memset(in, 0, (size_t)e->npend);
     epd_rect U = r0;
@@ -843,7 +873,7 @@ static void fold(epd_engine *e, epd_rect *rp, int *modep, int *fullp, int *flash
         grew = 0;
         for (int i = 0; i < e->npend; i++) {
             const epd_pend *q = &e->pend[i];
-            if (in[i] || q->job || q->kept || q->ink || !fold_rank(q->mode) || !overlap(q->r, U)) continue;   /* (a pen piece: never folded into another) */
+            if (in[i] || q->job || q->kept || q->ink || passes(q, U, bw) || !fold_rank(q->mode) || !overlap(q->r, U)) continue;   /* (a pen piece: never folded into another) */
             epd_rect b = rect_box(U, q->r), c = rect_and(U, q->r);
             long g = gap + rect_area(b) - (rect_area(U) + rect_area(q->r) - rect_area(c));
             if (g > 0 && g * 8 > rect_area(b)) continue;
@@ -852,7 +882,7 @@ static void fold(epd_engine *e, epd_rect *rp, int *modep, int *fullp, int *flash
     }
     if (!n) return;
     for (int i = 0; i < e->npend; i++) {        /* the order: nothing left out over the box outside r0 */
-        if (in[i] || !overlap(e->pend[i].r, U)) continue;
+        if (in[i] || passes(&e->pend[i], U, bw) || !overlap(e->pend[i].r, U)) continue;
         if (!rect_within(rect_and(e->pend[i].r, U), r0)) return;
     }
     int mode = -1, lv = 0;                      /* (-1: rank 0) lv: 0 partial, 1 flash, 2 full */
@@ -924,7 +954,7 @@ static uint32_t submit_x(epd_engine *e, epd_rect r, int mode, int full, int ink)
      * later pending update overlaps the union (ordering) or the union gets large. */
     for (int i = e->npend - 1; i >= 0; i--) {
         epd_pend *q = &e->pend[i];
-        if (q->mode != mode || q->job || q->ink != ink || q->full != full || q->flash != flash) continue;
+        if (q->mode != mode || q->job || q->ink != ink || q->full != full || q->flash != flash || passes(q, r, 0)) continue;
         epd_rect g = { q->r.x - EPD_MERGE_GAP, q->r.y - EPD_MERGE_GAP,
                        q->r.w + 2 * EPD_MERGE_GAP, q->r.h + 2 * EPD_MERGE_GAP };
         if (!overlap(g, r)) continue;
@@ -943,6 +973,7 @@ static uint32_t submit_x(epd_engine *e, epd_rect r, int mode, int full, int ink)
     epd_pend *p = &e->pend[e->npend++];
     p->r = r; p->mode = mode; p->full = full; p->id = e->next_id++;
     p->kept = 0; p->flash = flash; p->bvalid = 0; p->job = 0; p->ink = ink;
+    p->lw = e->lines_busy && !epd_bw_partial(mode, full) && e->lines_busy(e->lines_busy_ctx, r, 1, NULL);
     if (!e->next_id) e->next_id = 1;
     return p->id;
 }
@@ -3939,13 +3970,6 @@ static int pend_blocked_(epd_engine *e, epd_pend *p)
     return 0;
 }
 
-/* GC16, GL16, DU4: the modes a lane cannot stand in for */
-static int lane_exact(int mode)
-{
-    int b = EPD_MODE_BASE(mode);
-    return b == EPD_GC16 || b == EPD_GL16 || b == EPD_DU4;
-}
-
 /* may start around payback pixels (epd_set_nonblock) */
 static int splittable(const epd_engine *e, const epd_pend *p)
 {
@@ -3957,13 +3981,23 @@ int epd_schedule(epd_engine *e)
     EPD_WIN(e->pk);     /* (phase 3, the claims: in the window only, I8) */
     if (epd_job_out(e) && !job_due(e)) return e->nrun;  /* (nothing starts while a job is out) */
     int no = 0;                                 /* fit: the owed boxes, oldest first, as partial GC16 (the queue full: they wait) */
-    while (no < e->nowed && e->npend < EPD_MAX_PENDING) submit(e, e->owed[no++], EPD_GC16, 0);
+    while (no < e->nowed && e->npend < EPD_MAX_PENDING) {
+        epd_rect r = e->owed[no++];
+        if (!owed_dup(e, r)) submit(e, r, EPD_GC16, 0);
+    }
     if (no) { memmove(e->owed, e->owed + no, (size_t)(e->nowed - no) * sizeof e->owed[0]); e->nowed -= no; }
+    for (int i = 0; i < e->nstrip;) {           /* the cut claims' rects: once every line of one is quiet (never asked for) */
+        epd_rect r = e->strip[i];
+        if ((e->lines_busy && e->lines_busy(e->lines_busy_ctx, r, 2, NULL)) || e->npend >= EPD_MAX_PENDING) { i++; continue; }
+        memmove(e->strip + i, e->strip + i + 1, (size_t)(--e->nstrip - i) * sizeof e->strip[0]);
+        submit(e, r, EPD_GC16, 0);
+    }
     for (int i = 0; i < e->npend;) {
         epd_pend *p = &e->pend[i];
         int ok = 1, slot = -1;
-        for (int j = 0; j < i && ok && !p->ink; j++)    /* never overtake an overlapping earlier one (a pen piece may: ink first) */
-            if (overlap(e->pend[j].r, p->r)) { ok = 0; e->wait_order++; }
+        const int bw = epd_bw_partial(p->mode, p->full);
+        for (int j = 0; j < i && ok && !p->ink; j++)    /* never overtake an overlapping earlier one (a pen piece may: ink first; fast first) */
+            if (overlap(e->pend[j].r, p->r) && !passes(&e->pend[j], p->r, bw)) { ok = 0; e->wait_order++; }
         /* a pixel still in flight only blocks if it heads somewhere else: one
          * already on its way to this update's level is left to its update (the
          * joints of a pen stroke's pieces; else the pieces run one by one) */
@@ -3981,9 +4015,11 @@ int epd_schedule(epd_engine *e)
             e->ink_around++;
         }
         if (ok && blocked && !split) { ok = 0; e->wait_pixel++; }
-        if (ok && e->lines_busy && lane_exact(p->mode)) {
-            int lb = e->lines_busy(e->lines_busy_ctx, p->r);
-            if (lb > 1 || (lb && e->npend < EPD_MAX_PENDING)) {
+        epd_rect lc = p->r;
+        if (e->lines_busy && (ok || !bw)) {
+            int lb = e->lines_busy(e->lines_busy_ctx, p->r, !bw, &lc);
+            p->lw = !bw && lb;
+            if (ok && (lb > 1 || (lb && e->npend < EPD_MAX_PENDING))) {
                 ok = 0;                 /* fast first: the lanes' lines before an exact claim (I5) */
                 e->wait_lines++;
             }
@@ -3991,6 +4027,15 @@ int epd_schedule(epd_engine *e)
         for (int s = 0; ok && s < RUN_SLOTS; s++) if (!e->run[s].nframes) { slot = s; break; }
         if (ok && slot < 0) e->wait_slot++;
         if (!ok || slot < 0) { i++; continue; }
+        if (!bw && memcmp(&lc, &p->r, sizeof lc)) {     /* the edges on lines not quiet: left for later, the rest claimed now */
+            epd_rect r = p->r;
+            p->r = lc;
+            p->bvalid = 0;
+            int in = 0;
+            for (int k = 0; k < e->nstrip && !in; k++) in = rect_within(r, e->strip[k]);
+            if (!in) box_put(e->strip, &e->nstrip, r);
+            e->lines_cut++;
+        }
         int jb = 0;
         if (EPD_MODE_BASE(p->mode) == EPD_A2_OR_DU) {
             /* per pixel: A2 (10 frames) where black/white -> black/white, DU (22)
@@ -4205,9 +4250,14 @@ void epd_advance(epd_engine *e, void (*done)(uint32_t id, void *arg), void *arg)
     if (pf) epd_sched_t.finish += sched_prof_now() - f0;
 }
 
+void epd_pend_drop(epd_engine *e, int i)
+{
+    memmove(e->pend + i, e->pend + i + 1, (size_t)(--e->npend - i) * sizeof e->pend[0]);
+}
+
 int epd_idle(const epd_engine *e)
 {
-    return !e->nrun && !e->npend && !e->nowed;
+    return !e->nrun && !e->npend && !e->nowed && !e->nstrip;
 }
 
 /* a pending update's length once it starts: the cached table, else the
@@ -4280,7 +4330,7 @@ int epd_frames_until_free(const epd_engine *e, epd_rect r)
      * everything running over them) and then run their whole waveform */
     for (int i = 0; i < e->npend; i++) {
         const epd_pend *p = &e->pend[i];
-        if (!overlap(p->r, r) || p->kept) continue;     /* kept: its rest waits for payback pixels */
+        if (!overlap(p->r, r) || p->kept || p->lw) continue;     /* kept: its rest waits for payback pixels; lw: for its lines */
         int b = 0;
         for (int s = 0; s < EPD_MAX_UPD; s++) {
             const epd_run *u = &e->run[s];

@@ -350,12 +350,15 @@ void epd_stag_lane_mirror(epd_stag *s, const epd_engine *e, epd_rect r);
  * The caller syncs T's rows [ty0, ty1) and D's [dy0, dy1), then notes the
  * rect for the GPU.
  * epd_line_mark: WANT on every line of lane_pad(r) (placed later)
- * epd_line_evict: epd_stag_lane_evict over lane_pad(r) (every word: the box is
- * the run's), its ARMED lines EVICTING
- * epd_line_takeover: lane_pad(r) acked: each ARMED or EVICTING line T := D's
- * level, WANT if a pixel's lane target was not reached (T's target != D's
- * level before), then PARKED (the age kept); the other lines' request bits
- * cleared. The number of lines that took WANT
+ * epd_line_find: the ARMED lines of pr whose age is at least age: their
+ * number, box := their box (w 0: none)
+ * epd_line_evict: those lines, at most max of them in row order, EVICTING, T
+ * := target | EVICT | TOG on their own two words (each word's TOG the other
+ * of its last ack), no other word touched. The number evicted
+ * epd_line_take: the EVICTING lines of pr whose two words acked (ack NULL:
+ * all) taken over: T := D's level, WANT if a pixel's lane target was not
+ * reached (T's target != D's level before), PARKED (the age kept). Their
+ * number; *left the ones not acked yet, *nw the ones that took WANT
  * epd_line_touch: age 0 on the lines of lane_pad(r) (an ink claim)
  * epd_line_lost: the GPU went: every ARMED or EVICTING line's targets taken as
  * reached (level := T's target, stale), T's request bits cleared everywhere,
@@ -368,7 +371,13 @@ void epd_stag_lane_mirror(epd_stag *s, const epd_engine *e, epd_rect r);
  * epd_lines_tick: age + 1 on every line (every 4 frames; saturating)
  * epd_lines_rest: every line's age at its maximum (a line map whose lines
  * have not changed for long; the state and counters kept)
- * epd_line_any_young: any line of pr whose age is below age (0: none) */
+ * epd_line_bits: the lines of pr (every line it touches) ORed: their state
+ * bits and WANT, EPD_LN_YOUNG where a line's age is below age; a row that
+ * brings a bit of stop ends the pass
+ * epd_line_cut: the edge rule: the lines of r with a bit of bad. In the core
+ * (r without EPD_LN_CUT pixels at each side, in whole lines; a small r: less)
+ * = those bits; else 0 and c := r without the rows and columns of lines at
+ * its four sides that have one */
 #define EPD_LN_PX 16
 #define EPD_LN_W (EPD_W / EPD_LN_PX)
 #define EPD_LN_N ((size_t)EPD_LN_W * EPD_H)
@@ -377,6 +386,8 @@ void epd_stag_lane_mirror(epd_stag *s, const epd_engine *e, epd_rect r);
 enum { EPD_LN_PARKED = 0, EPD_LN_ARMED = 1, EPD_LN_EVICTING = 2 };   /* (3: unused) */
 #define EPD_LN_STATE 3u
 #define EPD_LN_WANT 4u
+#define EPD_LN_YOUNG 8u              /* (epd_line_bits: an age below the one asked) */
+#define EPD_LN_CUT 32               /* (epd_line_cut: the most cut off a side, pixels) */
 #define EPD_LN_AGE(b) ((unsigned)(b) >> 3)
 #define EPD_LN_AGEMAX 31u
 typedef struct { int armed[EPD_LN_NB], evicting[EPD_LN_NB], want[EPD_LN_NB]; } epd_ln_count;
@@ -419,18 +430,19 @@ static inline void epd_line_part_rows(epd_rect pr, int i, int n, int *y0, int *y
     *y1 = pr.y + (int)((long)pr.h * (i + 1) / n);
 }
 epd_rect epd_line_mark(epd_lines *L, epd_rect r);
-epd_rect epd_line_evict(epd_engine *e, epd_lines *L, epd_rect r, const uint8_t *ack, epd_ln_count *c);
-long epd_line_takeover(epd_engine *e, epd_lines *L, epd_rect r, epd_ln_count *c);
+long epd_line_find(const epd_lines *L, epd_rect pr, unsigned age, epd_rect *box);
+long epd_line_evict(epd_engine *e, epd_lines *L, epd_rect pr, unsigned age, long max, const uint8_t *ack, epd_ln_count *c);
+long epd_line_take(epd_engine *e, epd_lines *L, epd_rect pr, const uint8_t *ack, epd_ln_count *c, long *left, long *nw);
 void epd_line_touch(epd_lines *L, epd_rect r);
 long epd_line_lost(epd_engine *e, epd_lines *L);
 int epd_line_want_boxes(const epd_lines *L, epd_rect *out);
 void epd_line_want_clear(epd_lines *L, epd_rect r);
 void epd_lines_tick(epd_lines *L);
 void epd_lines_rest(epd_lines *L);
-int epd_line_any_young(const epd_lines *L, epd_rect pr, unsigned age);
-/* any line of pr in state st (want: with WANT only); how many in each state
- * (n[EPD_LN_PARKED] and so on; want: those with WANT only) */
-int epd_line_any(const epd_lines *L, epd_rect pr, unsigned st, int want);
+unsigned epd_line_bits(const epd_lines *L, epd_rect pr, unsigned age, unsigned stop);
+unsigned epd_line_cut(const epd_lines *L, epd_rect r, unsigned age, unsigned bad, epd_rect *c);
+/* how many lines of pr in each state (n[EPD_LN_PARKED] and so on; want: those
+ * with WANT only) */
 void epd_line_counts(const epd_lines *L, epd_rect pr, int want, long n[4]);
 
 /* pixels with a step in flight after frame s->f - 1 (tests) */

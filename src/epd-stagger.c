@@ -609,36 +609,74 @@ epd_rect epd_line_mark(epd_lines *L, epd_rect r)
     return r;
 }
 
-epd_rect epd_line_evict(epd_engine *e, epd_lines *L, epd_rect r, const uint8_t *ack, epd_ln_count *c)
+long epd_line_find(const epd_lines *L, epd_rect pr, unsigned age, epd_rect *box)
 {
-    EPD_WIN(e->pk);     /* (T, D: in the window only, I8) */
-    r = epd_stag_lane_evict(e, r, ack);
-    int l0, l1;
-    if (!ln_cols(r, &l0, &l1)) return r;
-    for (int y = r.y; y < r.y + r.h; y++) {
-        uint8_t *lr = L->l + (size_t)y * EPD_LN_W;
-        for (int lx = l0; lx < l1; lx++)
-            if ((lr[lx] & EPD_LN_STATE) == EPD_LN_ARMED) epd_ln_put(c, y, lr + lx, (lr[lx] & ~EPD_LN_STATE) | EPD_LN_EVICTING);
+    int l0, l1, x0 = EPD_LN_W, x1 = 0, y0 = EPD_H, y1 = 0;
+    long n = 0;
+    *box = (epd_rect){ 0, 0, 0, 0 };
+    if (!ln_cols(pr, &l0, &l1)) return 0;
+    pr = clip(pr);
+    for (int y = pr.y; y < pr.y + pr.h; y++) {
+        if (!L->c.armed[y / EPD_LN_BAND]) { y |= EPD_LN_BAND - 1; continue; }
+        const uint8_t *lr = L->l + (size_t)y * EPD_LN_W;
+        for (int lx = l0; lx < l1; lx++) {
+            if ((lr[lx] & EPD_LN_STATE) != EPD_LN_ARMED || EPD_LN_AGE(lr[lx]) < age) continue;
+            n++;
+            if (lx < x0) x0 = lx;
+            if (lx + 1 > x1) x1 = lx + 1;
+            ln_rows(&y0, &y1, y);
+        }
     }
-    return r;
+    if (n) *box = (epd_rect){ x0 * EPD_LN_PX, y0, (x1 - x0) * EPD_LN_PX, y1 - y0 };
+    return n;
 }
 
-long epd_line_takeover(epd_engine *e, epd_lines *L, epd_rect r, epd_ln_count *c)
+long epd_line_evict(epd_engine *e, epd_lines *L, epd_rect pr, unsigned age, long max, const uint8_t *ack, epd_ln_count *c)
 {
     EPD_WIN(e->pk);     /* (T, D: in the window only, I8) */
     epd_pk *k = e->pk;
-    long nw = 0;
-    r = epd_stag_lane_pad(r);
     int l0, l1;
-    if (!ln_cols(r, &l0, &l1)) return 0;
-    for (int y = r.y; y < r.y + r.h; y++) {
+    long n = 0;
+    if (!ln_cols(pr, &l0, &l1)) return 0;
+    pr = clip(pr);
+    for (int y = pr.y; y < pr.y + pr.h; y++) {
+        uint8_t *lr = L->l + (size_t)y * EPD_LN_W;
+        uint8_t *t = k->T + (size_t)y * EPD_PK_S;
+        const uint8_t *a = ack + (size_t)y * (EPD_W / 8);
+        for (int lx = l0; lx < l1; lx++) {
+            unsigned b = lr[lx];
+            if ((b & EPD_LN_STATE) != EPD_LN_ARMED || EPD_LN_AGE(b) < age) continue;
+            if (n == max) return n;
+            for (int w = 2 * lx; w < 2 * lx + 2; w++) {         /* (the line's two words: each its own tog) */
+                uint8_t rq = (uint8_t)(EPD_PK_EVICT | ((a[w] >> 1) & 1 ? 0 : EPD_PK_TOG));
+                for (int i = 0; i < 8; i++) t[w * 8 + i] = (uint8_t)((t[w * 8 + i] & 31) | rq);
+            }
+            epd_ln_put(c, y, lr + lx, (b & ~EPD_LN_STATE) | EPD_LN_EVICTING);
+            n++;
+        }
+    }
+    return n;
+}
+
+long epd_line_take(epd_engine *e, epd_lines *L, epd_rect pr, const uint8_t *ack, epd_ln_count *c, long *left, long *nw)
+{
+    EPD_WIN(e->pk);     /* (T, D: in the window only, I8) */
+    epd_pk *k = e->pk;
+    int l0, l1;
+    long n = 0;
+    *left = *nw = 0;
+    if (!ln_cols(pr, &l0, &l1)) return 0;
+    pr = clip(pr);
+    for (int y = pr.y; y < pr.y + pr.h; y++) {
         uint8_t *lr = L->l + (size_t)y * EPD_LN_W;
         size_t q = (size_t)y * EPD_PK_S;
+        const uint8_t *a = ack ? ack + (size_t)y * (EPD_W / 8) : NULL;
         for (int lx = l0; lx < l1; lx++) {
-            unsigned b = lr[lx], st = b & EPD_LN_STATE;
+            unsigned b = lr[lx];
+            if ((b & EPD_LN_STATE) != EPD_LN_EVICTING) continue;
             uint8_t *t = k->T + q + lx * EPD_LN_PX;
-            if (st != EPD_LN_ARMED && st != EPD_LN_EVICTING) {
-                for (int i = 0; i < EPD_LN_PX; i++) t[i] &= 31;
+            if (a && (a[2 * lx] != (uint8_t)(1 | (t[0] & EPD_PK_TOG ? 2 : 0)) || a[2 * lx + 1] != (uint8_t)(1 | (t[8] & EPD_PK_TOG ? 2 : 0)))) {
+                (*left)++;
                 continue;
             }
             const uint32_t *d = k->D + q + lx * EPD_LN_PX;
@@ -648,12 +686,12 @@ long epd_line_takeover(epd_engine *e, epd_lines *L, epd_rect r, epd_ln_count *c)
                 un |= (t[i] & 31u) ^ dl;
                 t[i] = (uint8_t)dl;
             }
-            unsigned v = (b & ~EPD_LN_STATE) | (un ? EPD_LN_WANT : 0) | EPD_LN_PARKED;    /* (the age kept: quiet counts from the last change) */
-            nw += un && !(b & EPD_LN_WANT);
-            epd_ln_put(c, y, lr + lx, v);
+            *nw += un && !(b & EPD_LN_WANT);
+            epd_ln_put(c, y, lr + lx, (b & ~EPD_LN_STATE) | (un ? EPD_LN_WANT : 0) | EPD_LN_PARKED);   /* (the age kept: quiet counts from the last change) */
+            n++;
         }
     }
-    return nw;
+    return n;
 }
 
 void epd_line_touch(epd_lines *L, epd_rect r)
@@ -737,30 +775,43 @@ void epd_lines_rest(epd_lines *L)
     for (size_t i = 0; i < EPD_LN_N; i++) L->l[i] |= (uint8_t)(EPD_LN_AGEMAX << 3);   /* (the age only: no counter changes) */
 }
 
-int epd_line_any_young(const epd_lines *L, epd_rect pr, unsigned age)
+unsigned epd_line_bits(const epd_lines *L, epd_rect pr, unsigned age, unsigned stop)
 {
     int l0, l1;
-    if (!age) return 0;
+    unsigned r = 0;
     pr = clip(pr);
     if (!ln_cols(pr, &l0, &l1)) return 0;
     for (int y = pr.y; y < pr.y + pr.h; y++) {
         const uint8_t *lr = L->l + (size_t)y * EPD_LN_W;
-        for (int lx = l0; lx < l1; lx++)
-            if (EPD_LN_AGE(lr[lx]) < age) return 1;
+        for (int lx = l0; lx < l1; lx++) {
+            unsigned b = lr[lx];
+            r |= (b & 7u) | (EPD_LN_AGE(b) < age ? EPD_LN_YOUNG : 0);
+        }
+        if (r & stop) break;
     }
-    return 0;
+    return r;
 }
 
-int epd_line_any(const epd_lines *L, epd_rect pr, unsigned st, int want)
+unsigned epd_line_cut(const epd_lines *L, epd_rect r, unsigned age, unsigned bad, epd_rect *c)
 {
-    int l0, l1;
-    pr = clip(pr);
-    if (!ln_cols(pr, &l0, &l1)) return 0;
-    for (int y = pr.y; y < pr.y + pr.h; y++) {
-        const uint8_t *lr = L->l + (size_t)y * EPD_LN_W;
-        for (int lx = l0; lx < l1; lx++)
-            if ((lr[lx] & EPD_LN_STATE) == st && (!want || (lr[lx] & EPD_LN_WANT))) return 1;
-    }
+    *c = r = clip(r);
+    if (r.w <= 0 || r.h <= 0) return 0;
+    int l0 = r.x / EPD_LN_PX, l1 = (r.x + r.w + EPD_LN_PX - 1) / EPD_LN_PX, n = l1 - l0;
+    int k = n > 2 * EPD_LN_CUT / EPD_LN_PX ? EPD_LN_CUT / EPD_LN_PX : (n - 1) / 2, m = r.h > 2 * EPD_LN_CUT ? EPD_LN_CUT : (r.h - 1) / 2;
+    epd_rect in = { (l0 + k) * EPD_LN_PX, r.y + m, (n - 2 * k) * EPD_LN_PX, r.h - 2 * m };
+    unsigned b = epd_line_bits(L, in, age, bad);
+    if (b & bad) return b & bad;
+    /* the rows above and below the core, over its columns; then the columns beside it, over the rows left */
+    int y0 = in.y, y1 = in.y + in.h, x0 = in.x, x1 = in.x + in.w;
+#define OK(X, Y, W, H) !(epd_line_bits(L, (epd_rect){ X, Y, W, H }, age, bad) & bad)
+    while (y0 > r.y && OK(in.x, y0 - 1, in.w, 1)) y0--;
+    while (y1 < r.y + r.h && OK(in.x, y1, in.w, 1)) y1++;
+    while (x0 > l0 * EPD_LN_PX && OK(x0 - EPD_LN_PX, y0, EPD_LN_PX, y1 - y0)) x0 -= EPD_LN_PX;
+    while (x1 < l1 * EPD_LN_PX && OK(x1, y0, EPD_LN_PX, y1 - y0)) x1 += EPD_LN_PX;
+#undef OK
+    if (x0 < r.x) x0 = r.x;
+    if (x1 > r.x + r.w) x1 = r.x + r.w;
+    *c = (epd_rect){ x0, y0, x1 - x0, y1 - y0 };
     return 0;
 }
 
