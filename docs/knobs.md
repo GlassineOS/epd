@@ -75,12 +75,15 @@ not rows of the table: see `src/epd-adapter.h` and `src/epd-group.h`.
 
 ## DC payback
 
-`dc_pay_run` (default 12) and `dc_pay_full` (default 48), both `0..48`, live. A GC16 pays a pixel's
+`dc_pay_run` (default 4), `dc_pay_full` (default 48), both `0..48`, and `dc_pay_sleep` (default 96, `0..96`), live. A GC16 pays a pixel's
 white-ward surplus in the DC record by driving it extra black frames at the end of its black
 phase, where it already sits at black; the pixel then goes on to the same level as without. The
 cap is per pixel and per refresh: `dc_pay_full` for a full-panel GC16 (`update_mode=1`, the top
 bar's refresh), `dc_pay_run` for every other GC16 (partial, or an area flash such as a run
-end's). The refresh gets as many frames longer as the largest class used. A pixel pays the
+end's), `dc_pay_sleep` for the full refresh of the `sleep` command (the banner or sleep pill; the daemon
+submits it as a full update marked for the sleep screen, `epd_submit` full 3): nobody watches the panel
+then, so most of the payback goes there, at the cost of about 11 ms a frame (a cap of 96: about a second)
+before the suspend. The run end keeps a small cap so a motion's end is not held up by black frames. The refresh gets as many frames longer as the largest class used. A pixel pays the
 largest of 1, 2, 4, ... cap within min(surplus, cap); the rest follows in later refreshes. `0`
 turns it off (the frames are then those of an engine without payback). Black-ward surplus is
 not paid.
@@ -109,6 +112,10 @@ waits), whatever the model says about it, gets one frame into its own rail about
 cycles. A blind panel test found that extra white drive on a saturated white does not grey it
 (up to 32 contiguous frames, and isolated single pulses); black is assumed to be symmetric.
 
+- Only pixels the run has driven pulse: each pixel has a mark, set when it drives any frame
+  of real work in the run (arrival, hammer or payback frames; not a pulse) and cleared when
+  its lane is armed or evicted, so a pixel the run never touched is never pulsed. It is
+  history, not the model's opinion of the level.
 - It uses only slots a pixel would not use: the pixel's group frame, with no real work; the next
   frame is idle. A pixel never gets two frames in a row from it, and the K idle count is not
   touched.

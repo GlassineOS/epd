@@ -60,7 +60,8 @@ enum { EPD_KN_LIVE, EPD_KN_OPEN };
     X(epd_claim_skip,     -1, 0, "", EPD_KN_WORD, EPD_KN_KEEP, 0, "0|1", "GLASSINE_CLAIM_SKIP", EPD_KN_OPEN) \
     X(epd_claim_tail16,   -1, 1, "", EPD_KN_WORD, EPD_KN_KEEP, 0, "0|1", "GLASSINE_CLAIM_TAIL16", EPD_KN_OPEN) \
     X(epd_finish_mask,    -1, 1, "", EPD_KN_WORD, EPD_KN_KEEP, 0, "0|1", "GLASSINE_FINISH_MASK", EPD_KN_OPEN) \
-    X(epd_dc_pay_run,     -1, 12, "dc_pay_run", EPD_KN_INT, 0, 48, "", "GLASSINE_DC_PAY_RUN", EPD_KN_LIVE) /* (DC payback in a GC16's black phase: most frames per pixel in a partial GC16 or an area flash, e.g. the run end's; 0 = off) */ \
+    X(epd_dc_pay_run,     -1, 4, "dc_pay_run", EPD_KN_INT, 0, 48, "", "GLASSINE_DC_PAY_RUN", EPD_KN_LIVE) /* (DC payback in a GC16's black phase: most frames per pixel in a partial GC16 or an area flash, e.g. the run end's; 0 = off) */ \
+    X(epd_dc_pay_sleep,   -1, 96, "dc_pay_sleep", EPD_KN_INT, 0, 96, "", "GLASSINE_DC_PAY_SLEEP", EPD_KN_LIVE) /* (as dc_pay_run, for the sleep screen's full refresh (the daemon's "sleep"; nobody watches it); 0 = off) */ \
     X(epd_dc_pay_full,    -1, 48, "dc_pay_full", EPD_KN_INT, 0, 48, "", "GLASSINE_DC_PAY_FULL", EPD_KN_LIVE) /* (as dc_pay_run, for a full-panel GC16 (the top bar's refresh); 0 = off) */ \
     X(epd_dmabuf_partial, -1, -1, "", EPD_KN_FN, 0, 0, "", "GLASSINE_DMABUF_PARTIAL", EPD_KN_OPEN) /* (-1 probed at the first sync; env 0: never) */ \
     X(epd_tile_stat_on,    0, 0, "", EPD_KN_INT, 0, 1, "", "", EPD_KN_LIVE) /* (epd-drm.c drive_prof) */ \
