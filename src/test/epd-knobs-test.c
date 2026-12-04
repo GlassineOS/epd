@@ -115,6 +115,7 @@ static void ref_apply(const char *cmd, epd_stream *eng)
         fprintf(stderr, "glassine-epdd-desktop: gpu_hang_test: the next GPU frame is taken as hung (abandon, then the revive)\n");
     }
     if ((v = strstr(cmd, "hammer_top="))) epd_stream_stag_htop = atoi(v + 11) < 0 ? 0 : atoi(v + 11) > 7 ? 7 : atoi(v + 11);
+    if ((v = strstr(cmd, "hammer_dc="))) epd_stream_stag_hdc = atoi(v + 10) < 0 ? 0 : atoi(v + 10) > 126 ? 126 : atoi(v + 10);
 #ifdef EPD_GPU
     if ((v = strstr(cmd, "stagger_timer="))) epd_gpu_stag_timer = atoi(v + 14) != 0;
 #endif

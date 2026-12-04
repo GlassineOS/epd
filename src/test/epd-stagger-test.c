@@ -654,7 +654,7 @@ static void b4_texels(const bp4_state *s, uint32_t *u)
         t[3 * L + 0] = s->ac[4][i]; t[3 * L + 1] = s->pd[i]; t[3 * L + 2] = s->rv[i]; t[3 * L + 3] = s->h8[i];
         for (int j = 0; j < 4; j++) t[4 * L + j] = s->dc[j][i];
         for (int j = 0; j < 4; j++) t[5 * L + j] = s->dc[4 + j][i];
-        t[6 * L + 0] = s->st[i]; t[6 * L + 1] = s->park[i]; t[6 * L + 2] = 0; t[6 * L + 3] = 0;
+        t[6 * L + 0] = s->st[i]; t[6 * L + 1] = s->park[i]; t[6 * L + 2] = s->fw[i]; t[6 * L + 3] = s->fb[i];
         t[7 * L + 0] = s->kc[0][i]; t[7 * L + 1] = s->kc[1][i]; t[7 * L + 2] = s->kc[2][i]; t[7 * L + 3] = 0;
     }
 }
@@ -1464,7 +1464,7 @@ static void gpu_part(int frames)
         y0 = 0;                                 /* (each scenario from the page top: the same alone or in the table) */
         epd_stag_par p = { .G = sc[k].G, .n = sc[k].n, .ctl = sc[k].ctl, .pay = sc[k].pay, .K = sc[k].K, .dither = sc[k].dith, .R = R,
                            .payrule = (sc[k].pr & 3) != 0, .pcap = (sc[k].pr & 3) == 2 ? 1 : 3,
-                           .htop = sc[k].pr >> 7 & 1 ? 2 : 0, .stripe = sc[k].pr >> 9 & 1 ? 64 : 0, .blocks = sc[k].pr >> 11 & 1,
+                           .htop = sc[k].pr >> 7 & 1 ? 2 : 0, .hdc = getenv("STAG_HDC") ? atoi(getenv("STAG_HDC")) : 0, .stripe = sc[k].pr >> 9 & 1 ? 64 : 0, .blocks = sc[k].pr >> 11 & 1,
                            .cellw = sc[k].pr >> 12 & 1 ? 8 << (sc[k].pr >> 13 & 3) : 0, .cellh = sc[k].pr >> 12 & 1 ? 1 << (sc[k].pr >> 15 & 7) : 0,
                            .cellord = sc[k].pr >> 18 & 1 ? EPD_STAG_CORD_WBAYER : 0 };
         if (B4) {                               /* (ctl 4: the scenarios it takes) */

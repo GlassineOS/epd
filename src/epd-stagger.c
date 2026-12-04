@@ -139,7 +139,8 @@ static inline unsigned px(uint16_t *hp, uint32_t *cp, int t, int dq, int grank, 
             if (l != tb) {                              /* an arrival starts: b from it (a rail only) */
                 int x = -dc * sd - (tb ? p->R - op : op);
                 b = (l != 0 && l != 30) || x <= 0 ? 0 : x < p->pcap ? x : p->pcap;
-                if (p->htop > 0 && (l == 0 || l == 30) && (tb ? p->R - op : op) < p->R) {   /* the top-up: a reversal */
+                if (p->htop > 0 && (l == 0 || l == 30) && (tb ? p->R - op : op) < p->R &&
+                    !(p->hdc > 0 && (tb ? dc > p->hdc : dc < -p->hdc))) {   /* the top-up: a reversal (hammer_dc: not into a rail the record is beyond) */
                     int t = p->htop < p->pcap ? p->htop : p->pcap;
                     b = b > t ? b : t;
                 }

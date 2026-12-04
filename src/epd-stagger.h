@@ -109,6 +109,11 @@ typedef struct {
      * past the need into it (the budget b, max with the DC's; <= pcap). Frames
      * into a rail leave it at the rail (blind epdlab) */
     int htop;
+    /* hammer_dc: htop's DC rule. T > 0: the hammer into a rail is skipped for a pixel whose DC record is already
+     * beyond T on that rail's side (white: dc > T, black: dc < -T) -- a hammer frame there adds to the record
+     * instead of paying it (it only pays or is neutral past T). 0 = off: the frames as before. ctl 4 reads
+     * the record's flags from the visit (up to one visit period old), ctl 3 the record itself */
+    int hdc;
     /* phase groups as column stripes : 0 the blue-noise ranks
      * (epd_bn_rank, fine-grained); W > 0: stripes W pixels wide, stripe s in
      * group (epd_stag_srank(s) * G) >> 12 -- the bit-reversed stripe index, so

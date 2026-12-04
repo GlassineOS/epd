@@ -215,6 +215,7 @@ int epd_stream_levels_lost(epd_stream *s);
 /* epd_stream_stag_cellw, epd_stream_stag_cellh: stagger_stripe=cells[W[xH]] */
 /* epd_stream_stag_cellord: stagger_stripe=wbayer: EPD_STAG_CORD_WBAYER */
 /* epd_stream_stag_htop: hammer_top= */
+/* epd_stream_stag_hdc: hammer_dc= */
 /* epd_stream_gpu_hang_test: gpu_hang_test=1 (a test of the GPU's revive) */
 /* epd_stream_stag_a21: stagger_a21= */
 /* epd_stream_jit: 1: render each frame just before it is due (default) */

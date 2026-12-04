@@ -134,6 +134,10 @@ c -o $B/epd-stagger-test ../epd-engine.c ../epd-stagger.c epd-stagger-test.c -lp
 $B/epd-stagger-test "$WBF" > "$V/stagger-cpu.log" && tail -1 "$V/stagger-cpu.log" || { tail -20 "$V/stagger-cpu.log"; false; }
 c -o $B/epd-line-test ../epd-engine.c ../epd-stagger.c epd-line-test.c
 $B/epd-line-test "$WBF" > "$V/line.log" && tail -1 "$V/line.log" || { tail -20 "$V/line.log"; false; }
+# hammer_dc: off == the frames before the rule (frozen hash), the record bounded near T on a scripted
+# scroll of thin edges over white while it drifts to the ceiling with the rule off, the flags
+c -I.. -o $B/epd-hammer-test ../epd-engine.c ../epd-stagger.c epd-hammer-test.c -lpthread -lm
+$B/epd-hammer-test > "$V/hammer.log" && tail -1 "$V/hammer.log" || { grep FAIL "$V/hammer.log"; false; }
 c -o $B/epd-jit-test epd-jit-test.c
 $B/epd-jit-test
 
@@ -280,6 +284,9 @@ c -DEPD_GPU -I/usr/include/libdrm -o $B/epd-gpu-test ../epd-gpu.c ../epd-engine.
 $B/epd-gpu-test "$WBF" > "$V/gpu.log" && tail -1 "$V/gpu.log" || skip77 "$V/gpu.log"
 c -DEPD_GPU -I/usr/include/libdrm -o $B/epd-stagger-gpu ../epd-gpu.c ../epd-engine.c ../epd-stagger.c epd-stagger-test.c -lEGL -lpthread
 $B/epd-stagger-gpu "$WBF" 120 > "$V/stagger.log" && tail -2 "$V/stagger.log" || skip77 "$V/stagger.log"
+# hammer_dc on (T 1: it triggers at once): ctl 3 GPU == CPU, ctl 4 GPU == the twin (planes incl. the flags, frames, acks)
+STAG_HDC=1 STAG_ONLY=daily $B/epd-stagger-gpu "$WBF" 120 > "$V/stagger-hdc.log" && tail -1 "$V/stagger-hdc.log" || skip77 "$V/stagger-hdc.log"
+STAG_HDC=1 STAG_CTL4=1 STAG_ONLY="daily-wbayer: scroll" GLASSINE_CLAIM_STATE=packed $B/epd-stagger-gpu "$WBF" 120 > "$V/stagger4-hdc.log" && tail -1 "$V/stagger4-hdc.log" || skip77 "$V/stagger4-hdc.log"
 # the stream's stagger in the device configuration (lanes, ctl 4, the blue noise, pay=panel) on the
 # fake DRM device: its own checks (check frames 0 bad, lanes armed, no evict waited out); timed, so a
 # behaviour check, not a reference value

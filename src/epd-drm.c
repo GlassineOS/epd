@@ -145,6 +145,9 @@
 /* hammer_top=: the rail hammer, an optical reset (epd_stag_par.htop): an
  * arrival at black / white gets 2 frames past its need into the rail. On by
  * default; 0 = off (glassine-settings: Rail hammer) */
+/* hammer_dc=T: the hammer's DC rule (epd_stag_par.hdc): no hammer into a rail the pixel's DC record is already
+ * beyond T on the side of (white: dc > T, black: dc < -T), where it would only add to the record. Default 8;
+ * 0 or off = every reversal is hammered, as before */
 /* epd_stream_gpu_hang_test: gpu_hang_test=1: the next GPU frame not waited for = a hang (gpu_revive's test) */
 /* stagger_a21=on (ctl 3, default off): A2/1 -- 1-frame steps (A2/2)
  * at G 1 instead of G = n + 1 = 2: every pixel decides on every panel frame
@@ -3107,7 +3110,7 @@ static void lane_start(epd_stream *s)
      * old value) is thresholded at 16 */
     s->stg.p = (epd_stag_par){ .G = 2, .n = 1, .ctl = epd_stream_stag_ctl, .pay = epd_stream_stag_pay, .K = epd_stream_stag_k, .sidle = epd_stream_stag_sidle,
                                .dither = 0, .R = s->e.op_r ? s->e.op_r : 9, .payrule = epd_stream_stag_payrule != 0,
-                               .pcap = pcap <= 0 || pcap > EPD_STAG_PCAP ? EPD_STAG_PCAP : pcap, .htop = epd_stream_stag_htop,
+                               .pcap = pcap <= 0 || pcap > EPD_STAG_PCAP ? EPD_STAG_PCAP : pcap, .htop = epd_stream_stag_htop, .hdc = epd_stream_stag_hdc,
                                .stripe = epd_stream_stag_stripe, .blocks = epd_stream_stag_blocks,
                                .cellw = epd_stream_stag_cellw, .cellh = epd_stream_stag_cellh,
                                .cellord = epd_stream_stag_cellord };

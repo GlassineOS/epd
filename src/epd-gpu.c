@@ -214,7 +214,8 @@ struct epd_gpu {
         struct {
             int on, wx, wy, dlead, park, mkey, kid, uber;
             GLuint S, Q, GM, fbS, ppk, pp, pv, pl, pd[2], pu[2], tq[4];
-            GLint u_box, u_vr, u_vpar, u_l[2], u_d[2][6], u_u[2][3];   /* (pu: R, pass, g0) */
+            GLint u_box, u_vr, u_vpar, u_l[2], u_d[2][6], u_u[2][3], u_hdc[4];   /* (u_hdc: visit, lanes, drive WD, drive direct) */
+               /* (pu: R, pass, g0) */
         } b4;
     } sg;
 };
@@ -1017,7 +1018,7 @@ static const char *stag_cs =
     "#define gG 2\n#define n 1\n#define jlo 0\n#define jhi 7\n"
     "#endif\n"
     "#if HTOP\n"
-    "uniform int htop;\n"
+    "uniform int htop, hdc;\n"
     "#endif\n"
     "#ifdef CELLS\n"          /* (the cells' shape: log2 of a cell's width, height in pixels; GM = their table) */
     "uniform int cwl, chl;\n"
@@ -1072,7 +1073,7 @@ static const char *stag_cs =
     "    int x = (tc != 0u ? -dc : dc) - (tc != 0u ? R - op : op);\n"
     "    b = (l != 0 && l != 30) || x <= 0 ? 0 : min(x, pcap);\n"
     "#if HTOP\n"
-    "    if ((l == 0 || l == 30) && (tc != 0u ? R - op : op) < R) b = max(b, min(htop, pcap));\n"
+    "    if ((l == 0 || l == 30) && (tc != 0u ? R - op : op) < R && !(hdc > 0 && (tc != 0u ? dc > hdc : dc < -hdc))) b = max(b, min(htop, pcap));\n"
     "#endif\n"   /* (the top-up: a reversal) */
     "  }\n"
     "#endif\n"
@@ -1940,7 +1941,7 @@ static const char *b4_visit_cs =
     B4_HEAD
     "layout(local_size_x = 32, local_size_y = 4) in;\n"
     "uniform usampler2D SS;\n"
-    "uniform int vr;\n"
+    "uniform int vr, hdc;\n"
     "uniform ivec4 par;\n"
     "layout(rgba32ui, binding = 0) writeonly uniform highp uimage2D S;\n"
     "#define N4 4\n"
@@ -1973,6 +1974,17 @@ static const char *b4_visit_cs =
     "    d[7] = (sm[7] & ~ovf) | (ng & ovf);\n"
     "    imageStore(S, c + ivec2(0, 4 * LH), uvec4(d[0], d[1], d[2], d[3]));\n"
     "    imageStore(S, c + ivec2(0, 5 * LH), uvec4(d[4], d[5], d[6], d[7]));\n"
+    "    if (hdc > 0) {\n"                 /* hammer_dc: FW = dc > T, FB = dc < -T (bp4_dcflags: 9 bits, the sign of T - d, d + T) */
+    "      uint cw = 0xFFFFFFFFu, cb = 0xFFFFFFFFu, rw = 0u, rb = 0u;\n"
+    "      for (int i = 0; i < 9; i++) {\n"
+    "        uint di = d[min(i, 7)], tw = ((hdc >> i) & 1) != 0 ? 0xFFFFFFFFu : 0u, tn = (((-hdc) >> i) & 1) != 0 ? 0xFFFFFFFFu : 0u;\n"
+    "        uint nb = ~di, x = tw ^ nb, nt = ~tn, y = di ^ nt;\n"
+    "        rw = x ^ cw; cw = (tw & nb) | (x & cw);\n"
+    "        rb = y ^ cb; cb = (di & nt) | (y & cb);\n"
+    "      }\n"
+    "      uvec4 l6 = texelFetch(SS, c + ivec2(0, 6 * LH), 0);\n"
+    "      imageStore(S, c + ivec2(0, 6 * LH), uvec4(l6.x, l6.y, rw, rb));\n"
+    "    }\n"
     "    a = uvec4(0u); e.x = 0u;\n"
     "  }\n"
     "  uint go = pd & ~(q.x | q.y | q.z | q.w);\n"
@@ -2012,7 +2024,7 @@ static const char *b4_lane_cs =
     "layout(local_size_x = WX, local_size_y = WY) in;\n"
     "uniform usampler2D SS, QS, GMT;\n"
     "uniform highp sampler2D CS;\n"
-    "uniform int g0, R;\n"
+    "uniform int g0, R, hdc;\n"
     "layout(rgba32ui, binding = 0) writeonly uniform highp uimage2D S;\n"
     "layout(rgba8, binding = 1) writeonly uniform highp image2D C;\n"
     "layout(rgba8, binding = 5) writeonly uniform highp image2D A;\n"
@@ -2033,7 +2045,7 @@ static const char *b4_lane_cs =
     "    uint lw = h.x, P = h.y, b0 = h.z, b1 = h.w;\n"
     /* (the armed bits cleared once, then each one OR'd in: the
      * arm frame's loop ~1,350 ops a full word) */
-    "    uint na = ~am;\n"
+    "    uint na = ~am, afw = 0u, afb = 0u;\n"
     "    lw &= na; st &= na; q &= uvec4(na); d0 &= uvec4(na); d1 &= uvec4(na);\n"
     "    for (uint m = am; m != 0u; m &= m - 1u) {\n"
     "      uint b = uint(findLSB(m));\n"
@@ -2045,6 +2057,7 @@ static const char *b4_lane_cs =
     "      q |= ((uvec4(qv) >> uvec4(0u, 1u, 2u, 3u)) & 1u) << b;\n"
     "      d0 |= ((uvec4(dv) >> uvec4(0u, 1u, 2u, 3u)) & 1u) << b;\n"
     "      d1 |= ((uvec4(dv) >> uvec4(4u, 5u, 6u, 7u)) & 1u) << b;\n"
+    "      afw |= uint(hdc > 0 && dc > hdc) << b; afb |= uint(hdc > 0 && dc < -hdc) << b;\n"
     "    }\n"
     "    if (em != 0u) {\n"                /* the evicted lanes' accumulator into dc (the visit's add, saturating at +-127) */
     "      uint av[5] = uint[5](a.x, a.y, a.z, a.w, e.x), d[8] = uint[8](d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w), cy = 0u, sm[8], n[8];\n"
@@ -2057,7 +2070,8 @@ static const char *b4_lane_cs =
     "      for (int i = 0; i < 8; i++) d[i] = (n[i] & em) | (d[i] & ~em);\n"
     "      d0 = uvec4(d[0], d[1], d[2], d[3]); d1 = uvec4(d[4], d[5], d[6], d[7]);\n"
     "    }\n"
-    "    uint cl = am | em;\n"             /* (both: P, OW, AC, PD, RV, H8 cleared) */
+    "    uint cl = am | em;\n"             /* (both: P, OW, AC, PD, RV, H8, FW, FB cleared; an arm sets FW, FB from its dc) */
+    "    l6.z = (l6.z & ~cl) | afw; l6.w = (l6.w & ~cl) | afb;\n"
     "    P &= ~cl; b0 &= ~cl; b1 &= ~cl; a &= uvec4(~cl); e &= uvec4(~cl);\n"
     "    pk = (pk & ~am) | em;\n"
     "    imageStore(S, c, uvec4(lw, P, b0, b1));\n"
@@ -2094,7 +2108,7 @@ static const char *b4_drive_cs =
     B4_HEAD
     "layout(local_size_x = WX, local_size_y = WY) in;\n"
     "uniform usampler2D SS, QS, GMT, TP;\n"
-    "uniform int g0, gi, kt, pw, cyc;\n"
+    "uniform int g0, gi, kt, pw, cyc, hdc;\n"
     "uniform ivec4 par;\n"              /* (R, pcap, min(htop, pcap) or 0, M) */
     "layout(rgba32ui, binding = 0) writeonly uniform highp uimage2D S;\n"
     "#if DIRECT\n"
@@ -2151,7 +2165,8 @@ static const char *b4_drive_cs =
     "      n[i] = (d & arrive) | (qv[i] & ~arrive);\n"
     "    }\n"
     "    uint n1 = n[0] | n[1] | n[2] | n[3], n2 = n[1] | n[2] | n[3];\n"
-    "    uint h8 = par.z > 0 ? arrive & qnz : 0u;\n"
+    "    uint skip = hdc > 0 ? (tb & l6.z) | (~tb & l6.w) : 0u;\n"    /* (hammer_dc: bp4_word) */
+    "    uint h8 = par.z > 0 ? arrive & qnz & ~skip : 0u;\n"
     "    uint c0 = (par.z & 1) != 0 ? h8 : 0u, c1 = (par.z & 2) != 0 ? h8 : 0u;\n"
     "    b0 = (c0 & arrive) | (b0 & ~arrive); b1 = (c1 & arrive) | (b1 & ~arrive);\n"
     "    uint bnz = b0 | b1, act = M0 & (arrive | n1 | bnz);\n"
@@ -2167,7 +2182,7 @@ static const char *b4_drive_cs =
     "    q = uvec4(((qn[0] & ~bo) & act) | (q.x & ~act), ((qn[1] & ~bo) & act) | (q.y & ~act),\n"
     "              ((qn[2] & ~bo) & act) | (q.z & ~act), ((qn[3] & ~bo) & act) | (q.w & ~act));\n"
     "    a = uvec4(av[0], av[1], av[2], av[3]);\n"
-    "    e = uvec4(av[4], e.y | arrive, (e.z & ~arrive) | (arrive & qnz), (e.w & ~arrive) | h8);\n"
+    "    e = uvec4(av[4], e.y | arrive, (e.z & ~arrive) | (arrive & qnz & ~skip), (e.w & ~arrive) | h8);\n"
     "    st |= act & (nnz | arrive);\n"
     "    P = (P & ~M0) | (act & nn2);\n"
     "    b0 = (r0 & act) | (b0 & ~act); b1 = (r1 & act) | (b1 & ~act);\n"
@@ -2217,7 +2232,7 @@ static char *b4_uber_src(void)
         "layout(local_size_x = WX, local_size_y = WY) in;\n"
         "uniform usampler2D SS, QS, GMT, TP;\n"
         "uniform highp sampler2D CS;\n"
-        "uniform int g0, R, gi, kt, pw, cyc, pass;\n"
+        "uniform int g0, R, gi, kt, pw, cyc, pass, hdc;\n"
         "uniform ivec4 par;\n"
         "layout(rgba32ui, binding = 0) writeonly uniform highp uimage2D S;\n"
         "layout(rgba8, binding = 1) writeonly uniform highp image2D C;\n"
@@ -2293,11 +2308,13 @@ static int b4_open(epd_gpu *g)
     U1I(p, "SS", GS_H);
     g->sg.b4.u_vr = g->glGetUniformLocation(p, "vr");
     g->sg.b4.u_vpar = g->glGetUniformLocation(p, "par");
+    g->sg.b4.u_hdc[0] = g->glGetUniformLocation(p, "hdc");
     p = g->sg.b4.pl;
     g->glUseProgram(p);
     U1I(p, "SS", GS_H); U1I(p, "QS", GS_OC); U1I(p, "GMT", GS_GM); U1I(p, "CS", GS_C);
     g->sg.b4.u_l[0] = g->glGetUniformLocation(p, "g0");
     g->sg.b4.u_l[1] = g->glGetUniformLocation(p, "R");
+    g->sg.b4.u_hdc[1] = g->glGetUniformLocation(p, "hdc");
     /* the lanes and the drive as two programs by default (3.08 vs 4.05 ms a frame on a real
      * scroll); needs a kernel fix (a5xx CP_RB_WPTR under the ring's preempt_lock): before
      * it two programs hung ~4 times in 10 min under foreign GPU load, after it 0 in 45,617 frames.
@@ -2319,6 +2336,7 @@ static int b4_open(epd_gpu *g)
         U1I(p, "SS", GS_H); U1I(p, "QS", GS_OC); U1I(p, "GMT", GS_GM); U1I(p, "TP", 0);
         static const char *un[6] = { "g0", "gi", "kt", "pw", "par", "cyc" };
         for (int j = 0; j < 6; j++) g->sg.b4.u_d[i][j] = g->glGetUniformLocation(p, un[j]);
+        g->sg.b4.u_hdc[2 + i] = g->glGetUniformLocation(p, "hdc");
         if (g->sg.b4.uber) {
             U1I(p, "CS", GS_C);
             static const char *uu[3] = { "R", "pass", "g0" };
@@ -2407,6 +2425,7 @@ static void b4_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, struct targe
         int vr = (int)((f / 2) % (uint32_t)M), rows = (EPD_H - vr + M - 1) / M;
         g->glUseProgram(g->sg.b4.pv);
         g->glUniform1i(g->sg.b4.u_vr, vr);
+        g->glUniform1i(g->sg.b4.u_hdc[0], p->hdc);
         g->glUniform4i(g->sg.b4.u_vpar, p->R, p->pcap, hc, M);
         bind(g, GS_H, g->sg.b4.S);
         g->glBindImageTexture(0, g->sg.b4.S, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32UI);
@@ -2425,6 +2444,7 @@ static void b4_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, struct targe
         g->glUniform1i(uu[2], fm * 64);
         g->glUniform1i(uu[0], p->R);
         g->glUniform1i(uu[1], 0);
+        g->glUniform1i(g->sg.b4.u_hdc[2 + direct], p->hdc);
         if (direct) {
             bind(g, 0, g->tpl);
             g->glBindImageTexture(3, tg->itex, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
@@ -2434,6 +2454,7 @@ static void b4_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, struct targe
         g->glUseProgram(g->sg.b4.pl);
         g->glUniform1i(g->sg.b4.u_l[0], fm * 64);
         g->glUniform1i(g->sg.b4.u_l[1], p->R);
+        g->glUniform1i(g->sg.b4.u_hdc[1], p->hdc);
     }
     bind(g, GS_H, g->sg.b4.S);
     bind(g, GS_OC, g->sg.b4.Q);
@@ -2452,6 +2473,7 @@ static void b4_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, struct targe
     if (g->sg.b4.uber) g->glUniform1i(g->sg.b4.u_u[direct][1], 1);     /* (the same program: pass 1, the drive) */
     g->glUniform1i(u[0], fm * 64);
     g->glUniform1i(u[1], (fm ^ 1) * 64);
+    g->glUniform1i(g->sg.b4.u_hdc[2 + direct], p->hdc);
     g->glUniform1i(u[2], p->sidle || !g->sg.b4.kid ? -1 : (p->K < 0 ? 0 : p->K > 15 ? 15 : p->K) / 2);
     g->glUniform1i(u[5], (int)(f / 2));
     g->glUniform4i(u[4], p->R, p->pcap, hc, M);
@@ -2607,7 +2629,7 @@ int epd_gpu_stag_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, int target
     U1I(cs, "gK", p->K);
     U1I(cs, "R", p->R);
     if (pr) U1I(cs, "pcap", p->pcap);
-    if (pr && p->htop > 0) U1I(cs, "htop", p->htop);
+    if (pr && p->htop > 0) U1I(cs, "htop", p->htop), U1I(cs, "hdc", p->hdc);
     if (tsk) {
         U1I(cs, "fid", (int)g->sg.fid);
         bind(g, GS_AT, g->sg.AT);

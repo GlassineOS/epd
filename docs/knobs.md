@@ -96,3 +96,26 @@ the extra frames change nothing. Where the waveform has none (a grey that stays 
 no drive at all) the pixel keeps its surplus until it changes. `dcmap` prints, besides the |dc| summary,
 how many surplus pixels were left unpaid for that reason (black/white targets, grey targets) and how
 many transitions of the waveform have a stretch, by target class and for the same level.
+
+## Hammer and the DC record
+
+`hammer_top` (default 2, `0..7`) gives a pixel that arrives at a rail after a partial history
+(a reversal, or from a grey) that many frames past its need into the rail: an optical reset
+against model error. Each such frame is also drive: at white it adds +1 to the pixel's DC
+record, at black -1. Where a reversal sits next to white (background pixels of scrolling text
+that darken a little and come back), every hammer is at white and the record climbs to its
+ceiling in about a minute.
+
+`hammer_dc=T` (default 8, `1..126`, `off` or `0` = off; live from the next run) stops that: the
+hammer into a rail is skipped for a pixel whose record is already beyond `T` on that rail's
+side (at white when `dc > T`, at black when `dc < -T`). Where the hammer pays a debt or is
+neutral (the record is on the other side, or within `T`) it stays. The record then settles near
+`T` plus the hammer's own frames instead of drifting to the ceiling. Off gives the frames of an
+engine without the rule.
+
+`stagger_ctl 3` reads the pixel's record at the arrival. `stagger_ctl 4` (the daily) does not
+read the record's eight planes per frame: the maintenance visit, which already folds the
+accumulator into the record, also sets two flag planes per pixel (beyond `T` white-ward,
+beyond `T` black-ward), and the arrival masks its hammer with the flag of its target rail. The
+flags are as old as the pixel's last visit (a visit period, `vm` cycles) and are set from the
+record when a lane is armed.

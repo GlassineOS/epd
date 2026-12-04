@@ -376,6 +376,14 @@
  * the model short of the whole drive) gets N frames (0..7)
  * past its need into the rail -- an optical reset (default
  * 2; 0 = off; next run)
+ * hammer_dc=T|off the hammer's DC rule: no hammer (hammer_top) into a rail the
+ * pixel's DC record is already beyond T on the side of (white:
+ * dc > T, black: dc < -T): there a hammer frame only adds to
+ * the record, so it is skipped; where it pays or is neutral it
+ * stays. T 1..126, default 8; off (0) = every reversal gets
+ * its hammer, as before. ctl 4 reads the record's flags from
+ * the maintenance visit (up to vm cycles old), ctl 3 the record.
+ * Next run
  * gpu_hang_test=1 a test: the next GPU drive frame is not waited for and
  * taken as hung (the abandon), the revive brings the GPU
  * back once it finished (2 s later)
