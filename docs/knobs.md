@@ -72,3 +72,15 @@ not rows of the table: see `src/epd-adapter.h` and `src/epd-group.h`.
   this page.
 - Which knobs have a measured effect on a panel isn't recorded here. The help comment
   quotes some measurements; this page didn't verify them.
+
+## DC payback
+
+`dc_pay_run` (default 12) and `dc_pay_full` (default 48), both `0..48`, live. A GC16 pays a pixel's
+white-ward surplus in the DC record by driving it extra black frames at the end of its black
+phase, where it already sits at black; the pixel then goes on to the same level as without. The
+cap is per pixel and per refresh: `dc_pay_full` for a full-panel GC16 (`update_mode=1`, the top
+bar's refresh), `dc_pay_run` for every other GC16 (partial, or an area flash such as a run
+end's). The refresh gets as many frames longer as the largest class used. A pixel pays the
+largest of 1, 2, 4, ... cap within min(surplus, cap); the rest follows in later refreshes. `0`
+turns it off (the frames are then those of an engine without payback). Black-ward surplus is
+not paid.

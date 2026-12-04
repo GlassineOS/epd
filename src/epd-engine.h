@@ -167,6 +167,8 @@ typedef struct {
     uint64_t split_starts;                  /* updates started around payback pixels (stats) */
     uint64_t absorbed;                      /* waiting (kept) updates taken into a newer step */
     uint64_t preempted;                     /* payback pixels taken by a newer step (nonblock 2) */
+    uint64_t pay_px, pay_frames;            /* DC payback: pixels given extra black frames, and the frames (stats) */
+    void *paytab[2][64];                    /* [full][temp]: the DC payback's GC16 variants (claim_start) */
     void *mtab[2][64];                      /* [full][temp]: matched cuts' tables (claim) */
     /* the panel model (epd_set_model): per pixel where it really is, in drive
      * frames from black (0) to white (op_r = the uncut A2's net drive) */

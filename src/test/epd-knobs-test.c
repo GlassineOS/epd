@@ -69,6 +69,9 @@ static void ref_apply(const char *cmd, epd_stream *eng)
         int n = atoi(v + 12);
         __atomic_store_n(&epd_claim_bands, n < 1 ? 1 : n > EPD_CLAIM_BANDS_MAX ? EPD_CLAIM_BANDS_MAX : n, __ATOMIC_RELAXED);
     }
+    /* DC payback (every claim): atoi clamped 0..48 */
+    if ((v = strstr(cmd, "dc_pay_run="))) { int n = atoi(v + 11); __atomic_store_n(&epd_dc_pay_run, n < 0 ? 0 : n > 48 ? 48 : n, __ATOMIC_RELAXED); }
+    if ((v = strstr(cmd, "dc_pay_full="))) { int n = atoi(v + 12); __atomic_store_n(&epd_dc_pay_full, n < 0 ? 0 : n > 48 ? 48 : n, __ATOMIC_RELAXED); }
     if (strstr(cmd, "drive_overlap=on")) __atomic_store_n(&epd_stream_drive_overlap, 1, __ATOMIC_RELAXED);
     if (strstr(cmd, "drive_overlap=off")) __atomic_store_n(&epd_stream_drive_overlap, 0, __ATOMIC_RELAXED);
     /* (upd_parse's) */
@@ -149,6 +152,10 @@ static int ref_env(const char *var)
     if (!strcmp(var, "GLASSINE_CLAIM_BANDS")) {
         n = v ? atoi(v) : 4;
         return n < 1 ? 1 : n > EPD_CLAIM_BANDS_MAX ? EPD_CLAIM_BANDS_MAX : n;
+    }
+    if (!strcmp(var, "GLASSINE_DC_PAY_RUN") || !strcmp(var, "GLASSINE_DC_PAY_FULL")) {
+        n = v ? atoi(v) : !strcmp(var, "GLASSINE_DC_PAY_RUN") ? 12 : 48;
+        return n < 0 ? 0 : n > 48 ? 48 : n;
     }
     return -999;
 }

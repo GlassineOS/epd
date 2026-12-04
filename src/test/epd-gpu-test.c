@@ -171,6 +171,24 @@ int main(int argc, char **argv)
     printf("full-screen GC16: %ld frames, GPU %.2f ms/frame (max %.2f)\n",
            frames - f0, 1e3 * t_render / (frames - f0), 1e3 * t_render_max);
 
+    /* 1b. DC payback (dc_pay_*): a white-ward surplus over the panel, then a full GC16 to
+     * black and a flash of a text-like pattern: the runs of the payback classes (k extra black
+     * frames, zero frames after) must draw the same on the GPU */
+    for (int pass = 0; pass < 2; pass++) {
+        epd_rect all = { 0, 0, EPD_W, EPD_H };
+        memset(grey, 255, sizeof grey);
+        epd_submit(&E, all, EPD_GC16, 1); drain("payback: white");
+        for (int y = 0; y < EPD_H; y++) for (int x = 0; x < EPD_W; x++) epd_px_put(&E, (size_t)y * EPD_W + x, EPD_F_DC, 0, 0, 0, 0, (x * 3 + y) % 140 - 20, 0);
+        if (pass) { memset(grey, 0, sizeof grey); epd_submit(&E, all, EPD_GC16, 1); }
+        else {
+            for (int y = 100; y < 1300; y++) for (int x = 100; x < 1700; x++) grey[(size_t)y * EPD_W + x] = ((x / 5 + y / 7) & 1) ? 0 : 255;
+            epd_state_fill(&E, EPD_F_STALE, 1);
+            epd_submit(&E, all, EPD_GC16, 2);
+        }
+        state(all);
+        drain("payback");
+    }
+
     /* 2. random updates, submitted while others run */
     for (int round = 0; round < 40; round++) {
         epd_set_cut(&E, rr(0, 5));
