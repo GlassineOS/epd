@@ -4329,6 +4329,16 @@ void epd_stream_dc_map(epd_stream *s, int16_t *dc, uint8_t *level, uint8_t *op, 
     pthread_mutex_unlock(&s->mu);
 }
 
+void epd_stream_pay_stats(epd_stream *s, epd_pay_stats *o)
+{
+    pthread_mutex_lock(&s->mu);
+    const epd_engine *e = &s->e;
+    *o = (epd_pay_stats){ .px = e->pay_px, .frames = e->pay_frames, .none_rail = e->pay_none_rail, .none_grey = e->pay_none_grey, .other = e->pay_other };
+    if (epd_pay_table(&s->e, 0, &o->run)) memset(&o->run, 0, sizeof o->run);
+    if (epd_pay_table(&s->e, 1, &o->full)) memset(&o->full, 0, sizeof o->full);
+    pthread_mutex_unlock(&s->mu);
+}
+
 void epd_stream_stale_map(epd_stream *s, uint8_t *stale)
 {
     pthread_mutex_lock(&s->mu);
@@ -4550,7 +4560,10 @@ void epd_stream_set_cut(epd_stream *s, int cut)
 
 /* the engine's per-pixel levels = what the panel shows; kept across a
  * restart of the daemon (a flash from wrong "old" levels drives the wrong
- * waveform) */
+ * waveform), and with them the DC record (PATH.dc): the film still holds that
+ * charge after the restart. Both only within one boot (the files are in /run):
+ * the charge relaxes over the hours the panel is off, a record from before a
+ * boot would pay too much toward black */
 int epd_stream_save_levels(epd_stream *s, const char *path)
 {
     epd_stream_wait_idle(s);
@@ -4561,6 +4574,8 @@ int epd_stream_save_levels(epd_stream *s, const char *path)
     static uint8_t lv[EPD_NPX];
     epd_state_get(&s->e, lv, NULL, NULL, NULL, NULL, NULL);
     int r = write(f, lv, sizeof lv) == (ssize_t)sizeof lv ? 0 : -1;
+    char dcp[512];      /* the DC record beside it: what the film holds goes with what it shows */
+    if (snprintf(dcp, sizeof dcp, "%s.dc", path) < (int)sizeof dcp) epd_dc_save(&s->e, dcp);
     pthread_mutex_unlock(&s->mu);
     return close(f) || r ? -1 : 0;
 }
@@ -4578,8 +4593,11 @@ int epd_stream_load_levels(epd_stream *s, const char *path)
     epd_job_join(&s->e);
     for (size_t i = 0; i < sizeof b; i++) b[i] &= 31;
     epd_state_set(&s->e, b, NULL, NULL, NULL, NULL, NULL);
+    char dcp[512];      /* its DC record (missing or from another format: 0, as a fresh engine) */
+    if (snprintf(dcp, sizeof dcp, "%s.dc", path) < (int)sizeof dcp && !epd_dc_load(&s->e, dcp))
+        fprintf(stderr, "epd: DC record restored\n");
 #ifdef EPD_GPU
-    s->gpu_full = 1;
+    s->gpu_full = 1;       /* (the GPU's cold words, dc in their high half, are uploaded whole from D) */
 #endif
     pthread_mutex_unlock(&s->mu);
     return 0;

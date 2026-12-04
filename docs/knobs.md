@@ -84,3 +84,15 @@ end's). The refresh gets as many frames longer as the largest class used. A pixe
 largest of 1, 2, 4, ... cap within min(surplus, cap); the rest follows in later refreshes. `0`
 turns it off (the frames are then those of an engine without payback). Black-ward surplus is
 not paid.
+
+The record survives a reexec or a restart of the daemon within one boot: `/run/glassine-epdd-desktop.levels.dc`
+is saved and loaded beside the levels file (same writer, same reader, same lifetime). It does not survive
+a reboot (`/run` is empty then): the film's charge relaxes over the hours the panel is off, and a record
+from before would pay too much toward black.
+
+A pixel is paid only where its GC16 transition has a black stretch (a run of 12 or more black frames
+that a white frame follows, or the last stretch of a black target): that is where it sits at black and
+the extra frames change nothing. Where the waveform has none (a grey that stays the same grey may have
+no drive at all) the pixel keeps its surplus until it changes. `dcmap` prints, besides the |dc| summary,
+how many surplus pixels were left unpaid for that reason (black/white targets, grey targets) and how
+many transitions of the waveform have a stretch, by target class and for the same level.

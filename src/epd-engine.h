@@ -168,6 +168,8 @@ typedef struct {
     uint64_t absorbed;                      /* waiting (kept) updates taken into a newer step */
     uint64_t preempted;                     /* payback pixels taken by a newer step (nonblock 2) */
     uint64_t pay_px, pay_frames;            /* DC payback: pixels given extra black frames, and the frames (stats) */
+    uint64_t pay_none_rail, pay_none_grey;  /* pixels with a white-ward surplus in the GC16's rect whose transition has no black stretch to pay in (target black/white, grey) */
+    uint64_t pay_other;                     /* pixels with a surplus in that rect that the GC16 did not take (idle there, or busy in another run) */
     void *paytab[2][64];                    /* [full][temp]: the DC payback's GC16 variants (claim_start) */
     void *mtab[2][64];                      /* [full][temp]: matched cuts' tables (claim) */
     /* the panel model (epd_set_model): per pixel where it really is, in drive
@@ -479,6 +481,19 @@ void epd_state_get(const epd_engine *e, uint8_t *level, uint8_t *target, uint8_t
 void epd_state_set(epd_engine *e, const uint8_t *level, const uint8_t *target, const uint8_t *busy, const uint8_t *op,
                    const int16_t *dc, const uint8_t *stale);
 void epd_state_fill(epd_engine *e, unsigned what, int v);
+/* the DC record in a file (the daemon's reexec / restart within one boot, next to the
+ * levels): a header, then the 16-bit record of every pixel in panel order. load: -1 if
+ * the file is missing or not exactly this format (the record is then untouched); the
+ * levels etc. are not touched either way. The caller has the engine quiet (no job) */
+int epd_dc_save(const epd_engine *e, const char *path);
+int epd_dc_load(epd_engine *e, const char *path);
+/* the GC16's black stretch the payback pays in (epd-engine.c pay_tab), as the waveform has
+ * it at the engine's temperature: per target class (0 black, 1 white, 2 grey) the transitions
+ * (levels 0..30) with a stretch and in all, those to the same level apart. 0, or -1: no table */
+typedef struct { int pay[3], all[3], same_pay[3], same_all[3]; } epd_pay_stat;
+int epd_pay_table(epd_engine *e, int full, epd_pay_stat *o);
+/* the payback's counters (pay_*) and the stretch tables of a partial (run) and a full-panel GC16 */
+typedef struct { uint64_t px, frames, none_rail, none_grey, other; epd_pay_stat run, full; } epd_pay_stats;
 /* busy 0, dc 0, stale 1 (a GPU state lost) */
 void epd_state_reset(epd_engine *e);
 /* banding-ready (bands them; one band = the whole pass): what every band

@@ -93,7 +93,13 @@ c -I.. -o $B/epd-flash-test ../epd-engine.c epd-flash-test.c
 GLASSINE_CLAIM_STATE=arrays $B/epd-flash-test "$WBF" >/dev/null && echo "epd-flash: ok"   # (reads the arrays)
 # DC payback in a GC16's black phase: convergence, per pixel structure, caps, off == the engine before it
 c -I.. -o $B/epd-pay-test ../epd-engine.c epd-pay-test.c -lpthread -lm
-$B/epd-pay-test "$WBF" > "$V/pay.log" && grep -c '^ok' "$V/pay.log" | sed 's/$/ epd-pay checks ok/' || { grep FAIL "$V/pay.log"; false; }
+TMPDIR=$V $B/epd-pay-test "$WBF" > "$V/pay.log" && grep -c '^ok' "$V/pay.log" | sed 's/$/ epd-pay checks ok/' || { grep FAIL "$V/pay.log"; false; }
+# (incl. the DC record's file: save, load into a fresh engine, equal bit for bit; the packed state's cold words and the bp4 planes too)
+GLASSINE_CLAIM_STATE=packed TMPDIR=$V $B/epd-pay-test "$WBF" > "$V/pay-packed.log" && grep -c '^ok' "$V/pay-packed.log" | sed 's/$/ epd-pay checks ok (packed state)/' || { grep FAIL "$V/pay-packed.log"; false; }
+# grey targets: paid where the GC16 has the black stretch, counted and left where it has none (the same level, no drive)
+${PYTHON:-python3} gen-test-wbf.py "$V/shake.wbf" shake
+${PYTHON:-python3} gen-test-wbf.py "$V/nosame.wbf" shake-nosame
+$B/epd-pay-test "$WBF" grey "$V/shake.wbf" "$V/nosame.wbf" > "$V/pay-grey.log" && grep -c '^ok' "$V/pay-grey.log" | sed 's/$/ epd-pay grey checks ok/' || { grep FAIL "$V/pay-grey.log"; false; }
 $B/epd-pay-test "$WBF" off | tail -1      # (exit 1 if the frames differ from the frozen hash of the engine without payback)
 # the arrays' state, the packed one and the checking one drive the same frames with payback on
 ph=""

@@ -67,6 +67,7 @@ __attribute__((weak)) uint32_t epd_stream_submit_ink(epd_stream *s, epd_rect r, 
 void epd_stream_cpu(epd_stream *s, double *drive_s, double *workers_s) { (void)s; *drive_s = *workers_s = 0; }
 void epd_stream_dc(epd_stream *s, int limit, int *max_abs, long *over) { (void)s; (void)limit; *max_abs = 0; *over = 0; }
 void epd_stream_dc_map(epd_stream *s, int16_t *dc, uint8_t *level, uint8_t *op, int *r) { (void)s; (void)dc; (void)level; (void)op; (void)r; }
+void epd_stream_pay_stats(epd_stream *s, epd_pay_stats *o) { (void)s; memset(o, 0, sizeof *o); }
 void epd_stream_set_matched(epd_stream *s, int on) { (void)s; (void)on; }
 void epd_stream_set_matched_rule(epd_stream *s, int from, int cap) { (void)s; (void)from; (void)cap; }
 void epd_stream_set_nonblock(epd_stream *s, int on) { (void)s; (void)on; }

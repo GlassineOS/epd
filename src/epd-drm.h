@@ -146,6 +146,7 @@ void epd_stream_dc(epd_stream *s, int limit, int *max_abs, long *over);
 /* the DC record (panel order, EPD_W x EPD_H) and the levels, copied under the lock */
 /* op (may be NULL): the panel model, drive frames from black 0..*r (op_r) */
 void epd_stream_dc_map(epd_stream *s, int16_t *dc, uint8_t *level, uint8_t *op, int *r);
+void epd_stream_pay_stats(epd_stream *s, epd_pay_stats *o);   /* the DC payback's counters and tables */
 /* the pixels no exact update (GC16/GL16 to their level) has reached since a partial touched them: 1 each (EPD_W * EPD_H) */
 void epd_stream_stale_map(epd_stream *s, uint8_t *stale);
 /* matched cuts (epd_set_matched) on/off; pixels given a matched length so far */
@@ -173,6 +174,7 @@ void epd_stream_set_cut(epd_stream *s, int cut);
 void epd_stream_park(epd_stream *s, int on);   /* 1: sleep/pause: link fully down now, no warm idle */
 void epd_stream_keepalive(epd_stream *s, int ms);
 void epd_stream_wait_idle(epd_stream *s);
+/* the levels, and with them the DC record (PATH.dc: the same lifetime, see epd_dc_save) */
 int epd_stream_save_levels(epd_stream *s, const char *path);   /* waits for idle */
 int epd_stream_load_levels(epd_stream *s, const char *path);
 void epd_stream_stats(epd_stream *s, epd_stats *out);

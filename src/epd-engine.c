@@ -22,6 +22,9 @@
 #define F_ADD_SEALS 1033
 #define F_SEAL_SHRINK 0x0002
 #endif
+ssize_t read(int fd, void *b, size_t n);
+ssize_t write(int fd, const void *b, size_t n);
+int unlink(const char *p);
 int close(int fd);                              /* (not unistd.h: epd-claim-bench includes this file) */
 int ftruncate(int fd, off_t n);
 int memfd_create(const char *name, unsigned flags);
@@ -543,6 +546,50 @@ void epd_state_fill(epd_engine *e, unsigned what, int v)
     if (e->cst == 1) epd_pk_w_begin(e);
     for (size_t i = 0; i < EPD_NPX; i++) pk_put(e->pk, i, what, v, v, v, v, v, v);
 }
+
+/* The DC record's file. It lives next to the levels file (/run, tmpfs) and so has the
+ * levels' lifetime: a reexec or a restart of the daemon within one boot, never a reboot.
+ * The charge a pixel holds relaxes over the hours the panel is off; a record kept
+ * across a boot would be stale and pay too much toward black. */
+#define DC_MAGIC 0x31434445u            /* "EDC1" */
+#ifdef __linux__
+int epd_dc_save(const epd_engine *e, const char *path)
+{
+    int16_t *d = malloc(EPD_NPX * sizeof *d);
+    char tmp[512];
+    if (!d || snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp) { free(d); return -1; }
+    epd_state_get(e, NULL, NULL, NULL, NULL, d, NULL);
+    uint32_t hdr[2] = { DC_MAGIC, EPD_NPX };
+    int f = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600), r = -1;
+    if (f >= 0) {
+        r = write(f, hdr, sizeof hdr) == (ssize_t)sizeof hdr && write(f, d, EPD_NPX * sizeof *d) == (ssize_t)(EPD_NPX * sizeof *d) ? 0 : -1;
+        if (close(f)) r = -1;
+        if (!r) r = rename(tmp, path);
+        if (r) unlink(tmp);
+    }
+    if (r) unlink(path);                /* (not an older record beside newer levels) */
+    free(d);
+    return r;
+}
+
+int epd_dc_load(epd_engine *e, const char *path)
+{
+    int16_t *d = malloc(EPD_NPX * sizeof *d);
+    int f = d ? open(path, O_RDONLY | O_CLOEXEC) : -1, r = -1;
+    uint32_t hdr[2];
+    if (f >= 0) {
+        r = read(f, hdr, sizeof hdr) == (ssize_t)sizeof hdr && hdr[0] == DC_MAGIC && hdr[1] == EPD_NPX &&
+            read(f, d, EPD_NPX * sizeof *d) == (ssize_t)(EPD_NPX * sizeof *d) && read(f, hdr, 1) == 0 ? 0 : -1;
+        close(f);
+    }
+    if (!r) epd_state_set(e, NULL, NULL, NULL, NULL, d, NULL);
+    free(d);
+    return r;
+}
+#else
+int epd_dc_save(const epd_engine *e, const char *path) { (void)e; (void)path; return -1; }
+int epd_dc_load(epd_engine *e, const char *path) { (void)e; (void)path; return -1; }
+#endif
 
 void epd_state_reset(epd_engine *e)
 {
@@ -3574,6 +3621,20 @@ static paytab *pay_tab(epd_engine *e, int full)
     return m;
 }
 
+int epd_pay_table(epd_engine *e, int full, epd_pay_stat *o)
+{
+    memset(o, 0, sizeof *o);
+    paytab *m = pay_tab(e, full);
+    if (!m) return -1;
+    for (int t = 0; t < 31; t++)
+        for (int l = 0; l < 31; l++) {
+            int c = t == 0 ? 0 : t == 30 ? 1 : 2, p = m->ins[t << 5 | l] != 0;
+            if (t == l) { o->same_all[c]++; o->same_pay[c] += p; }
+            else { o->all[c]++; o->pay[c] += p; }
+        }
+    return 0;
+}
+
 static const uint8_t *pay_lut(epd_engine *e, paytab *m, int full, int k, int J)
 {
     if (!m->tab[k][J]) {
@@ -3640,10 +3701,15 @@ static int pay_pass(epd_engine *e, const epd_pend *p, const epd_claim_plan *pl, 
             size_t i = (size_t)y * EPD_W + x;
             uint8_t k = 0;
             int d = epd_px_dc(e, i);
-            if (d > 0 && epd_px_busy(e, i) == pl->oa && m->ins[(epd_px_target(e, i) << 5 | epd_px_level(e, i)) & 1023]) {
-                int want = d < cap ? d : cap;
-                for (int c = 0; c < nl; c++) if (lad[c] <= want) k = (uint8_t)lad[c];
-                cnt[k]++;
+            if (d > 0) {                /* (a surplus: paid, or counted why not) */
+                int t = epd_px_target(e, i);
+                if (epd_px_busy(e, i) != pl->oa) e->pay_other++;
+                else if (!m->ins[(t << 5 | epd_px_level(e, i)) & 1023]) { if (t == 0 || t == 30) e->pay_none_rail++; else e->pay_none_grey++; }
+                else {
+                    int want = d < cap ? d : cap;
+                    for (int c = 0; c < nl; c++) if (lad[c] <= want) k = (uint8_t)lad[c];
+                    cnt[k]++;
+                }
             }
             pay_kq[i] = k;
         }
