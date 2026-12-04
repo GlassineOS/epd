@@ -376,6 +376,12 @@
  * the model short of the whole drive) gets N frames (0..7)
  * past its need into the rail -- an optical reset (default
  * 2; 0 = off; next run)
+ * hammer_idle=N the opportunistic hammer (stagger_ctl 4): while a run is on, a
+ * pixel resting at a rail (nothing to drive, nothing owed)
+ * gets one frame into its own rail about every N cycles
+ * (0..32; phased per pixel by its blue-noise rank; only in a
+ * slot with no real work; counted in the DC record, never
+ * gated by it). Default 8; 0 = off; next run
  * gpu_hang_test=1 a test: the next GPU drive frame is not waited for and
  * taken as hung (the abandon), the revive brings the GPU
  * back once it finished (2 s later)

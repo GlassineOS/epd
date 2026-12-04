@@ -67,7 +67,7 @@ static int B4;
 #ifdef EPD_GPU
 static bp4_state T4;
 static bp_masks M4;
-static int m4k = -1;
+static long long m4k = -1;
 static uint32_t *DSH;
 static void b4_twin_frame(const epd_stag_par *p);
 #else
@@ -629,7 +629,7 @@ static void ln_settle_gpu(epd_gpu *g, int R)
  * evicts into DSH, acks into S.ack) */
 static void b4_twin_frame(const epd_stag_par *p)
 {
-    int mk = p->stripe << 8 ^ p->cellw << 4 ^ p->cellh << 20 ^ p->cellord << 28 ^ p->blocks << 2;
+    long long mk = bp_masks_key(p);
     if (mk != m4k) {
         epd_stag_par q = *p;
         q.G = 2;
@@ -1471,6 +1471,7 @@ static void gpu_part(int frames)
             if (k == 3 || !bp4_par_ok(&p) || p.ctl != 3) continue;
             p.ctl = 4;
             p.sidle = getenv("STAG_SIDLE") != NULL;     /* (stagger_idle=shared) */
+            if (getenv("STAG_HIDLE")) p.hidle = atoi(getenv("STAG_HIDLE"));   /* (hammer_idle=N: the opportunistic hammer; the twin and the GPU) */
         }
         long odd = 0;                           /* (payrule: pixels seen with a budget) */
         long gl0 = 0;                           /* (greys at entry: a flip from the rails keeps no budget) */

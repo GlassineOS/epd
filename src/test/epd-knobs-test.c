@@ -115,6 +115,7 @@ static void ref_apply(const char *cmd, epd_stream *eng)
         fprintf(stderr, "glassine-epdd-desktop: gpu_hang_test: the next GPU frame is taken as hung (abandon, then the revive)\n");
     }
     if ((v = strstr(cmd, "hammer_top="))) epd_stream_stag_htop = atoi(v + 11) < 0 ? 0 : atoi(v + 11) > 7 ? 7 : atoi(v + 11);
+    if ((v = strstr(cmd, "hammer_idle="))) epd_stream_stag_hidle = atoi(v + 12) < 0 ? 0 : atoi(v + 12) > 32 ? 32 : atoi(v + 12);
 #ifdef EPD_GPU
     if ((v = strstr(cmd, "stagger_timer="))) epd_gpu_stag_timer = atoi(v + 14) != 0;
 #endif
@@ -248,6 +249,8 @@ int main(int argc, char **argv)
         { "jit=off jit=on", &epd_stream_jit, 0 }, { "jit=on jit=off", &epd_stream_jit, 1 },
         { "stagger_k=3 stagger_k=5", &epd_stream_stag_k, 3 }, { "claim_kernel=check claim_kernel=soa", &epd_claim_kernel, 2 },
         { "handoff=lock handoff=inbox", &epd_stream_inbox, 0 },
+        { "hammer_idle=4 hammer_idle=9", &epd_stream_stag_hidle, 4 }, { "hammer_idle=99", &epd_stream_stag_hidle, 32 },
+        { "hammer_idle=0", &epd_stream_stag_hidle, 0 },
     };
     for (unsigned d = 0; d < sizeof dup / sizeof *dup; d++) {
         *dup[d].p = -9;

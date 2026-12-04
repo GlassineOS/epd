@@ -59,22 +59,37 @@ static inline int bp4_par_ok(const epd_stag_par *p)
 }
 static inline int bp4_vm(const epd_stag_par *p) { return p->vm > 0 ? p->vm : 4; }
 
-/* the group masks: gm[(g * 64 + (y & 63)) * BP_NK + k] (G * 64 rows) */
-typedef struct { int G; uint32_t *gm; } bp_masks;
+/* the group masks: gm[(g * 64 + (y & 63)) * BP_NK + k] (G * 64 rows); hm: the
+ * opportunistic hammer's phase masks (hammer_idle = hn > 0 cycles; hm[(ph * 64 +
+ * (y & 63)) * BP_NK + k]: the pixels whose blue-noise rank % hn == ph), NULL when off */
+typedef struct { int G; uint32_t *gm; int hn; uint32_t *hm; } bp_masks;
+
+static inline int bp_hn(const epd_stag_par *p) { return p->hidle < 0 ? 0 : p->hidle > EPD_STAG_HIDLE_MAX ? EPD_STAG_HIDLE_MAX : p->hidle; }
+/* what the masks depend on (a change = rebuild): the layout, and hammer_idle */
+static inline long long bp_masks_key(const epd_stag_par *p)
+{
+    return (long long)(p->stripe << 8 ^ p->cellw << 4 ^ p->cellh << 20 ^ p->cellord << 28 ^ p->blocks << 2) | (long long)bp_hn(p) << 32;
+}
 
 static inline int bp_masks_make(bp_masks *m, const epd_stag_par *p)
 {
     m->G = p->G;
+    m->hn = bp_hn(p);
+    m->hm = NULL;
     m->gm = calloc((size_t)p->G * 64 * BP_NK, 4);
     if (!m->gm) return -1;
+    if (m->hn && !(m->hm = calloc((size_t)m->hn * 64 * BP_NK, 4))) { free(m->gm); m->gm = NULL; return -1; }
     for (int r = 0; r < 64; r++)
         for (int x = 0; x < EPD_W; x++) {
             int g = epd_stag_grank(p, x, r, epd_bn_rank[r & 63][x & 63]) * p->G >> 12;
             m->gm[((size_t)g * 64 + r) * BP_NK + x / 32] |= 1u << (31 - x % 32);
+            if (m->hm) m->hm[((size_t)(epd_bn_rank[r & 63][x & 63] % m->hn) * 64 + r) * BP_NK + x / 32] |= 1u << (31 - x % 32);
         }
     return 0;
 }
-static inline void bp_masks_free(bp_masks *m) { free(m->gm); m->gm = NULL; }
+static inline void bp_masks_free(bp_masks *m) { free(m->gm); free(m->hm); m->gm = NULL; m->hm = NULL; m->hn = 0; }
+/* cycle c's pulse phase: the pixels with (rank + c) % hn == 0 are those with rank % hn == (hn - c % hn) % hn; its first row in hm (-1: off) */
+static inline int bp_hrow(const bp_masks *m, uint32_t c) { return m->hm ? (int)(((uint32_t)m->hn - c % (uint32_t)m->hn) % (uint32_t)m->hn) * 64 : -1; }
 
 /* 8 bits to 16 (bit m to bit 2 m), two bytes at once (bits 0-7 and 16-23) */
 static inline uint32_t bp_spread2(uint32_t v)
@@ -208,19 +223,37 @@ static inline void bp4_visit_word(bp4_state *s, const epd_stag_par *p, size_t o)
 }
 
 /* one word's decisions on its group frame (M0: the lanes deciding, MI: the
- * other group, on its idle frame; idle: the shared K idle). Updates the
- * state; the word's drive (the wire's white = drive & LW, black = drive & ~LW) */
-static inline uint32_t bp4_word(bp4_state *s, const epd_stag_par *p, size_t o, uint32_t M0, uint32_t MI, uint32_t idle)
+ * other group, on its idle frame; idle: the shared K idle; hp: the cycle's
+ * pulse phase, 0 = no opportunistic hammer). Updates the
+ * state; the word's drive (the wire's white = drive & LW, black = drive & ~LW).
+ * The opportunistic hammer: a pixel of M0 & hp resting at its rail (level at its
+ * target, q 0, nothing owed, no payback waiting) drives this one frame into its
+ * own rail; its P stays 0 (so no second frame), its K count and the rest are
+ * as for any resting pixel, and its accumulator takes the frame */
+/* the opportunistic hammer's frame: the accumulator takes +1 (a white rail) or -1 (black) on the pulsed pixels */
+static inline void bp4_pulse_ac(bp4_state *s, size_t o, uint32_t pulse, uint32_t lw)
+{
+    uint32_t c = 0;
+    for (int i = 0; i < 5; i++) {
+        uint32_t a_ = s->ac[i][o], v = i == 0 ? pulse : pulse & ~lw, x = a_ ^ v, sum = x ^ c;
+        c = (a_ & v) | (x & c);
+        s->ac[i][o] = sum;
+    }
+}
+
+static inline uint32_t bp4_word(bp4_state *s, const epd_stag_par *p, size_t o, uint32_t M0, uint32_t MI, uint32_t idle, uint32_t hp)
 {
     const int R = p->R, hc = p->htop < p->pcap ? p->htop : p->pcap;
     uint32_t lw = s->lw[o], P = s->p[o], tb = s->tb[o];
     uint32_t drv = MI & P;
     uint32_t q0 = s->op[0][o], q1 = s->op[1][o], q2 = s->op[2][o], q3 = s->op[3][o], b0 = s->ow[0][o], b1 = s->ow[1][o];
     uint32_t arrive = M0 & (lw ^ tb), qnz = q0 | q1 | q2 | q3;
+    uint32_t pulse = hp ? M0 & hp & ~((lw ^ tb) | b0 | b1 | qnz | s->pd[o]) : 0;
     if (M0 && !(M0 & ((lw ^ tb) | b0 | b1 | qnz))) {   /* (light: nothing to do) */
         s->p[o] = P & ~M0;
         if (s->kidle && !p->sidle) for (int i = 0; i < 3; i++) s->kc[i][o] &= ~M0;
-        return drv;
+        if (pulse) bp4_pulse_ac(s, o, pulse, lw);
+        return drv | pulse;
     }
     if (!M0) return drv;
     /* need: q (frames to the level's rail), or R - q at an arrival (the far rail) */
@@ -277,7 +310,8 @@ static inline uint32_t bp4_word(bp4_state *s, const epd_stag_par *p, size_t o, u
         uint32_t inc = act & nn2, c = inc;
         for (int i = 0; i < 3; i++) { uint32_t a_ = s->kc[i][o], sm = a_ ^ c; c = a_ & c; s->kc[i][o] = (sm & inc) | (a_ & ~M0); }
     }
-    return drv | (act & ge1);
+    if (pulse) bp4_pulse_ac(s, o, pulse, lw);
+    return drv | (act & ge1) | pulse;
 }
 
 /* the shared K idle: word k of row y idles on cycle c when (c + (k + y) % 5) % 5 == 4 */
@@ -294,10 +328,11 @@ static double *bp4_tv;                          /* (tests: when set, the visits'
  * Every lane loaded (no lanes: runs, or the gate) */
 static inline void bp4_rows(bp4_state *s, const bp_masks *m, const epd_stag_par *p, int M, uint32_t f, const uint32_t *tpl, uint32_t *words, int y0, int y1)
 {
-    int fm = (int)(f & 1), fi = fm ^ 1;
+    int fm = (int)(f & 1), fi = fm ^ 1, hmr = bp_hrow(m, f / 2);
     for (int y = y0; y < y1; y++) {
         const uint32_t *m0 = m->gm + ((size_t)fm * 64 + (y & 63)) * BP_NK, *mi = m->gm + ((size_t)fi * 64 + (y & 63)) * BP_NK;
         size_t row = (size_t)y * BP_NK, wo = bp4_wo(y);
+        const uint32_t *hr = hmr >= 0 ? m->hm + ((size_t)hmr + (y & 63)) * BP_NK : NULL;
         if (bp4_visits(M, f, y)) {              /* (the row's visit first: words are independent) */
 #ifdef EPD_BP4_TV
             double t0 = bp4_tv ? now() : 0;
@@ -308,7 +343,7 @@ static inline void bp4_rows(bp4_state *s, const bp_masks *m, const epd_stag_par 
 #endif
         }
         for (int k = 0; k < BP_NK; k++) {
-            uint32_t drv = bp4_word(s, p, row + k, m0[k], mi[k], bp4_idle(f / 2, k, y)), lw = s->lw[row + k];
+            uint32_t drv = bp4_word(s, p, row + k, m0[k], mi[k], bp4_idle(f / 2, k, y), hr ? hr[k] : 0), lw = s->lw[row + k];
             for (int q = 0; q < 4 && 4 * k + q < BP_GW; q++)
                 words[wo + 4 * k + q] = tpl[wo + 4 * k + q] | bp_wire(drv & lw, drv & ~lw, q);
         }
@@ -410,10 +445,11 @@ static inline void bp4_lane_ack(const bp4_state *s, size_t o, int y, int k, uint
 static inline void bp4_lane_rows(bp4_state *s, const bp_masks *m, const epd_stag_par *p, int M, uint32_t f, const uint32_t *tpl, uint32_t *words,
                           int y0, int y1, const uint32_t *Din, uint32_t *Dout, uint8_t *ack)
 {
-    int fm = (int)(f & 1), fi = fm ^ 1;
+    int fm = (int)(f & 1), fi = fm ^ 1, hmr = bp_hrow(m, f / 2);
     for (int y = y0; y < y1; y++) {
         const uint32_t *m0 = m->gm + ((size_t)fm * 64 + (y & 63)) * BP_NK, *mi = m->gm + ((size_t)fi * 64 + (y & 63)) * BP_NK;
         size_t row = (size_t)y * BP_NK, wo = bp4_wo(y);
+        const uint32_t *hr = hmr >= 0 ? m->hm + ((size_t)hmr + (y & 63)) * BP_NK : NULL;
         if (bp4_visits(M, f, y))
             for (int k = 0; k < BP_NK; k++) bp4_visit_word(s, p, row + k);
         for (int k = 0; k < BP_NK; k++) {
@@ -422,7 +458,7 @@ static inline void bp4_lane_rows(bp4_state *s, const bp_masks *m, const epd_stag
             uint32_t a = M0 & pk & s->arm[o] & ~ev, e = M0 & ~pk & ev;
             if (a) { bp4_lane_arm(s, p, o, y, k, a, Din); s->park[o] = pk &= ~a; }
             if (e) { bp4_lane_evict(s, p, o, y, k, e, Dout); pk |= e; }
-            uint32_t drv = bp4_word(s, p, o, M0 & ~pk, mi[k], bp4_idle(f / 2, k, y)), lw = s->lw[o];
+            uint32_t drv = bp4_word(s, p, o, M0 & ~pk, mi[k], bp4_idle(f / 2, k, y), hr ? hr[k] : 0), lw = s->lw[o];
             if (ack && M0 && ev) bp4_lane_ack(s, o, y, k, M0, ack);
             for (int q = 0; q < 4 && 4 * k + q < BP_GW; q++)
                 words[wo + 4 * k + q] = tpl[wo + 4 * k + q] | bp_wire(drv & lw, drv & ~lw, q);

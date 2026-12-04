@@ -134,6 +134,10 @@ c -o $B/epd-stagger-test ../epd-engine.c ../epd-stagger.c epd-stagger-test.c -lp
 $B/epd-stagger-test "$WBF" > "$V/stagger-cpu.log" && tail -1 "$V/stagger-cpu.log" || { tail -20 "$V/stagger-cpu.log"; false; }
 c -o $B/epd-line-test ../epd-engine.c ../epd-stagger.c epd-line-test.c
 $B/epd-line-test "$WBF" > "$V/line.log" && tail -1 "$V/line.log" || { tail -20 "$V/line.log"; false; }
+# the opportunistic hammer (hammer_idle): rule off == the frozen frames (hash from the tree before it), rule on == the
+# shadow frame plus the model's pulses, the accumulator +-1 on them only, the final levels unchanged (the twin)
+c -o $B/epd-hammer-idle-test ../epd-engine.c ../epd-stagger.c epd-hammer-idle-test.c -lpthread
+$B/epd-hammer-idle-test > "$V/hammer-idle.log" && tail -5 "$V/hammer-idle.log" || { tail -20 "$V/hammer-idle.log"; false; }
 c -o $B/epd-jit-test epd-jit-test.c
 $B/epd-jit-test
 
@@ -280,6 +284,9 @@ c -DEPD_GPU -I/usr/include/libdrm -o $B/epd-gpu-test ../epd-gpu.c ../epd-engine.
 $B/epd-gpu-test "$WBF" > "$V/gpu.log" && tail -1 "$V/gpu.log" || skip77 "$V/gpu.log"
 c -DEPD_GPU -I/usr/include/libdrm -o $B/epd-stagger-gpu ../epd-gpu.c ../epd-engine.c ../epd-stagger.c epd-stagger-test.c -lEGL -lpthread
 $B/epd-stagger-gpu "$WBF" 120 > "$V/stagger.log" && tail -2 "$V/stagger.log" || skip77 "$V/stagger.log"
+# the opportunistic hammer (hammer_idle=8, stagger_ctl 4): the GPU's frames and planes == the twin's, every scenario of the daily layouts
+STAG_GPU_ONLY=1 STAG_CTL4=1 STAG_HIDLE=8 STAG_ONLY=daily GLASSINE_CLAIM_STATE=packed $B/epd-stagger-gpu "$WBF" 120 > "$V/stagger-hidle.log" &&
+    { echo "hammer_idle=8: the GPU against the twin: $(grep '^GPU vs CPU' "$V/stagger-hidle.log" | tail -1)"; } || skip77 "$V/stagger-hidle.log"
 # the stream's stagger in the device configuration (lanes, ctl 4, the blue noise, pay=panel) on the
 # fake DRM device: its own checks (check frames 0 bad, lanes armed, no evict waited out); timed, so a
 # behaviour check, not a reference value

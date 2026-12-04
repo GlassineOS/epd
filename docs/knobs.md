@@ -96,3 +96,27 @@ the extra frames change nothing. Where the waveform has none (a grey that stays 
 no drive at all) the pixel keeps its surplus until it changes. `dcmap` prints, besides the |dc| summary,
 how many surplus pixels were left unpaid for that reason (black/white targets, grey targets) and how
 many transitions of the waveform have a stretch, by target class and for the same level.
+
+## Opportunistic hammer
+
+`hammer_idle=N` (default 8, `0..32`, `0` = off, live from the next run; only with `stagger_ctl=4`,
+the daily path). The rail hammer (`hammer_top`) fires at an arrival the model counts as a
+reversal. The model of the panel is not exact, so a white background pixel that came back from a
+short black excursion and still looks grey may get at most `hammer_top` frames and is never
+touched again. `hammer_idle` adds a second rule: while a run is on, every pixel that rests at a
+rail (its level is its target, it has no frames left to the rail, nothing is owed, no payback
+waits), whatever the model says about it, gets one frame into its own rail about every `N`
+cycles. A blind panel test found that extra white drive on a saturated white does not grey it
+(up to 32 contiguous frames, and isolated single pulses); black is assumed to be symmetric.
+
+- It uses only slots a pixel would not use: the pixel's group frame, with no real work; the next
+  frame is idle. A pixel never gets two frames in a row from it, and the K idle count is not
+  touched.
+- The pixel's phase is `(blue-noise rank + cycle) % N == 0`, so the pixels of a tile do not
+  pulse together, and one pixel pulses at most once in `N` cycles.
+- The frame counts in the DC record like any frame (+1 on white, -1 on black). The record
+  never gates it; payback is a separate rule.
+- The levels at the end of a run are unchanged. The cost is one more mask fetch a word and,
+  in words with a candidate, the accumulator planes (`src/test/epd-hammer-idle-test.c` prints
+  the CPU twin's time a frame; the GPU pass was compared against the twin, not timed on a panel).
+- `hammer_idle=0` gives the frames of a build without the rule, bit for bit.
