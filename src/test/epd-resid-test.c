@@ -10,6 +10,7 @@
  *   same     inside a window that moved, the value never changed (white/black away-and-back pulses)
  *   lines    outside every window, but on a panel line (a portrait column) a moved window armed
  *   other    anywhere else (the small partials)
+ * RESID_NOGPU=1 RESID_FORCE=1 runs the plain CPU engine (no lanes): there "two motions, ends apart" leaves 167k pixels stale (the policy's early cleanup flash goes over DUs still driving, the engine skips busy pixels); without RESID_FORCE a run without lanes is skipped, as epd-rest-test
  * epd-resid-test <eink_waveform.wbf> [pattern]      exit 0 ok, 1 a residue (RESID_STRICT=1; else only the table), 77 no GPU */
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,6 +75,7 @@ static void exec(const actions *a)
             epd_rect r = c->mode == M_SCREEN ? (epd_rect){ 0, 0, EPD_W, EPD_H } : prect(c->b);
             int full = c->mode == M_AREA ? 2 : c->mode == M_SCREEN;
             if (c->wf == WF_GC16) { n_gc16++; n_flash += full != 0; gc_u = box_empty(gc_u) ? c->b : box_union(gc_u, c->b); } else n_du++;
+            if (getenv("RESID_LOG")) fprintf(stderr, "%6lld send wf%d m%d n%d box %d,%d-%d,%d\n", (long long)(nowms() % 1000000), c->wf, c->mode, c->n, c->b.x0, c->b.y0, c->b.x1, c->b.y1);
             epd_stream_submit(S, r, mode, full);
             break;
         }
@@ -83,10 +85,21 @@ static void exec(const actions *a)
         }
     }
 }
+/* what the daemon does before every pol_step (eng_wait_box): ms until the engine could start a burst over
+ * the last read, less the read and hand-off (lead_ms 40 + 12); a run's quiet counts from when the engine
+ * is free, so no run-end flash goes over DUs still in flight */
+static box last_rd;
+static void feed_engine(void)
+{
+    if (box_empty(last_rd)) return;
+    int w = epd_stream_free_ms(S, prect(last_rd)) - 52;
+    pol_engine(&P, w > 0 ? w : 0);
+}
 static void tick(int64_t until)
 {
     while (nowms() < until) {
         actions o = { 0 };
+        feed_engine();
         pol_step(&P, nowms(), 0, 0, 0, &o);
         exec(&o);
         usleep(5000);
@@ -102,13 +115,14 @@ static void frame(boxlist ch, box pwin, int moving, double speed)
     for (int guard = 0; guard < 400; guard++) {
         int64_t now = nowms();
         actions o = { 0 };
+        feed_engine();
         int st = pol_step(&P, now, 0, 1, t, &o);
         exec(&o);
         if (st == STEP_BURST) {
             burst_in in = { now, ch, pwin, PM_AUTO, moving, speed, BUSY_AUTO, 0, 0, 0, 0, 0 };
             actions b = { 0 };
             int how = pol_burst(&P, &in, &b);
-            for (int i = 0; i < ch.n; i++) commit(ch.b[i], how);
+            for (int i = 0; i < ch.n; i++) { commit(ch.b[i], how); last_rd = box_empty(last_rd) ? ch.b[i] : box_union(last_rd, ch.b[i]); }
             exec(&b);
             return;
         }
@@ -157,6 +171,8 @@ static void one_frame(box b, int moving)       /* a small still change: flip the
 
 /* ---- run one pattern ---- */
 static void settle(void) { epd_stream_wait_idle(S); usleep(400000); epd_stream_wait_idle(S); }
+#include <stdarg.h>
+static void plog(const char *f, ...) { va_list a; va_start(a, f); fprintf(stderr, "%6lld pol: ", (long long)(nowms() % 1000000)); vfprintf(stderr, f, a); va_end(a); }
 static void reset(void)
 {
     memset(reg, 0, sizeof reg); memset(wins_used, 0, sizeof wins_used);
@@ -166,7 +182,10 @@ static void reset(void)
     settle();
     memset(touched, 0, sizeof touched);
     pol_init(&P, 1404, 1872);
+    last_rd = (box){ 0 };
     pol_config(&P, "motion=adaptive");
+    if (getenv("RESID_NOCM")) pol_config(&P, "clean_motion=0");
+    if (getenv("RESID_LOG")) P.log = plog;
     P.has_engine = 1;
     P.whole = 1;
     n_gc16 = n_flash = n_du = 0; gc_u = (box){ 0 };
@@ -264,7 +283,7 @@ int main(int argc, char **argv)
     setenv("GLASSINE_CLAIM_STATE", "packed", 0);
     epd_stream_inbox = 1;
     epd_stream_qos = -2;
-    epd_stream_gpu = 1;
+    epd_stream_gpu = getenv("RESID_NOGPU") ? 0 : 1;
     epd_stream_stagger = 1;
     epd_stream_stag_ctl = 4;
     epd_stream_stag_payrule = 1;
@@ -275,6 +294,20 @@ int main(int argc, char **argv)
     if (!S) return 1;
     epd_stream_set_content(S, grey, EPD_W);
     if (epd_stream_gpu_dead(S)) { printf("skip: no GPU drive frames\n"); return 77; }
+    if (!getenv("RESID_FORCE")) {       /* (as epd-rest-test: no lanes = no device configuration) */
+        epd_stats st;
+        for (int y = 1380; y < 1400; y++) memset(grey + (size_t)y * EPD_W + 1800, 0, 40);
+        epd_stream_submit(S, (epd_rect){ 1800, 1380, 40, 20 }, EPD_DU, 0);     /* (opens the lanes, as epd-rest-test) */
+        epd_stream_wait_idle(S);
+        for (int i = 0; i < 6; i++) {
+            for (size_t j = 0; j < sizeof grey; j++) grey[j] = (uint8_t)(hash((unsigned)(j / 5), (unsigned)i) & 8 ? 255 : 0);
+            epd_stream_submit(S, (epd_rect){ 2, 0, 1786, 1402 }, EPD_MODE_A2LEN(EPD_A2, 2), 0);
+            usleep(40000);
+        }
+        epd_stream_stats(S, &st);
+        epd_stream_wait_idle(S);
+        if (!st.stag_lane_arms) { printf("skip: no lanes (no device configuration)\n"); epd_stream_close(S); return 77; }
+    }
     int only = argc > 2 ? atoi(argv[2]) : -1;
     for (int k = 0; k < NPAT; k++) if (only < 0 || only == k) pattern(k);
     epd_stream_close(S);
