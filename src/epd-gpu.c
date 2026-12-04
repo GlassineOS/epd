@@ -2067,7 +2067,7 @@ static const char *b4_lane_cs =
     "    imageStore(S, c + ivec2(0, 3 * LH), e);\n"
     "    imageStore(S, c + ivec2(0, 4 * LH), d0);\n"
     "    imageStore(S, c + ivec2(0, 5 * LH), d1);\n"
-    "    imageStore(S, c + ivec2(0, 6 * LH), uvec4(st, pk, l6.z, l6.w));\n"
+    "    imageStore(S, c + ivec2(0, 6 * LH), uvec4(st, pk, l6.z & ~cl, l6.w));\n"
     "#if KIDLE\n"
     "    uvec4 l7 = texelFetch(SS, c + ivec2(0, 7 * LH), 0);\n"
     "    imageStore(S, c + ivec2(0, 7 * LH), uvec4(l7.xyz & uvec3(~cl), l7.w));\n"
@@ -2134,7 +2134,8 @@ static const char *b4_drive_cs =
     "  bool heavy = (M0 & ((lw ^ tb) | b0 | b1 | qnz)) != 0u;\n"
     /* the opportunistic hammer: the words with resting pulse candidates load the accumulator and PD too */
     "  uint hp = hrow >= 0 ? texelFetch(GMT, ivec2(c.x, hrow + (c.y & 63)), 0).r : 0u;\n"
-    "  uint pc = M0 & hp & ~((lw ^ tb) | b0 | b1 | qnz);\n"
+    "  uint mk = l6.z;\n"                 /* (driven in this run: the pixels the hammer may pulse) */
+    "  uint pc = M0 & hp & mk & ~((lw ^ tb) | b0 | b1 | qnz);\n"
     "  bool ld = heavy || pc != 0u;\n"
     "  if (ld) {\n"
     "    a0 = texelFetch(SS, c + ivec2(0, 2 * LH), 0); e0 = texelFetch(SS, c + ivec2(0, 3 * LH), 0);\n"
@@ -2178,6 +2179,7 @@ static const char *b4_drive_cs =
     "    b0 = (r0 & act) | (b0 & ~act); b1 = (r1 & act) | (b1 & ~act);\n"
     "    lw = (lw & ~act) | (tb & act);\n"
     "    drv |= act & ge1;\n"
+    "    mk |= act & ge1;\n"
     "    if (kt >= 0) {\n"                  /* kc: + 1 on a full cycle, else 0 */
     "      uint inc = act & nn2, ci = inc;\n"
     "      for (int i = 0; i < 3; i++) { uint sm = kc[i] ^ ci; ci = kc[i] & ci; kc[i] = (sm & inc) | (kc[i] & ~M0); }\n"
@@ -2192,7 +2194,7 @@ static const char *b4_drive_cs =
     "    drv |= pulse;\n"
     "  }\n"
     /* the stores */
-    "  uvec4 h2 = uvec4(lw, P, b0, b1), l62 = uvec4(st, pk, l6.z, l6.w);\n"
+    "  uvec4 h2 = uvec4(lw, P, b0, b1), l62 = uvec4(st, pk, mk, l6.w);\n"
     "  if (h2 != h) imageStore(S, c, h2);\n"
     "  if (q != q0) imageStore(S, c + ivec2(0, LH), q);\n"
     "  if (ld && a != a0) imageStore(S, c + ivec2(0, 2 * LH), a);\n"

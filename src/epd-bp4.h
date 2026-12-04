@@ -110,11 +110,12 @@ typedef struct {
     uint32_t *lw, *p, *tb, *pd, *rv, *h8;
     uint32_t *op[4], *ow[2], *ac[5], *dc[8];
     uint32_t *st, *park, *arm, *ev, *tog;       /* (ST and the lanes': not in bp4_planes) */
+    uint32_t *dm;                               /* DM: driven in this run (any decided frame; the opportunistic hammer's pixels) */
     uint32_t *kc[3];                            /* (kidle: the full cycles since the last idle, ctl 3's K / 2) */
     int kidle;                                  /* 1: ctl 3's per-pixel K idle (kc); 0: the shared idle mask (the plain gates) */
 } bp4_state;
 #define BP4_NPL 25                              /* the controller's planes (bp4_planes) */
-#define BP4_NALL 33
+#define BP4_NALL 34
 static inline void bp4_planes(const bp4_state *s, uint32_t **pl)
 {
     uint32_t *all[BP4_NPL] = { s->lw, s->p, s->tb, s->pd, s->rv, s->h8, s->op[0], s->op[1], s->op[2], s->op[3], s->ow[0], s->ow[1],
@@ -125,7 +126,7 @@ static inline uint32_t **bp4_slot(bp4_state *s, int i)
 {
     uint32_t **all[BP4_NALL] = { &s->lw, &s->p, &s->tb, &s->pd, &s->rv, &s->h8, &s->op[0], &s->op[1], &s->op[2], &s->op[3], &s->ow[0], &s->ow[1],
                                  &s->ac[0], &s->ac[1], &s->ac[2], &s->ac[3], &s->ac[4], &s->dc[0], &s->dc[1], &s->dc[2], &s->dc[3], &s->dc[4], &s->dc[5], &s->dc[6], &s->dc[7],
-                                 &s->st, &s->park, &s->arm, &s->ev, &s->tog, &s->kc[0], &s->kc[1], &s->kc[2] };
+                                 &s->st, &s->park, &s->arm, &s->ev, &s->tog, &s->kc[0], &s->kc[1], &s->kc[2], &s->dm };
     return all[i];
 }
 static inline int bp4_alloc(bp4_state *s)
@@ -226,10 +227,13 @@ static inline void bp4_visit_word(bp4_state *s, const epd_stag_par *p, size_t o)
  * other group, on its idle frame; idle: the shared K idle; hp: the cycle's
  * pulse phase, 0 = no opportunistic hammer). Updates the
  * state; the word's drive (the wire's white = drive & LW, black = drive & ~LW).
- * The opportunistic hammer: a pixel of M0 & hp resting at its rail (level at its
+ * The opportunistic hammer: a pixel of M0 & hp that the run has driven (DM) and is resting at its rail (level at its
  * target, q 0, nothing owed, no payback waiting) drives this one frame into its
  * own rail; its P stays 0 (so no second frame), its K count and the rest are
  * as for any resting pixel, and its accumulator takes the frame */
+#ifdef EPD_BP4_STAT
+static uint64_t bp4_stat[8];
+#endif
 /* the opportunistic hammer's frame: the accumulator takes +1 (a white rail) or -1 (black) on the pulsed pixels */
 static inline void bp4_pulse_ac(bp4_state *s, size_t o, uint32_t pulse, uint32_t lw)
 {
@@ -248,7 +252,7 @@ static inline uint32_t bp4_word(bp4_state *s, const epd_stag_par *p, size_t o, u
     uint32_t drv = MI & P;
     uint32_t q0 = s->op[0][o], q1 = s->op[1][o], q2 = s->op[2][o], q3 = s->op[3][o], b0 = s->ow[0][o], b1 = s->ow[1][o];
     uint32_t arrive = M0 & (lw ^ tb), qnz = q0 | q1 | q2 | q3;
-    uint32_t pulse = hp ? M0 & hp & ~((lw ^ tb) | b0 | b1 | qnz | s->pd[o]) : 0;
+    uint32_t pulse = hp ? M0 & hp & s->dm[o] & ~((lw ^ tb) | b0 | b1 | qnz | s->pd[o]) : 0;
     if (M0 && !(M0 & ((lw ^ tb) | b0 | b1 | qnz))) {   /* (light: nothing to do) */
         s->p[o] = P & ~M0;
         if (s->kidle && !p->sidle) for (int i = 0; i < 3; i++) s->kc[i][o] &= ~M0;
@@ -277,6 +281,12 @@ static inline uint32_t bp4_word(bp4_state *s, const epd_stag_par *p, size_t o, u
         idle = ~br;
     }
     uint32_t nn2 = ge2 & ~idle, nn1 = ge1 & ~nn2;
+#ifdef EPD_BP4_STAT                                      /* (tests: counters of the decisions) */
+    bp4_stat[0] += (unsigned)__builtin_popcount(M0 & ge2 & idle);       /* a second frame the K idle took */
+    bp4_stat[1] += (unsigned)__builtin_popcount(nn1) + 2u * (unsigned)__builtin_popcount(nn2);   /* the frames decided */
+    bp4_stat[2] += (unsigned)__builtin_popcount(arrive);
+    bp4_stat[3] += (unsigned)__builtin_popcount(b0 | b1);               /* pixels with hammer / payback frames owed */
+#endif
     /* pay = max(nn - need, 0): need 0 pays nn, need 1 pays 1 of a 2 */
     uint32_t p1 = (~n1 & nn1) | (n1 & ~n2 & nn2), p2 = ~n1 & nn2;
     uint32_t r0 = b0 ^ p1, bw = ~b0 & p1, r1 = b1 ^ p2 ^ bw;
@@ -302,6 +312,7 @@ static inline uint32_t bp4_word(bp4_state *s, const epd_stag_par *p, size_t o, u
     s->pd[o] |= arrive;
     s->rv[o] = (s->rv[o] & ~arrive) | (arrive & qnz);
     s->h8[o] = (s->h8[o] & ~arrive) | h8;
+    s->dm[o] |= act & ge1;                      /* (driven in this run) */
     s->st[o] |= act & (nnz | arrive);           /* (px: a step or a new level makes it stale) */
     lw = (lw & ~act) | (tb & act);
     s->lw[o] = lw;
@@ -398,7 +409,7 @@ static inline void bp4_lane_arm(bp4_state *s, const epd_stag_par *p, size_t o, i
         for (int i = 0; i < 4; i++) bp4_setbit(s->op[i], o, bit, (q >> i) & 1);
         for (int i = 0; i < 8; i++) bp4_setbit(s->dc[i], o, bit, (dc >> i) & 1);
     }
-    s->p[o] &= ~a; s->pd[o] &= ~a; s->rv[o] &= ~a; s->h8[o] &= ~a;
+    s->p[o] &= ~a; s->pd[o] &= ~a; s->rv[o] &= ~a; s->h8[o] &= ~a; s->dm[o] &= ~a;
     for (int i = 0; i < 3; i++) s->kc[i][o] &= ~a;
     for (int i = 0; i < 2; i++) s->ow[i][o] &= ~a;
     for (int i = 0; i < 5; i++) s->ac[i][o] &= ~a;
@@ -419,7 +430,7 @@ static inline void bp4_lane_evict(bp4_state *s, const epd_stag_par *p, size_t o,
         int lw = (int)((s->lw[o] >> sh) & 1);
         D[(size_t)y * EPD_PK_S + 32 * k + j] = epd_stag_cold(lw ? 30 : 0, lw ? p->R - q : q, (int)((s->st[o] >> sh) & 1), dc);
     }
-    s->p[o] &= ~e; s->pd[o] &= ~e; s->rv[o] &= ~e; s->h8[o] &= ~e;
+    s->p[o] &= ~e; s->pd[o] &= ~e; s->rv[o] &= ~e; s->h8[o] &= ~e; s->dm[o] &= ~e;
     for (int i = 0; i < 3; i++) s->kc[i][o] &= ~e;
     for (int i = 0; i < 2; i++) s->ow[i][o] &= ~e;
     for (int i = 0; i < 5; i++) s->ac[i][o] &= ~e;

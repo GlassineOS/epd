@@ -654,7 +654,7 @@ static void b4_texels(const bp4_state *s, uint32_t *u)
         t[3 * L + 0] = s->ac[4][i]; t[3 * L + 1] = s->pd[i]; t[3 * L + 2] = s->rv[i]; t[3 * L + 3] = s->h8[i];
         for (int j = 0; j < 4; j++) t[4 * L + j] = s->dc[j][i];
         for (int j = 0; j < 4; j++) t[5 * L + j] = s->dc[4 + j][i];
-        t[6 * L + 0] = s->st[i]; t[6 * L + 1] = s->park[i]; t[6 * L + 2] = 0; t[6 * L + 3] = 0;
+        t[6 * L + 0] = s->st[i]; t[6 * L + 1] = s->park[i]; t[6 * L + 2] = s->dm[i]; t[6 * L + 3] = 0;
         t[7 * L + 0] = s->kc[0][i]; t[7 * L + 1] = s->kc[1][i]; t[7 * L + 2] = s->kc[2][i]; t[7 * L + 3] = 0;
     }
 }

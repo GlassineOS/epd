@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#define EPD_BP4_STAT 1                          /* (the decisions' counters: the cadence below) */
 #include "../epd-engine.h"
 #include "../epd-stagger.h"
 #include "../epd-bp4.h"
@@ -41,9 +42,10 @@ static uint64_t fnv(uint64_t h, const void *d, size_t n)
     return h;
 }
 
+static int g_htop = 2;
 static epd_stag_par par(int hidle)
 {
-    epd_stag_par p = { .G = 2, .n = 1, .ctl = 4, .K = 8, .payrule = 1, .pcap = 3, .htop = 2, .dither = 0, .R = 9 };
+    epd_stag_par p = { .G = 2, .n = 1, .ctl = 4, .K = 8, .payrule = 1, .pcap = 3, .htop = g_htop, .dither = 0, .R = 9 };
 #ifndef OLD_TREE
     p.hidle = hidle;
 #else
@@ -81,7 +83,7 @@ __attribute__((unused)) static void clone(bp4_state *d, const bp4_state *s)
 }
 static uint64_t hash_state(uint64_t h, bp4_state *s)
 {
-    for (int i = 0; i < BP4_NALL; i++) h = fnv(h, *bp4_slot(s, i), BP_NW * 4);
+    for (int i = 0; i < 33; i++) h = fnv(h, *bp4_slot(s, i), BP_NW * 4);   /* (the planes of the tree the hash was frozen from: not DM, the one since) */
     return h;
 }
 static int bit(const uint32_t *pl, size_t o, int sh) { return (int)(pl[o] >> sh & 1); }
@@ -105,6 +107,41 @@ static uint64_t run_hash(int hidle, bp4_state *keep)
     if (keep) { *keep = S; } else bp4_free(&S);
     bp_masks_free(&m);
     return h;
+}
+
+/* the cadence of the moving content (what the rule must not change): a scripted scroll with the
+ * rail hammer (htop) and the opportunistic one (hidle) as given. Counted from the decisions:
+ * arrivals (a pixel's target changed), the frames decided for the whole scroll per arrival, the second frames the
+ * K idle took (a forced idle that delays real drive), and the latency: busy pixel frames (target not
+ * reached, or frames owed) per arrival = the mean frames from the arrival to its rest. */
+typedef struct { double fpa, kidle_pa, lat, busy_owed_pa; uint64_t arr; } cad_t;
+static cad_t cadence(int htop, int hidle)
+{
+    bp4_state S;
+    bp_masks m;
+    int sv = g_htop;
+    g_htop = htop;
+    epd_stag_par p = par(hidle);
+    g_htop = sv;
+    if (start(&S) || bp_masks_make(&m, &p)) exit(2);
+    memset(bp4_stat, 0, sizeof bp4_stat);
+    uint64_t busy = 0;
+    for (int f = 0; f < 2 * (SC + REST); f++) {
+        if (f % 2 == 0 && f / 2 < SC) set_tb(&S, 5 * (f / 2));
+        for (size_t o = 0; o < BP_NW; o++)
+            busy += (unsigned)__builtin_popcount((S.lw[o] ^ S.tb[o]) | S.op[0][o] | S.op[1][o] | S.op[2][o] | S.op[3][o] | S.ow[0][o] | S.ow[1][o]);
+        bp4_rows(&S, &m, &p, bp4_vm(&p), (uint32_t)f, TPL, W1, 0, EPD_H);
+    }
+    uint64_t dcnz = 0;
+    for (size_t o = 0; o < BP_NW; o++) { uint32_t a = 0; for (int i = 0; i < 8; i++) a |= S.dc[i][o]; dcnz += (unsigned)__builtin_popcount(a); }
+    printf("  (htop %d idle %d: %llu pixel decisions with frames owed; the record is not 0 in %llu px at the end)\n", htop, hidle, (unsigned long long)bp4_stat[3], (unsigned long long)dcnz);
+    cad_t c = { 0 };
+    c.arr = bp4_stat[2];
+    c.fpa = (double)bp4_stat[1] / (double)bp4_stat[2];
+    c.kidle_pa = (double)bp4_stat[0] / (double)bp4_stat[2];
+    c.lat = (double)busy / (double)bp4_stat[2];
+    bp4_free(&S); bp_masks_free(&m);
+    return c;
 }
 
 int main(void)
@@ -149,8 +186,8 @@ int main(void)
                     size_t o = (size_t)y * BP_NK + x / 32;
                     int sh = 31 - x % 32;
                     int g = epd_stag_grank(&p, x, y, epd_bn_rank[y & 63][x & 63]) * 2 >> 12;
-                    int rest = bit(V->lw, o, sh) == bit(V->tb, o, sh) && !q_of(V, o, sh) && !bit(V->ow[0], o, sh) && !bit(V->ow[1], o, sh) && !bit(V->pd, o, sh);
-                    nrest += rest;
+                    int rest0 = bit(V->lw, o, sh) == bit(V->tb, o, sh) && !q_of(V, o, sh) && !bit(V->ow[0], o, sh) && !bit(V->ow[1], o, sh) && !bit(V->pd, o, sh), rest = rest0 && bit(V->dm, o, sh);
+                    nrest += rest0;
                     if (g == fm && rest && (epd_bn_rank[y & 63][x & 63] + c) % N == 0) { cand[o] |= 1u << sh; nc++; }
                 }
             bp4_rows(&S, &m, &p, bp4_vm(&p), (uint32_t)f, TPL, W1, 0, EPD_H);
@@ -190,7 +227,13 @@ int main(void)
         }
         printf("N %d: %ld pulses over %d frames; every pixel resting for the last %d frames; %ld pulses in the first 2N of them\n", N, npulse, nf, rest_from < 0 ? 0 : nf - rest_from, nwin);
         if (rest_from < 0 || nf - rest_from < 2 * N) FAIL("b: the panel did not come to rest in %d frames", nf);
-        else if (nwin != (long)EPD_W * EPD_H) FAIL("b: a resting panel: %ld pulses in %d frames, not one per pixel (%ld)", nwin, 2 * N, (long)EPD_W * EPD_H);
+        else {
+            long nmark = 0;
+            for (size_t o = 0; o < BP_NW; o++) nmark += __builtin_popcount(S.dm[o]);
+            if (nmark <= 0 || nmark >= (long)EPD_W * EPD_H) FAIL("b: the scroll should have driven some pixels and not all (%ld driven)", nmark);
+            else if (nwin != nmark) FAIL("b: a resting panel: %ld pulses in %d frames, not one per pixel the run drove (%ld)", nwin, 2 * N, nmark);
+            printf("  %ld pixels were driven in the run (of %ld): only those pulse\n", nmark, (long)EPD_W * EPD_H);
+        }
         if (!npulse) FAIL("b: no pulse at all");
         /* d. the levels at the end: those of the run without the rule */
         bp4_state R;
@@ -202,6 +245,24 @@ int main(void)
         if (memcmp(S.lw, S.tb, BP_NW * 4)) FAIL("d: the levels at the end are not the targets");
         bp4_free(&R); bp4_free(&S); bp4_free(&S0); bp_masks_free(&m); bp_masks_free(&m0);
         (void)nsel;
+    }
+    /* the cadence: A (hammer_top 2 + hammer_idle 8), B (0 + 8), D (2 + 0), E (0 + 0) */
+    {
+        static const struct { const char *n; int ht, hi; } cf[] = { { "A htop 2 idle 8", 2, 8 }, { "B htop 0 idle 8", 0, 8 }, { "D htop 2 idle 0", 2, 0 }, { "E htop 0 idle 0", 0, 0 } };
+        cad_t c[4];
+        for (int i = 0; i < 4; i++) {
+            c[i] = cadence(cf[i].ht, cf[i].hi);
+            printf("cadence %-16s: %llu arrivals, %.3f frames decided per arrival, %.4f forced K idles per arrival, latency %.3f frames\n",
+                   cf[i].n, (unsigned long long)c[i].arr, c[i].fpa, c[i].kidle_pa, c[i].lat);
+        }
+        /* the rule must not change the cadence of the moving content: the same frames decided per arrival, the same
+         * forced K idles, the same latency, with it (A, B) as without (D, E) */
+        for (int i = 0; i < 2; i++) {
+            const cad_t *a = &c[i], *b = &c[i + 2];
+            if (a->arr != b->arr || a->fpa != b->fpa || a->kidle_pa != b->kidle_pa || a->lat != b->lat)
+                FAIL("cadence: %s differs from %s: frames per arrival %.4f / %.4f, K idles %.4f / %.4f, latency %.4f / %.4f", cf[i].n, cf[i + 2].n,
+                     a->fpa, b->fpa, a->kidle_pa, b->kidle_pa, a->lat, b->lat);
+        }
     }
     /* the time of a frame on the scroll: the rule off and on (this host, one thread) */
     for (int hi = 0; hi < 3; hi++) {
