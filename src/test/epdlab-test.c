@@ -1,0 +1,396 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Copyright GlassineOS contributors */
+/* glassine-epdlab (host): the raw frames hit the words the engine itself drives for
+ * the same pixels, frame by frame; the layout, the label image, the programs (the dc
+ * suite's: frame counts, isolated pulses, the payback frames only inside the GC16's
+ * black stretch, final levels white), the blind plans, and a dry pipeline run on the
+ * fake DRM device (the programs reach the wire, frame by frame, cell by cell).
+ *   cc -O2 -Wall -Wextra -DEPD_HOST -I/usr/include/libdrm -o epdlab epdlab-test.c ../epd-engine.c ../epd-drm.c -lm -lpthread
+ *   ./epdlab WAVEFORM.wbf   (a waveform whose GC16 white -> white has a black stretch:
+ *                         gen-test-wbf.py OUT shake) */
+#define LAB_NO_MAIN
+#include "../glassine-epdlab.c"
+
+static int bad;
+#define FAIL(...) do { printf("FAIL: " __VA_ARGS__); printf("\n"); bad++; } while (0)
+
+static uint32_t wa[EPD_WORDS], wb[EPD_WORDS];
+static const char *wbf_path;
+
+static int count(const seq *s, int ph) { int n = 0; for (int i = 0; i < s->n; i++) n += s->ph[i] == ph; return n; }
+
+/* the dc suite's programs */
+static void dc_check(const char *suite, const char *c, int n, int pay, int T)
+{
+    seq s = { 0 };
+    if (compile_suite(suite, c, &s)) { FAIL("%s: does not compile", c); return; }
+    int g = gc16_w2w.n, gw = count(&gc16_w2w, 2), gb = count(&gc16_w2w, 1);
+    /* the whole program: T frames of imbalance + idle, then the GC16 (+ n black frames for P) */
+    if (s.n != T + g + (pay ? n : 0)) FAIL("%s: %d frames, want %d", c, s.n, T + g + (pay ? n : 0));
+    /* the imbalance: isolated white pulses only, DC_GAP idle after each, then idle to T */
+    for (int i = 0; i < T && i < s.n; i++) {
+        int want = i < n * (1 + DC_GAP) && i % (1 + DC_GAP) == 0 ? 2 : 0;
+        if (s.ph[i] != want) { FAIL("%s: frame %d is %d (want %d)", c, i, s.ph[i], want); break; }
+    }
+    for (int i = 1; i < s.n && i < T; i++) if (s.ph[i] && s.ph[i - 1]) { FAIL("%s: two driven frames in a row at %d", c, i); break; }
+    /* the GC16: the waveform's own, the P arms with n black frames inserted before gc16_ins */
+    int in = pay ? gc16_ins : g + 1;
+    for (int k = 0; k < g; k++) {
+        int at = T + k + (pay && k >= in ? n : 0);
+        if (s.ph[at] != gc16_w2w.ph[k]) { FAIL("%s: GC16 frame %d differs", c, k); break; }
+    }
+    if (pay) {
+        for (int k = 0; k < n; k++) if (s.ph[T + in + k] != 1) { FAIL("%s: inserted frame %d not black", c, k); break; }
+        /* inside the black stretch: black right before and the stretch is long (the engine's PAY_RUNMIN) */
+        int run = 0;
+        for (int k = in - 1; k >= 0 && gc16_w2w.ph[k] == 1; k--) run++;
+        if (run < PAY_RUNMIN) FAIL("%s: payback at GC16 frame %d after a black run of only %d", c, in, run);
+        if (in < g && gc16_w2w.ph[in] == 1) FAIL("%s: inserted before a black frame (not at the end of the run)", c);
+    }
+    int w = count(&s, 2), b = count(&s, 1);
+    if (w != n * !!n + gw || b != gb + (pay ? n : 0)) FAIL("%s: %d white, %d black frames (want %d, %d)", c, w, b, n * !!n + gw, gb + (pay ? n : 0));
+    /* final levels: the last driven frame of the GC16 is white (the pixel ends white) */
+    int last = 0;
+    for (int i = 0; i < s.n; i++) if (s.ph[i]) last = s.ph[i];
+    if (last != 2) FAIL("%s: the last driven frame is %d, not white", c, last);
+    free(s.ph);
+}
+
+static void dc_tests(void)
+{
+    if (gc16_ins <= 0) { FAIL("the waveform's GC16 white -> white has no black stretch (use gen-test-wbf.py OUT shake)"); return; }
+    plan p;
+    plan_make(&p, "dc", 5, 0);
+    dc_set_t(p.cond);
+    if (dc_t != 20000 * (1 + DC_GAP)) FAIL("dc_t %d", dc_t);
+    const struct { const char *c; int n, pay; } ds[] = {
+        { "C", 0, 0 }, { "D1000", 1000, 0 }, { "D5000", 5000, 0 }, { "D20000", 20000, 0 },
+        { "D1000P", 1000, 1 }, { "D5000P", 5000, 1 }, { "D20000P", 20000, 1 } };
+    for (unsigned k = 0; k < sizeof ds / sizeof *ds; k++) dc_check("dc", ds[k].c, ds[k].n, ds[k].pay, dc_t);
+    plan_make(&p, "dctest", 5, 0);
+    dc_set_t(p.cond);
+    if (dc_t != 60 * (1 + DC_GAP)) FAIL("dctest: dc_t %d", dc_t);
+    dc_check("dctest", "D30P", 30, 1, dc_t);
+    dc_check("dctest", "D60", 60, 0, dc_t);
+    seq s = { 0 };
+    if (!compile_suite("dc", "D", &s) || !compile_suite("dc", "D0", &s) || !compile_suite("dc", "D5X", &s) || !compile_suite("dc", "W5", &s))
+        FAIL("dc: a bad name compiles");
+    /* every cell of the dc plan: its program ends by the same frame + n (the payback cells' GC16 starts together) */
+    plan_make(&p, "dc", 9, 0);
+    lab_compile(&p, &(const char *){ NULL });
+    int cells = 0;
+    for (int i = 0; i < NCELL; i++) {
+        if (!strcmp(p.cond[i], "-")) { if (epdlab.s[i].n) FAIL("empty cell %d has a program", i); continue; }
+        cells++;
+        int n = 0, pay = 0;
+        dc_parse(p.cond[i], &n, &pay);
+        if (epdlab.s[i].n != dc_t + gc16_w2w.n + (pay ? n : 0)) FAIL("cell %d (%s): %d frames", i, p.cond[i], epdlab.s[i].n);
+    }
+    if (cells != 22) FAIL("dc: %d cells with a program, want 22", cells);
+    int maxn = 0;
+    for (int i = 0; i < NCELL; i++) if (epdlab.s[i].n > maxn) maxn = epdlab.s[i].n;
+    if (epdlab.total != maxn + 3) FAIL("dc: total %d (longest program %d)", epdlab.total, maxn);
+    printf("dc: %d frames (%.1f min at %.1f ms): T %d, GC16 %d (payback inserted at %d), longest program %d; programs ok\n",
+           epdlab.total, lab_drive_s() / 60, FRAME_MS, dc_t, gc16_w2w.n, gc16_ins, maxn);
+}
+
+/* the pipeline: a dctest run on the fake DRM device (-DEPD_HOST, 85 Hz timer), dry; every flipped
+ * frame's words in every cell's rect are what the cell's program says, in order */
+#define FMAX 4096
+static uint8_t fsig[FMAX][NCELL];
+static int nflip;
+static void on_flip(uint32_t fb, const uint32_t *w, int lines)
+{
+    (void)fb; (void)lines;
+    int j = __atomic_load_n(&nflip, __ATOMIC_ACQUIRE);
+    if (j >= FMAX) return;
+    const int line0 = EPD_DATA0 / EPD_LINE, col0 = EPD_DATA0 % EPD_LINE;
+    for (int i = 0; i < NCELL; i++) {
+        epd_rect r = epdlab.r[i];
+        int sig = -1;
+        for (int y = r.y; y < r.y + r.h; y += 17) {
+            const uint32_t *q = w + (size_t)(line0 + PH - 1 - y) * EPD_LINE + col0 + r.x / 8;
+            for (int k = 0; k < r.w / 8; k++) {
+                uint32_t v = q[k] & 0xFFFFu;
+                int ph = v == 0 ? 0 : v == 0x5555u ? 1 : v == 0xAAAAu ? 2 : 3;
+                if (sig == -1) sig = ph; else if (sig != ph) sig = 3;
+            }
+        }
+        fsig[j][i] = (uint8_t)sig;
+    }
+    __atomic_store_n(&nflip, j + 1, __ATOMIC_RELEASE);
+}
+
+static void pipeline(void)
+{
+    char tmp[256];
+    snprintf(tmp, sizeof tmp, "%s/glassine-epdlab-test-XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+    int fd = mkstemp(tmp);
+    if (fd < 0) { FAIL("mkstemp"); return; }
+    close(fd);
+    status_path = tmp;
+    plan p;
+    plan_make(&p, "dctest", 11, 1);
+    epd_stream_qos = -2;
+    epd_stream_host_flip = on_flip;
+    setenv("GLASSINE_EPDLAB_NOSETTLE", "1", 1);
+    const char *bad = NULL;
+    if (lab_compile(&p, &bad)) { FAIL("pipeline: %s", bad); return; }
+    int rc = lab_run(&p, wbf_path, 24);
+    if (rc) FAIL("pipeline: lab_run %d", rc);
+    int n = __atomic_load_n(&nflip, __ATOMIC_ACQUIRE), at = -1;
+    for (int o = 0; o + epdlab.total <= n && at < 0; o++) {
+        int ok = 1;
+        for (int j = 0; j < epdlab.total && ok; j++)
+            for (int i = 0; i < NCELL; i++) {
+                int want = j < epdlab.s[i].n ? epdlab.s[i].ph[j] : 0;
+                if (fsig[o + j][i] != want) { ok = 0; break; }
+            }
+        if (ok) at = o;
+    }
+    if (at < 0) FAIL("pipeline: the %d programs' frames are not in the %d flipped frames", epdlab.total, n);
+    else printf("pipeline (dry, fake DRM): %d flipped frames; the %d program frames of %d cells found at flip %d\n", n, epdlab.total, NCELL, at);
+    FILE *f = fopen(tmp, "r");
+    char line[512];
+    int valid = 0;
+    while (f && fgets(line, sizeof line, f)) valid |= !!strstr(line, "valid: every frame");
+    if (f) fclose(f);
+    if (!valid) FAIL("pipeline: the log does not say valid");
+    unlink(tmp);
+    (void)start; (void)serve;
+}
+
+/* judge + key: two judgments recorded and scored per condition and time */
+static void judge_tests(void)
+{
+    char pp[256], jp[256];
+    const char *td = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
+    snprintf(pp, sizeof pp, "%s/glassine-epdlab-plan-XXXXXX", td);
+    snprintf(jp, sizeof jp, "%s/glassine-epdlab-judge-XXXXXX", td);
+    int f1 = mkstemp(pp), f2 = mkstemp(jp);
+    if (f1 < 0 || f2 < 0) { FAIL("mkstemp"); return; }
+    close(f1); close(f2);
+    unlink(jp);
+    plan_path = pp; judge_path = jp;
+    plan p;
+    plan_make(&p, "dc", 21, 0);
+    plan_write(&p);
+    /* mark every D5000 cell at t0, nothing at t10 */
+    char *lb[NCELL + 1];
+    char names[NCELL][3];
+    int n = 1;
+    lb[0] = "t0";
+    for (int i = 0; i < NCELL; i++) if (!strcmp(p.cond[i], "D5000")) { label(i, names[n]); lb[n] = names[n]; n++; }
+    if (judge(n, lb) || judge(1, (char *[]){ "t10" })) FAIL("judge");
+    int mark[NCELL], have;
+    judge_read(0, mark, &have);
+    int m = 0;
+    for (int i = 0; i < NCELL; i++) m += mark[i] && !strcmp(p.cond[i], "D5000");
+    if (!have || m != 3) FAIL("t0: %d D5000 cells marked", m);
+    judge_read(1, mark, &have);
+    m = 0;
+    for (int i = 0; i < NCELL; i++) m += mark[i];
+    if (!have || m) FAIL("t10: %d marked", m);
+    for (int i = 0; i < NCELL; i++) if (!strcmp(p.cond[i], "-")) { char l[3]; label(i, l); if (!judge(2, (char *[]){ "t0", l })) FAIL("an empty cell was judged"); break; }
+    printf("judge: ok (t0 and t10 recorded, scored per condition)\n");
+    key();
+    unlink(pp); unlink(jp);
+    plan_path = PLAN; judge_path = JUDGE;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2) { fprintf(stderr, "usage: %s <waveform.wbf (shake)>\n", argv[0]); return 2; }
+    const int C = 24;
+    wbf_path = argv[1];
+    if (load_a2(argv[1], C)) { printf("FAIL: the waveform's A2 (codes or file)\n"); return 1; }
+    printf("A2 at %d C: %d frames (white -> black %d / %d pulses black / white, black -> white %d / %d)\n", C, a2_b2w.n,
+           count(&a2_w2b, 1), count(&a2_w2b, 2), count(&a2_b2w, 1), count(&a2_b2w, 2));
+
+    /* 1: the layout: in the panel, word-aligned, apart; labels clear of every cell */
+    static uint8_t g[PW * PH];
+    label_image(g, NULL);
+    for (int i = 0; i < NCELL; i++) {
+        epd_rect r = cell_panel(i);
+        if (r.x < 0 || r.y < 0 || r.x + r.w > PW || r.y + r.h > PH || r.x % 8 || r.w % 8) FAIL("cell %d: %d,%d %dx%d", i, r.x, r.y, r.w, r.h);
+        for (int j = 0; j < i; j++) {
+            epd_rect q = cell_panel(j);
+            if (r.x < q.x + q.w + 40 && q.x < r.x + r.w + 40 && r.y < q.y + q.h + 40 && q.y < r.y + r.h + 40) FAIL("cells %d and %d closer than 40 px", i, j);
+        }
+        long ink = 0;
+        for (int y = r.y - 20; y < r.y + r.h + 20; y++)
+            for (int x = r.x - 20; x < r.x + r.w + 20; x++)
+                if (x >= 0 && y >= 0 && x < PW && y < PH && g[(size_t)y * PW + x] != 255) ink++;
+        if (ink) FAIL("cell %d: %ld label pixels within 20 px", i, ink);
+    }
+    long black = 0;
+    for (size_t i = 0; i < sizeof g; i++) black += !g[i];
+    if (black < NCELL * 2 * 10 * 9) FAIL("the labels: %ld black pixels", black);
+    printf("layout: %d cells of %d px, labels %ld px, none within 20 px of a cell\n", NCELL, CELL, black);
+
+    /* 2: raw frames == the engine's own frames: an A2 white -> black over one
+     * cell (the engine) vs that cell's program = the A2's phases (the epdlab) */
+    size_t n;
+    FILE *f = fopen(argv[1], "rb");
+    static uint8_t wbf[4 << 20];
+    n = fread(wbf, 1, sizeof wbf, f);
+    fclose(f);
+    static epd_engine E;
+    if (epd_init(&E, wbf, n, C)) { printf("FAIL: engine\n"); return 1; }
+    epd_assume(&E, 30);
+    static uint8_t blk[PW * PH];
+    epd_set_content(&E, blk, PW);
+    int ci = 17;                                /* a middle cell */
+    epd_rect r = cell_panel(ci);
+    epd_submit(&E, r, EPD_A2, 0);              /* (all black) */
+    memset(&epdlab, 0, sizeof epdlab);
+    epdlab.s[ci] = a2_w2b;
+    epdlab.r[ci] = r;
+    epdlab.total = a2_w2b.n + 3;
+    epdlab.lo = EPD_LINES; epdlab.hi = 0;
+    epdlab.lo = EPD_DATA0 / EPD_LINE + PH - r.y - r.h; epdlab.hi = EPD_DATA0 / EPD_LINE + PH - r.y;
+    memcpy(wa, E.tpl, sizeof wa);
+    memcpy(wb, E.tpl, sizeof wb);
+    int dirty[2] = { 0, 0 }, ed[2] = { 0, 0 }, frames = 0, driven = 0, more = 1;
+    long diff = 0;
+    while (epd_schedule(&E) || !epd_idle(&E) || more) {
+        int busy = E.nrun > 0;
+        if (busy) { epd_render(&E, wb, ed); epd_advance(&E, NULL, NULL); }
+        else for (int l = ed[0]; l < ed[1]; l++) for (int k = 0; k < EPD_LINE; k++) wb[(size_t)l * EPD_LINE + k] &= ~0xFFFFu;
+        epd_render_begin(&E, wa, dirty);        /* (as the stream: the last raw frame's lines cleared) */
+        dirty[0] = epdlab.lo; dirty[1] = epdlab.hi;   /* (epd_render_begin found no runs once E finished) */
+        more = more && raw_frame(NULL, wa, dirty);
+        for (size_t k = 0; k < EPD_WORDS; k++) {
+            if ((wa[k] ^ wb[k]) & 0xFFFFu) diff++;
+            if (wa[k] & 0xFFFFu) driven++;
+        }
+        if (wa[0] != wb[0] || (wa[EPD_WORDS - 1] >> 16) != (wb[EPD_WORDS - 1] >> 16)) diff++;   /* (control bits kept) */
+        if (++frames > 400) break;
+    }
+    if (diff) FAIL("raw vs engine: %ld words differ over %d frames", diff, frames);
+    if (!driven) FAIL("raw: nothing driven");
+    printf("raw vs engine (A2 white -> black over cell %d): %d frames, %d driven words, %ld differ\n", ci, frames, driven, diff);
+
+    /* 3: the programs */
+    seq s = { 0 };
+    struct { const char *c; int len, w, b; } pc[] = {
+        { "C", 0, 0, 0 }, { "W1", 1, 1, 0 }, { "W32", 32, 32, 0 }, { "I8", 64, 8, 0 }, { "N8", 64, 8, 8 }, { "N32", 256, 32, 32 },
+    };
+    for (unsigned k = 0; k < sizeof pc / sizeof *pc; k++) {
+        if (compile(pc[k].c, &s) || s.n != pc[k].len || count(&s, 2) != pc[k].w || count(&s, 1) != pc[k].b)
+            FAIL("program %s: %d frames, %d white, %d black", pc[k].c, s.n, count(&s, 2), count(&s, 1));
+    }
+    seq a = { 0 };
+    compile("A", &a);
+    if (a.n != a2_w2b.n + 85 + a2_b2w.n) FAIL("program A: %d frames", a.n);
+    struct { const char *c; int extra, w, b; } pa[] = {
+        { "AW2", 2, 2, 0 }, { "AW8", 8, 8, 0 }, { "AG4", 28, 4, 0 }, { "AI4", 32, 4, 0 }, { "AN4", 32, 4, 4 },
+    };
+    for (unsigned k = 0; k < sizeof pa / sizeof *pa; k++) {
+        if (compile(pa[k].c, &s) || s.n != a.n + pa[k].extra || memcmp(s.ph, a.ph, (size_t)a.n) ||
+            count(&s, 2) - count(&a, 2) != pa[k].w || count(&s, 1) - count(&a, 1) != pa[k].b)
+            FAIL("program %s: %d frames (the arrival's %d + %d)", pa[k].c, s.n, a.n, pa[k].extra);
+    }
+    if (!compile("X3", &s) || !compile("AZ", &s)) FAIL("unknown conditions accepted");
+    /* grey: B stops partway (n black frames only), K from black, H after an arrival */
+    struct { const char *c; int len, w, b; } pg[] = {
+        { "B1", 1, 0, 1 }, { "B8", 8, 0, 8 },
+        { "BL", a2_w2b.n, count(&a2_w2b, 2), count(&a2_w2b, 1) },
+        { "K2", a2_w2b.n + 85 + 2, count(&a2_w2b, 2) + 2, count(&a2_w2b, 1) },
+        { "H4", a.n + 24 + 4, count(&a, 2), count(&a, 1) + 4 },
+    };
+    for (unsigned k = 0; k < sizeof pg / sizeof *pg; k++)
+        if (compile(pg[k].c, &s) || s.n != pg[k].len || count(&s, 2) != pg[k].w || count(&s, 1) != pg[k].b)
+            FAIL("program %s: %d frames, %d white, %d black (want %d, %d, %d)", pg[k].c, s.n, count(&s, 2), count(&s, 1),
+                 pg[k].len, pg[k].w, pg[k].b);
+    /* the photo marks: the corner squares black, the strip's 16 levels, all clear of the cells (above) */
+    for (int k = 0; k < 4; k++) {
+        int vx = fid_xy[k][0] + FID / 2, vy = fid_xy[k][1] + FID / 2;
+        if (g[(size_t)vx * PW + (PW - 1 - vy)]) FAIL("corner square %d not black", k);
+    }
+    for (int k = 0; k < 16; k++) {
+        int vx = STRIP_X + k * STRIP_W + STRIP_W / 2, vy = STRIP_Y + STRIP_H / 2;
+        if (g[(size_t)vx * PW + (PW - 1 - vy)] != 255 - 17 * k) FAIL("strip swatch %d", k);
+    }
+    /* grey2: the moves and their gaps */
+    {
+        seq b = { 0 }, z = { 0 };
+        struct { const char *c; int len, w, b; } p2[] = {
+            { "B4L2", 4 + GAP2 + 2, 2, 4 }, { "B4D2", 4 + GAP2 + 2, 0, 6 }, { "B2D2", 2 + GAP2 + 2, 0, 4 },
+            { "Z4", 4 + 4 * (2 * GAP2 + 4), 8, 12 }, { "P2", 3, 0, 2 }, { "P4", 7, 0, 4 },
+            { "NP4", 8, 4, 4 }, { "NP8", 16, 8, 8 },
+            { "CY20", 20 * (8 + 2 * GAP2), 80, 80 }, { "CYB20", 20 * (8 + 2 * GAP2) + 4, 80, 84 },
+            /* topup */
+            { "R4", 8 + 2 * GAP2, 4, 4 }, { "R4T2", 10 + 2 * GAP2, 6, 4 }, { "R4T2B4", 14 + 2 * GAP2, 6, 8 },
+            { "Y20T2B4", 20 * (10 + 2 * GAP2) + 4, 120, 84 }, { "Y20", 20 * (8 + 2 * GAP2), 80, 80 },
+        };
+        for (unsigned k = 0; k < sizeof p2 / sizeof *p2; k++)
+            if (compile(p2[k].c, &s) || s.n != p2[k].len || count(&s, 2) != p2[k].w || count(&s, 1) != p2[k].b)
+                FAIL("program %s: %d frames, %d white, %d black (want %d, %d, %d)", p2[k].c, s.n, count(&s, 2), count(&s, 1),
+                     p2[k].len, p2[k].w, p2[k].b);
+        compile("H2", &b); compile("HT24", &z);
+        if (b.n != z.n || memcmp(b.ph, z.ph, (size_t)b.n)) FAIL("HT24 != H2");
+        compile("HT850", &z);
+        if (z.n != a.n + 850 + 2 || z.ph[z.n - 1] != 1 || z.ph[z.n - 3] != 0) FAIL("HT850: %d frames", z.n);
+        compile("Y20B4", &b); compile("CYB20", &z);
+        if (b.n != z.n || memcmp(b.ph, z.ph, (size_t)b.n)) FAIL("Y20B4 != CYB20");
+        if (!compile("R", &z) || !compile("R4X", &z) || !compile("R0B4", &z)) FAIL("topup: a bad name compiles");
+        compile("R4T2B4", &z);
+        if (z.ph[0] != 1 || z.ph[4] != 0 || z.ph[4 + GAP2] != 2 || z.ph[4 + GAP2 + 5] != 2 || z.ph[4 + GAP2 + 6] != 0 || z.ph[z.n - 1] != 1)
+            FAIL("R4T2B4: not 4 black, gap, 6 white, gap, 4 black");
+        compile("P4", &z);
+        if (z.ph[0] != 1 || z.ph[1] != 0 || z.ph[2] != 1 || z.ph[6] != 1) FAIL("P4: not black, idle, black, ...");
+        /* heal: Y20 then the swing / at once / deferred pulses, then the cut */
+        compile("Y20", &b);
+        int y = b.n;
+        compile("Y20SB4", &z);
+        if (!gc16_w2w.n || z.n != y + gc16_w2w.n + GAP2 + 4 || memcmp(z.ph + y, gc16_w2w.ph, (size_t)gc16_w2w.n) || z.ph[z.n - 1] != 1)
+            FAIL("Y20SB4: %d frames (swing %d)", z.n, gc16_w2w.n);
+        if (count(&gc16_w2w, 1) < 4 || count(&gc16_w2w, 2) < 4) FAIL("the GC16 white -> white swing: %d black, %d white", count(&gc16_w2w, 1), count(&gc16_w2w, 2));
+        compile("Y20W4B4", &z);
+        if (z.n != y + 4 + GAP2 + 4 || z.ph[y] != 2 || z.ph[y + 3] != 2 || z.ph[y + 4] != 0) FAIL("Y20W4B4: %d frames", z.n);
+        compile("Y20I4B4", &z);
+        if (z.n != y + 170 + 4 * 8 + GAP2 - 7 + 4 || z.ph[y + 169] != 0 || z.ph[y + 170] != 2 || z.ph[y + 171] != 0 || z.ph[y + 178] != 2 ||
+            count(&z, 2) != 84 || count(&z, 1) != 84)
+            FAIL("Y20I4B4: %d frames, %d white", z.n, count(&z, 2));
+        if (!compile("Y20I0B4", &z) || !compile("Y20SX", &z)) FAIL("heal: a bad name compiles");
+        fprintf(stderr, "heal: the GC16 white -> white swing: %d frames, %d black, %d white\n", gc16_w2w.n, count(&gc16_w2w, 1), count(&gc16_w2w, 2));
+    }
+    /* AW: the extra white frames right after the arrival's last (contiguous) */
+    compile("AW4", &s);
+    for (int i = a.n; i < s.n; i++) if (s.ph[i] != 2) FAIL("AW4: frame %d not white", i);
+    printf("programs: ok (an arrival %d frames)\n", a.n);
+
+    dc_tests();
+
+    /* 4: the plans: every suite fills all cells, by its counts, shuffled by the seed */
+    const char *su[] = { "static", "arrival", "grey", "grey2", "topup", "heal", "dc", "dctest" };
+    for (int k = 0; k < 8; k++) {
+        plan p1, p2, p3;
+        plan_make(&p1, su[k], 7, 0); plan_make(&p2, su[k], 7, 0); plan_make(&p3, su[k], 8, 0);
+        if (memcmp(&p1, &p2, sizeof p1)) FAIL("%s: a seed is not deterministic", su[k]);
+        if (!memcmp(p1.cond, p3.cond, sizeof p1.cond)) FAIL("%s: two seeds, one layout", su[k]);
+        const cond *cs = suite_of(su[k]);
+        for (const cond *c = cs; c->name; c++) {
+            int m = 0;
+            for (int i = 0; i < NCELL; i++) m += !strcmp(p1.cond[i], c->name);
+            if (m != c->n) FAIL("%s: %s in %d cells, want %d", su[k], c->name, m, c->n);
+            if (is_dc(su[k])) dc_set_t(p1.cond);
+            if (compile_suite(su[k], c->name, &s)) FAIL("%s: %s does not compile", su[k], c->name);
+        }
+    }
+    for (int i = 0; i < NCELL; i++) { char l[3]; label(i, l); if (label_index(l) != i) FAIL("label %s", l); }
+    {   /* the plans: only "-" fills a suite of fewer cells; a key line each */
+        plan q;
+        plan_make(&q, "dc", 3, 0);
+        int blank = 0;
+        for (int i = 0; i < NCELL; i++) blank += !strcmp(q.cond[i], "-");
+        if (blank != NCELL - 22) FAIL("dc: %d empty cells, want %d", blank, NCELL - 22);
+    }
+    if (label_index("F1") >= 0 || label_index("A8") >= 0 || label_index("a1") != 0) FAIL("label_index bounds");
+    printf("plans: ok\n");
+    judge_tests();
+    pipeline();
+    printf(bad ? "epdlab: FAILED\n" : "epdlab: ok\n");
+    return bad != 0;
+}

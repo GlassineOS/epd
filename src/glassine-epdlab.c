@@ -1,0 +1,821 @@
+/* glassine-epdlab: blind synthetic panel tests in isolation (mainline, userspace engine).
+ *
+ * The questions it was built for: does drive past a saturated white rail ("a whiter
+ * white") grey the pixel, and is it the extra drive itself or how it comes (contiguous
+ * like a payback or a matched cut, a later short run like the heal, isolated single
+ * pulses like the rail hammer)? And, the dc suite: does a lasting net drive imbalance
+ * leave visible retention after a full GC16, and does payback remove it?
+ *
+ * Isolation: glassine-epdd-desktop hands its process over (ctl "epdlab=start": an exec,
+ * same PID, the session keeps running) and nothing of it runs during a test: no
+ * compositor input, no policy, no stagger, no payback, no heal, no model, no GPU. The
+ * epdlab opens the panel itself, INIT-flashes it white, shows a label image with a full
+ * GC16 (every cell gets the waveform's white -> white drive: a calibrated start), waits,
+ * then plays per-cell drive programs as raw frames (epd_stream_raw: 2-bit phases
+ * straight onto the wire, frame-exact), and execs the daemon back in a dry run (rails
+ * off: the panel keeps showing the test while the desktop runs on) until "end".
+ *
+ * Blind: the cells' conditions are shuffled (seed) into a plan only the key shows;
+ * judge first, then decode:
+ *
+ *   glassine-epdlab start SUITE [SEED] [dry]   run a suite (dry: rails off, a pipeline check)
+ *   glassine-epdlab status                     the epdlab's log (frames, late frames, timings)
+ *   glassine-epdlab judge [t0|t10] LABEL...    the labels that look different from white
+ *                                              (greyer or lighter); no label = none; scored per condition
+ *   glassine-epdlab key                        the plan, and the scores per condition and judgment time
+ *   glassine-epdlab end                        rails on again + a full refresh
+ *
+ * Suites (every cell 160 x 160 px, labels A1..E7 below the cells, portrait; a "-" cell
+ * is empty and has no label):
+ *   dc       (the new one) from the calibrated white. C: nothing (4). Dn: a white-ward
+ *            imbalance of n frames on a white pixel, as isolated single white pulses
+ *            (one white frame, DC_GAP idle: the hammer's shape), n = 1000, 5000, 20000,
+ *            3 cells each. DnP: the same, then the payback inside the final GC16: n
+ *            extra black frames inserted into the GC16 white -> white's black stretch
+ *            (where the pixel already sits at black: the place of the engine's dc
+ *            payback, epd-engine.c pay_pass), 3 cells each. All programs run in
+ *            parallel frame by frame; then every cell gets the same full GC16 white ->
+ *            white at the same frame (the payback cells' is n frames longer). Judge
+ *            right after (t0) and ~10 minutes later (t10).
+ *   dctest   the dc suite with n = 30, 60 (a pipeline check of seconds)
+ *   static   on the calibrated white: C (nothing), W1..W32 (n white frames at once:
+ *            contiguous over-drive), I8/I32 (single white pulses, 7 idle frames apart:
+ *            the hammer's shape), N8/N32 (black + white pulse pairs, 6 idle apart:
+ *            DC-neutral). 3 cells each, C 5.
+ *   arrival  every cell but C first goes white -> black -> white with the panel's own
+ *            uncut A2 (1 s black between): an arrival. Then A (nothing more), AW2/4/8
+ *            (n white frames at once: a payback or a longer matched cut), AG4/8 (24 idle
+ *            frames, then n white: a heal run), AI4/8 (single pulses: the hammer), AN4
+ *            (DC-neutral pairs). 3 cells each, C 8.
+ *   grey     can a cut A2 make a repeatable grey? From the calibrated white: B1..B8 (n
+ *            black frames, then nothing), from black (the uncut A2 to black, 1 s): K1..K6
+ *            (n white frames), after an arrival: H2, H4 (n black); references C, BL.
+ *   grey2, topup, heal: the grey-mode, arrival top-up and heal questions (programs
+ *            documented at compile()).
+ *
+ * Protocol: start; look (and photo) at once, never telling which label is what; judge;
+ * key; end. A second seed swaps the places. Phases: 1 toward black, 2 toward white
+ * (checked against the waveform's A2 at start). */
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include "epd-engine.h"
+#include "epd-drm.h"
+#include "epd-adapter.h"
+
+#define PW EPD_W                /* panel, landscape */
+#define PH EPD_H
+#define VW EPD_H                /* the view, portrait (glassine-epd-show's ccw: upright) */
+#define VH EPD_W
+#define CTL "/run/glassine-epdd-desktop.ctl"
+#define PLAN "/run/glassine-epdlab.plan"
+#define STATUS "/run/glassine-epdlab.status"
+#define LEVELS "/run/glassine-epdd-desktop.levels"
+#define JUDGE "/run/glassine-epdlab.judge"
+#define EDP "/usr/sbin/glassine-epdd-desktop"
+#define NCOL 5
+#define NROW 7
+#define NCELL (NCOL * NROW)
+#define CELL 160
+#define COL0 60                 /* view x of column A, pitch 280 */
+#define COLP 280
+#define ROW0 16                 /* view y of row 1, pitch 264 (multiples of 8: panel x = PW - 1 - view y) */
+#define ROWP 264
+#define FRAME_MS 11.8           /* a frame at ~85 Hz (the run time estimate) */
+#define MIN_BATTERY 40          /* percent: a run refuses below it */
+#define DC_GAP 1                /* dc: idle frames after each isolated pulse */
+#define GAP2 12                 /* grey2: idle frames between two moves (~0.14 s) */
+
+static const char *plan_path = PLAN, *status_path = STATUS, *judge_path = JUDGE;
+
+typedef struct { const char *name; int n; } cond;
+static const cond suite_static[] = {
+    { "C", 5 }, { "W1", 3 }, { "W2", 3 }, { "W4", 3 }, { "W8", 3 }, { "W16", 3 }, { "W32", 3 },
+    { "I8", 3 }, { "I32", 3 }, { "N8", 3 }, { "N32", 3 }, { NULL, 0 } };
+static const cond suite_arrival[] = {
+    { "C", 8 }, { "A", 3 }, { "AW2", 3 }, { "AW4", 3 }, { "AW8", 3 }, { "AG4", 3 }, { "AG8", 3 },
+    { "AI4", 3 }, { "AI8", 3 }, { "AN4", 3 }, { NULL, 0 } };
+static const cond suite_grey[] = {
+    { "C", 3 }, { "BL", 2 }, { "B1", 3 }, { "B2", 3 }, { "B3", 3 }, { "B4", 3 }, { "B6", 3 }, { "B8", 3 },
+    { "K1", 2 }, { "K2", 2 }, { "K4", 2 }, { "K6", 2 }, { "H2", 2 }, { "H4", 2 }, { NULL, 0 } };
+static const cond suite_grey2[] = {
+    { "C", 2 }, { "B2", 2 }, { "B4", 3 }, { "B6", 2 },
+    { "B4L2", 2 }, { "B4D2", 2 }, { "B2D2", 2 }, { "Z4", 2 },
+    { "P2", 2 }, { "P4", 2 }, { "NP4", 2 }, { "NP8", 2 },
+    { "H2", 2 }, { "HT170", 2 }, { "HT850", 2 }, { "CY20", 2 }, { "CYB20", 2 }, { NULL, 0 } };
+static const cond suite_topup[] = {
+    { "C", 3 }, { "B2", 2 }, { "B4", 3 }, { "R4", 2 }, { "R4T2", 2 }, { "R4T4", 2 },
+    { "R4B4", 3 }, { "R4T2B4", 3 }, { "R4T4B4", 3 }, { "Y20", 2 }, { "Y20T2", 2 }, { "Y20B4", 2 }, { "Y20T2B4", 2 },
+    { "R2B4", 2 }, { "R2T2B4", 2 }, { NULL, 0 } };
+static const cond suite_heal[] = {
+    { "C", 4 }, { "B4", 3 }, { "Y20B4", 3 }, { "Y20SB4", 3 }, { "Y20W4B4", 3 }, { "Y20I4B4", 3 }, { "Y20I8B4", 2 },
+    { "R4B4", 2 }, { "R4SB4", 2 }, { "R4I4B4", 2 }, { "Y20", 2 }, { "Y20S", 2 }, { "Y20W4", 2 }, { "Y20I4", 2 },
+    { NULL, 0 } };
+
+static const cond suite_dc[] = {
+    { "C", 4 }, { "D1000", 3 }, { "D5000", 3 }, { "D20000", 3 }, { "D1000P", 3 }, { "D5000P", 3 }, { "D20000P", 3 }, { NULL, 0 } };
+static const cond suite_dctest[] = {
+    { "C", 4 }, { "D30", 3 }, { "D60", 3 }, { "D30P", 3 }, { "D60P", 3 }, { NULL, 0 } };
+
+static const cond *suite_of(const char *s)
+{
+    return !strcmp(s, "dc") ? suite_dc : !strcmp(s, "dctest") ? suite_dctest : !strcmp(s, "static") ? suite_static : !strcmp(s, "arrival") ? suite_arrival : !strcmp(s, "grey") ? suite_grey :
+           !strcmp(s, "grey2") ? suite_grey2 : !strcmp(s, "topup") ? suite_topup : !strcmp(s, "heal") ? suite_heal : NULL;
+}
+
+/* ---- the plan --------------------------------------------------------------- */
+
+typedef struct {
+    char suite[16];
+    unsigned seed;
+    int dry;
+    char cond[NCELL][8];        /* by cell: column-major index c * NROW + r */
+} plan;
+
+static void label(int i, char out[3]) { out[0] = (char)('A' + i / NROW); out[1] = (char)('1' + i % NROW); out[2] = 0; }
+
+static int label_index(const char *l)
+{
+    if (strlen(l) != 2) return -1;
+    int c = l[0] >= 'a' ? l[0] - 'a' : l[0] - 'A', r = l[1] - '1';
+    return c < 0 || c >= NCOL || r < 0 || r >= NROW ? -1 : c * NROW + r;
+}
+
+static int plan_make(plan *p, const char *suite, unsigned seed, int dry)
+{
+    const cond *cs = suite_of(suite);
+    if (!cs) return -1;
+    memset(p, 0, sizeof *p);
+    snprintf(p->suite, sizeof p->suite, "%s", suite);
+    p->seed = seed; p->dry = dry;
+    int k = 0;
+    for (const cond *c = cs; c->name; c++)
+        for (int j = 0; j < c->n; j++) {
+            if (k >= NCELL) return -1;
+            snprintf(p->cond[k++], sizeof p->cond[0], "%s", c->name);
+        }
+    while (k < NCELL) snprintf(p->cond[k++], sizeof p->cond[0], "-");     /* (a suite of fewer cells: empty ones) */
+    srand(seed);
+    for (int i = NCELL - 1; i > 0; i--) {       /* Fisher-Yates */
+        int j = rand() % (i + 1);
+        char t[8];
+        memcpy(t, p->cond[i], 8); memcpy(p->cond[i], p->cond[j], 8); memcpy(p->cond[j], t, 8);
+    }
+    return 0;
+}
+
+static int plan_write(const plan *p)
+{
+    FILE *f = fopen(plan_path, "w");
+    if (!f) return -1;
+    fchmod(fileno(f), 0600);
+    fprintf(f, "suite %s\nseed %u\ndry %d\n", p->suite, p->seed, p->dry);
+    for (int i = 0; i < NCELL; i++) { char l[3]; label(i, l); fprintf(f, "cell %s %s\n", l, p->cond[i]); }
+    return fclose(f);
+}
+
+static int plan_read(plan *p)
+{
+    FILE *f = fopen(plan_path, "r");
+    if (!f) return -1;
+    memset(p, 0, sizeof *p);
+    char line[128], a[16], b[8];
+    int n = 0;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "suite %15s", p->suite) == 1) continue;
+        if (sscanf(line, "seed %u", &p->seed) == 1) continue;
+        if (sscanf(line, "dry %d", &p->dry) == 1) continue;
+        if (sscanf(line, "cell %15s %7s", a, b) == 2) {
+            int i = label_index(a);
+            if (i >= 0) { snprintf(p->cond[i], sizeof p->cond[0], "%s", b); n++; }
+        }
+    }
+    fclose(f);
+    return n == NCELL ? 0 : -1;
+}
+
+/* ---- programs ----------------------------------------------------------------- */
+
+/* a cell's program: one 2-bit phase per frame (0 idle, 1 toward black, 2 toward white) */
+typedef struct { uint8_t *ph; int n, cap; } seq;
+
+static void put(seq *s, int ph, int k)
+{
+    if (k <= 0) return;
+    if (s->n + k > s->cap) {
+        int c = s->cap ? s->cap : 4096;
+        while (c < s->n + k) c *= 2;
+        uint8_t *q = realloc(s->ph, (size_t)c);
+        if (!q) abort();
+        s->ph = q; s->cap = c;
+    }
+    memset(s->ph + s->n, ph, (size_t)k);
+    s->n += k;
+}
+static void cat(seq *s, const seq *t) { for (int i = 0; i < t->n; i++) put(s, t->ph[i], 1); }
+
+/* the panel's A2 (uncut) of one transition, its phases as they are */
+static seq a2_w2b, a2_b2w;
+static seq gc16_w2w;                    /* GC16 white -> white (the run end's swing of a stale white; the dc suite's last step) */
+static int gc16_ins = -1;               /* the frame the dc payback's black frames go before (-1: the waveform has no black stretch) */
+#define PAY_RUNMIN 12                   /* black frames in a row that count as the black phase (epd-engine.c) */
+
+/* where the engine's dc payback inserts its extra black frames in a GC16 transition
+ * (epd-engine.c pay_tab): the end of the longest run of >= PAY_RUNMIN black frames
+ * that a white frame follows (or that ends a black target's), -1 if none */
+static int pay_insert_at(const seq *g, int target_black)
+{
+    int lastw = -1, run = 0, bl = 0, best = -1;
+    for (int k = 0; k < g->n; k++) if (g->ph[k] == 2) lastw = k;
+    for (int k = 0; k <= g->n; k++) {
+        if (k < g->n && g->ph[k] == 1) { run++; continue; }
+        if (run >= PAY_RUNMIN && run > bl && (lastw >= k || target_black)) { bl = run; best = k; }
+        run = 0;
+    }
+    return best;
+}
+
+static int load_a2(const char *wbf_path, int celsius)
+{
+    FILE *f = fopen(wbf_path, "rb");
+    if (!f) return -1;
+    static uint8_t d[4 << 20];
+    size_t n = fread(d, 1, sizeof d, f);
+    fclose(f);
+    epd_wbf w;
+    if (epd_wbf_load(&w, d, n)) return -1;
+    uint8_t *fr;
+    int nf = epd_wbf_frames(&w, EPD_A2, epd_wbf_temp_index(&w, celsius), &fr);
+    if (nf <= 0) return -1;
+    a2_w2b.n = a2_b2w.n = 0;
+    int cw[4] = { 0 }, cb[4] = { 0 };
+    for (int k = 0; k < nf; k++) {
+        int pb = fr[k * 1024 + (0 << 5 | 30)] & 3, pw = fr[k * 1024 + (30 << 5 | 0)] & 3;   /* [new * 32 + old] */
+        put(&a2_w2b, pb, 1); put(&a2_b2w, pw, 1);
+        cb[pb]++; cw[pw]++;
+    }
+    free(fr);
+    gc16_w2w.n = 0;
+    nf = epd_wbf_frames(&w, EPD_GC16, epd_wbf_temp_index(&w, celsius), &fr);
+    if (nf <= 0) return -1;
+    for (int k = 0; k < nf; k++) put(&gc16_w2w, fr[k * 1024 + (30 << 5 | 30)] & 3, 1);
+    free(fr);
+    gc16_ins = pay_insert_at(&gc16_w2w, 0);
+    int dw = 1, db = 1;
+    for (int v = 1; v < 4; v++) { if (cw[v] > cw[dw]) dw = v; if (cb[v] > cb[db]) db = v; }
+    return dw == 2 && db == 1 ? 0 : -2;         /* the phase codes this epdlab writes */
+}
+
+/* ---- the dc suite ---------------------------------------------------------- */
+
+/* The imbalance of D<n>: n isolated white pulses, each followed by DC_GAP idle frames
+ * (the hammer's shape: one white frame on a white pixel, never two in a row). All
+ * programs end their imbalance by dc_t (the longest one's), idle until then, and then
+ * play the same GC16 white -> white; the P arms have n black frames inserted into its
+ * black stretch (gc16_ins), so the payback is paid where the pixel is already black. */
+static int dc_t;                        /* the common frame the GC16 starts at */
+
+static int dc_parse(const char *c, int *n, int *pay)
+{
+    char *e;
+    if (c[0] != 'D') return -1;
+    long v = strtol(c + 1, &e, 10);
+    if (v <= 0 || v > 1000000) return -1;
+    *pay = *e == 'P';
+    if (*pay) e++;
+    if (*e) return -1;
+    *n = (int)v;
+    return 0;
+}
+
+static int dc_len(const char *c)
+{
+    int n, pay;
+    return dc_parse(c, &n, &pay) ? 0 : n * (1 + DC_GAP);
+}
+
+/* dc_t of a plan: the longest imbalance program */
+static void dc_set_t(const char (*cond)[8])
+{
+    dc_t = 0;
+    for (int i = 0; i < NCELL; i++) if (dc_len(cond[i]) > dc_t) dc_t = dc_len(cond[i]);
+}
+
+static int compile_dc(const char *c, seq *s)
+{
+    int n = 0, pay = 0;
+    s->n = 0;
+    if (!strcmp(c, "-")) return 0;
+    if (strcmp(c, "C") && dc_parse(c, &n, &pay)) return -1;
+    if (!gc16_w2w.n || (pay && gc16_ins <= 0)) return -1;
+    for (int i = 0; i < n; i++) { put(s, 2, 1); put(s, 0, DC_GAP); }
+    put(s, 0, dc_t - s->n);
+    for (int k = 0; k < gc16_w2w.n; k++) {
+        if (pay && k == gc16_ins) put(s, 1, n);
+        put(s, gc16_w2w.ph[k], 1);
+    }
+    return 0;
+}
+
+static int compile(const char *c, seq *s)
+{
+    s->n = 0;
+    int n;
+    if (!strcmp(c, "-")) return 0;
+    if (!strcmp(c, "C")) return 0;
+    if (sscanf(c, "W%d", &n) == 1 && n > 0) { put(s, 2, n); return 0; }
+    if (sscanf(c, "I%d", &n) == 1 && n > 0) { for (int i = 0; i < n; i++) { put(s, 2, 1); put(s, 0, 7); } return 0; }
+    if (sscanf(c, "N%d", &n) == 1 && n > 0) { for (int i = 0; i < n; i++) { put(s, 1, 1); put(s, 2, 1); put(s, 0, 6); } return 0; }
+    /* topup: R<b>[T<t>][B<c>], Y<n>[T<t>][B<c>] (moves GAP2 apart); heal:
+     * [S | W<k> | I<k>] before the B (then GAP2 idle) */
+    if (c[0] == 'R' || c[0] == 'Y') {
+        char *e;
+        int v = (int)strtol(c + 1, &e, 10), t = 0, b = 0, hk = 0;
+        char h = 0;
+        if (v <= 0) return -1;
+        if (*e == 'T') t = (int)strtol(e + 1, &e, 10);
+        if (*e == 'S') h = *e++;
+        else if (*e == 'W' || *e == 'I') { h = *e; hk = (int)strtol(e + 1, &e, 10); if (hk <= 0) return -1; }
+        if (*e == 'B') b = (int)strtol(e + 1, &e, 10);
+        if (*e || t < 0 || b < 0) return -1;
+        for (int i = 0; i < (c[0] == 'R' ? 1 : v); i++) {
+            int d = c[0] == 'R' ? v : 4;
+            put(s, 1, d); put(s, 0, GAP2); put(s, 2, d + t); put(s, 0, GAP2);
+        }
+        if (h == 'S') { if (!gc16_w2w.n) return -1; cat(s, &gc16_w2w); put(s, 0, GAP2); }
+        if (h == 'W') { put(s, 2, hk); put(s, 0, GAP2); }
+        if (h == 'I') { put(s, 0, 170); for (int i = 0; i < hk; i++) { put(s, 2, 1); put(s, 0, 7); } put(s, 0, GAP2 - 7 > 0 ? GAP2 - 7 : 0); }
+        put(s, 1, b);
+        return 0;
+    }
+    /* grey2 (before grey's B/H: "B4L2" would read as B4): moves GAP2 apart */
+    int m, k;
+    if (sscanf(c, "B%dL%d", &n, &m) == 2 && n > 0 && m > 0) { put(s, 1, n); put(s, 0, GAP2); put(s, 2, m); return 0; }
+    if (sscanf(c, "B%dD%d", &n, &m) == 2 && n > 0 && m > 0) { put(s, 1, n); put(s, 0, GAP2); put(s, 1, m); return 0; }
+    if (sscanf(c, "Z%d", &n) == 1 && n > 0) {
+        put(s, 1, 4);
+        for (int i = 0; i < n; i++) { put(s, 0, GAP2); put(s, 2, 2); put(s, 0, GAP2); put(s, 1, 2); }
+        return 0;
+    }
+    if (sscanf(c, "NP%d", &n) == 1 && n > 0) { for (int i = 0; i < n; i++) { put(s, 1, 1); put(s, 2, 1); } return 0; }
+    if (sscanf(c, "P%d", &n) == 1 && n > 0) { for (int i = 0; i < n; i++) { if (i) put(s, 0, 1); put(s, 1, 1); } return 0; }
+    if (sscanf(c, "HT%d", &k) == 1 && k > 0) { cat(s, &a2_w2b); put(s, 0, 85); cat(s, &a2_b2w); put(s, 0, k); put(s, 1, 2); return 0; }
+    if (sscanf(c, "CYB%d", &n) == 1 && n > 0) {
+        for (int i = 0; i < n; i++) { put(s, 1, 4); put(s, 0, GAP2); put(s, 2, 4); put(s, 0, GAP2); }
+        put(s, 1, 4);
+        return 0;
+    }
+    if (sscanf(c, "CY%d", &n) == 1 && n > 0) {
+        for (int i = 0; i < n; i++) { put(s, 1, 4); put(s, 0, GAP2); put(s, 2, 4); put(s, 0, GAP2); }
+        return 0;
+    }
+    /* grey: a pixel stopped partway */
+    if (!strcmp(c, "BL")) { cat(s, &a2_w2b); return 0; }
+    if (sscanf(c, "B%d", &n) == 1 && n > 0) { put(s, 1, n); return 0; }
+    if (sscanf(c, "K%d", &n) == 1 && n > 0) { cat(s, &a2_w2b); put(s, 0, 85); put(s, 2, n); return 0; }
+    if (sscanf(c, "H%d", &n) == 1 && n > 0) { cat(s, &a2_w2b); put(s, 0, 85); cat(s, &a2_b2w); put(s, 0, 24); put(s, 1, n); return 0; }
+    if (c[0] != 'A') return -1;
+    cat(s, &a2_w2b); put(s, 0, 85); cat(s, &a2_b2w);   /* an arrival: 1 s black */
+    if (!c[1]) return 0;
+    if (sscanf(c, "AW%d", &n) == 1 && n > 0) { put(s, 2, n); return 0; }
+    if (sscanf(c, "AG%d", &n) == 1 && n > 0) { put(s, 0, 24); put(s, 2, n); return 0; }
+    if (sscanf(c, "AI%d", &n) == 1 && n > 0) { for (int i = 0; i < n; i++) { put(s, 0, 7); put(s, 2, 1); } return 0; }
+    if (sscanf(c, "AN%d", &n) == 1 && n > 0) { for (int i = 0; i < n; i++) { put(s, 0, 6); put(s, 1, 1); put(s, 2, 1); } return 0; }
+    return -1;
+}
+
+static int is_dc(const char *suite) { return !strcmp(suite, "dc") || !strcmp(suite, "dctest"); }
+static int compile_suite(const char *suite, const char *c, seq *s) { return is_dc(suite) ? compile_dc(c, s) : compile(c, s); }
+
+/* ---- geometry ----------------------------------------------------------------- */
+
+/* the cell's view rect and its panel rect (ccw: panel x = PW - 1 - view y, panel y = view x) */
+static void cell_view(int i, int *vx, int *vy) { *vx = COL0 + i / NROW * COLP; *vy = ROW0 + i % NROW * ROWP; }
+static epd_rect cell_panel(int i)
+{
+    int vx, vy;
+    cell_view(i, &vx, &vy);
+    return (epd_rect){ PW - (vy + CELL), vx, CELL, CELL };
+}
+
+/* 5x7 glyphs for the labels */
+static const struct { char c; uint8_t row[7]; } gl[] = {
+    { 'A', { 0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11 } }, { 'B', { 0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e } },
+    { 'C', { 0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e } }, { 'D', { 0x1e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1e } },
+    { 'E', { 0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f } }, { '1', { 0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e } },
+    { '2', { 0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f } }, { '3', { 0x1f, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0e } },
+    { '4', { 0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02 } }, { '5', { 0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e } },
+    { '6', { 0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e } }, { '7', { 0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08 } },
+};
+
+static int glyph_ink(char c, int gx, int gy)
+{
+    for (unsigned k = 0; k < sizeof gl / sizeof *gl; k++)
+        if (gl[k].c == c) return (gl[k].row[gy] >> (4 - gx)) & 1;
+    return 0;
+}
+
+/* the photo marks (view coords, epdlab-photo.py has the same numbers): the
+ * corner squares and the GC16 grey strip (16 levels, white left) */
+#define FID 32
+static const int fid_xy[4][2] = { { 4, 4 }, { VW - 4 - FID, 4 }, { 4, 1780 }, { VW - 4 - FID, 1780 } };
+#define STRIP_X 120
+#define STRIP_Y 1824
+#define STRIP_W 72
+#define STRIP_H 40
+
+static void view_fill(uint8_t *g, int vx, int vy, int w, int h, uint8_t v)
+{
+    for (int y = vy; y < vy + h; y++)
+        for (int x = vx; x < vx + w; x++) {
+            int px = PW - 1 - y, py = x;
+            if (px >= 0 && px < PW && py >= 0 && py < PH) g[(size_t)py * PW + px] = v;
+        }
+}
+
+/* the label image (panel order): white, black labels 24 px below each cell,
+ * the photo marks */
+static void label_image(uint8_t *g, const plan *p)
+{
+    memset(g, 255, (size_t)PW * PH);
+    for (int k = 0; k < 4; k++) view_fill(g, fid_xy[k][0], fid_xy[k][1], FID, FID, 0);
+    for (int k = 0; k < 16; k++) view_fill(g, STRIP_X + k * STRIP_W, STRIP_Y, STRIP_W, STRIP_H, (uint8_t)(255 - 17 * k));
+    const int sc = 3;
+    for (int i = 0; i < NCELL; i++) {
+        char l[3];
+        if (p && !strcmp(p->cond[i], "-")) continue;      /* (an empty cell: no label) */
+        label(i, l);
+        int vx, vy;
+        cell_view(i, &vx, &vy);
+        int tx = vx + CELL / 2 - (2 * 6 * sc - sc) / 2, ty = vy + CELL + 24;
+        for (int y = 0; y < 7 * sc; y++)
+            for (int x = 0; x < 2 * 6 * sc; x++) {
+                int ch = x / (6 * sc), gx = x % (6 * sc) / sc;
+                if (gx >= 5 || !glyph_ink(l[ch], gx, y / sc)) continue;
+                int px = PW - 1 - (ty + y), py = tx + x;
+                if (px >= 0 && px < PW && py >= 0 && py < PH) g[(size_t)py * PW + px] = 0;
+            }
+    }
+}
+
+/* ---- the server (exec'd by glassine-epdd-desktop) ------------------------------------------ */
+
+static struct {
+    seq s[NCELL];
+    epd_rect r[NCELL];
+    int f, total;
+    int lo, hi;                 /* the wire lines the cells span */
+} epdlab;
+
+static int raw_frame(void *arg, uint32_t *words, int dirty[2])
+{
+    (void)arg;
+    const int line0 = EPD_DATA0 / EPD_LINE, col0 = EPD_DATA0 % EPD_LINE;
+    for (int i = 0; i < NCELL; i++) {
+        int ph = epdlab.f < epdlab.s[i].n ? epdlab.s[i].ph[epdlab.f] : 0;
+        if (!ph) continue;
+        uint32_t v = ph == 1 ? 0x5555u : ph == 2 ? 0xAAAAu : 0xFFFFu;
+        epd_rect r = epdlab.r[i];
+        for (int y = r.y; y < r.y + r.h; y++) {
+            uint32_t *w = words + (size_t)(line0 + PH - 1 - y) * EPD_LINE + col0 + r.x / 8;
+            for (int k = 0; k < r.w / 8; k++) w[k] |= v;
+        }
+    }
+    /* every frame the cells' lines whole: cleared (epd_render_begin) and copied */
+    if (epdlab.lo < dirty[0]) dirty[0] = epdlab.lo;
+    if (epdlab.hi > dirty[1]) dirty[1] = epdlab.hi;
+    return ++epdlab.f < epdlab.total;
+}
+
+static char **back_argv;
+static void logf_(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void logf_(const char *fmt, ...)
+{
+    FILE *f = fopen(status_path, "a");
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    struct tm tm;
+    localtime_r(&t.tv_sec, &tm);
+    char b[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    if (f) { fprintf(f, "%02d:%02d:%02d.%03ld %s\n", tm.tm_hour, tm.tm_min, tm.tm_sec, t.tv_nsec / 1000000, b); fclose(f); }
+    fprintf(stderr, "glassine-epdlab: %s\n", b);
+}
+
+/* back to glassine-epdd-desktop (same PID); never returns unless the exec fails */
+static void back(void)
+{
+    if (back_argv && back_argv[0]) execv(back_argv[0], back_argv);
+    execl(EDP, "glassine-epdd-desktop", (char *)NULL);
+    _exit(1);
+}
+static void on_alarm(int sig) { (void)sig; back(); }    /* (execv: async-signal-safe; the env was set before) */
+
+/* the battery's charge in percent, -1 if no power supply of type Battery reads */
+static int battery_percent(void)
+{
+    DIR *d = opendir("/sys/class/power_supply");
+    struct dirent *e;
+    int pct = -1;
+    while (d && (e = readdir(d))) {
+        char p[300], b[32];
+        if (e->d_name[0] == '.') continue;
+        snprintf(p, sizeof p, "/sys/class/power_supply/%s/type", e->d_name);
+        FILE *f = fopen(p, "r");
+        if (!f) continue;
+        int bat = fgets(b, sizeof b, f) && !strncmp(b, "Battery", 7);
+        fclose(f);
+        if (!bat) continue;
+        snprintf(p, sizeof p, "/sys/class/power_supply/%s/capacity", e->d_name);
+        if (!(f = fopen(p, "r"))) continue;
+        if (fgets(b, sizeof b, f)) pct = atoi(b);
+        fclose(f);
+        if (pct >= 0) break;
+    }
+    if (d) closedir(d);
+    return pct;
+}
+
+/* the waveform and the temperature: the daemon's (env, epd.conf, the default) */
+static int lab_env(char *wbf, size_t n)
+{
+    epd_adapter ad;
+    epd_adapter_load(&ad, EPD_ADAPTER_CONF);
+    epd_adapter_waveform(&ad, wbf, n);
+    return epd_adapter_celsius(&ad, NULL);
+}
+
+/* the programs of a plan into epdlab (frames, rects); 0, or -1 with the condition in *bad */
+static int lab_compile(const plan *p, const char **bad)
+{
+    if (is_dc(p->suite)) dc_set_t(p->cond);
+    epdlab.total = 0; epdlab.lo = EPD_LINES; epdlab.hi = 0;
+    for (int i = 0; i < NCELL; i++) {
+        if (compile_suite(p->suite, p->cond[i], &epdlab.s[i])) { *bad = p->cond[i]; return -1; }
+        epdlab.r[i] = cell_panel(i);
+        if (epdlab.s[i].n > epdlab.total) epdlab.total = epdlab.s[i].n;
+        int l0 = EPD_DATA0 / EPD_LINE + PH - epdlab.r[i].y - epdlab.r[i].h, l1 = EPD_DATA0 / EPD_LINE + PH - epdlab.r[i].y;
+        if (l0 < epdlab.lo) epdlab.lo = l0;
+        if (l1 > epdlab.hi) epdlab.hi = l1;
+    }
+    epdlab.total += 3;                             /* ending in frames that drive nothing */
+    return 0;
+}
+
+/* the drive's expected duration in seconds (frames at FRAME_MS) and the whole run's (+ the calibration) */
+static double lab_drive_s(void) { return epdlab.total * FRAME_MS / 1e3; }
+#define CALIB_S 12.0                            /* INIT + GC16 + 3 s settle, roughly */
+
+/* the run: open the panel, calibrate, play the programs; the stream stays closed after it.
+ * 0 = valid run, -1 = failed, 1 = ran but invalid (frames lost) */
+static int lab_run(const plan *p, const char *wbf, int celsius)
+{
+    const char *bad = NULL;
+    if (lab_compile(p, &bad)) { logf_("failed: condition %s", bad); return -1; }
+    logf_("suite %s seed %u%s: %d cells, %d frames (~%.1f min), %d C; A2 %d frames", p->suite, p->seed, p->dry ? " DRY (rails off)" : "",
+          NCELL, epdlab.total, lab_drive_s() / 60, celsius, a2_b2w.n);
+    epd_stream_gpu = 0;
+    epd_stream *s = epd_stream_open(wbf, celsius, !p->dry);
+    if (!s) { logf_("failed: the panel would not open"); return -1; }
+    static uint8_t g[PW * PH];
+    epd_rect all = { 0, 0, PW, PH };
+    memset(g, 255, sizeof g);
+    epd_stream_set_content(s, g, PW);
+    epd_stream_submit(s, all, EPD_INIT, 1);
+    epd_stream_wait_idle(s);
+    label_image(g, p);
+    epd_stream_submit(s, all, EPD_GC16, 1);
+    epd_stream_wait_idle(s);
+    logf_("calibrated: INIT + full GC16 done; 3 s settle");
+    sleep(getenv("GLASSINE_EPDLAB_NOSETTLE") ? 0 : 3);
+    epd_stats st0, st1;
+    epd_stream_stats_reset(s);
+    epd_stream_stats(s, &st0);
+    epdlab.f = 0;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (epd_stream_raw(s, raw_frame, NULL)) { logf_("failed: raw frames refused"); epd_stream_close(s); return -1; }
+    epd_stream_wait_idle(s);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    epd_stream_stats(s, &st1);
+    double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+    logf_("T0 drive done: %d of %d frames played, %llu flipped, %llu late (> 0.7 ms after the event), %llu link ups, %llu rail drops, %.0f ms (%.1f ms a frame)",
+          epdlab.f, epdlab.total, (unsigned long long)(st1.frames - st0.frames), (unsigned long long)(st1.late - st0.late),
+          (unsigned long long)(st1.links - st0.links), (unsigned long long)(st1.rail_drops - st0.rail_drops), ms, ms / (epdlab.f ? epdlab.f : 1));
+    unsigned long long fl = st1.frames - st0.frames, late = st1.late - st0.late;
+    int rc = 0;
+    if (fl != (unsigned long long)epdlab.total) { logf_("INVALID RUN: %llu of %d frames reached the panel (a link drop?): discard it", fl, epdlab.total); rc = 1; }
+    else logf_("valid: every frame reached the panel%s", late ? "; some flipped late (a frame may have shown twice): note it" : "");
+    if (!p->dry) epd_stream_save_levels(s, LEVELS);  /* (dry: the panel is unchanged, the daemon's own levels stay right) */
+    epd_stream_close(s);
+    return rc;
+}
+
+static int serve(char **argv)
+{
+    back_argv = argv;
+    setenv("GLASSINE_EPDD_REEXEC", "1", 1);     /* the daemon takes the saved levels */
+    signal(SIGALRM, on_alarm);
+    alarm(300);                                 /* a epdlab that hangs: the daemon comes back anyway (re-armed below to the run's length) */
+    unlink(status_path);
+    plan p;
+    if (plan_read(&p)) { logf_("failed: no plan (%s)", plan_path); back(); }
+    const char *hv = getenv("GLASSINE_EPDD_HV");
+    if (!p.dry && hv && !strcmp(hv, "0")) { logf_("failed: the daemon is in a dry run (dry=off first)"); back(); }
+    int bat = battery_percent();
+    if (!p.dry && bat >= 0 && bat < MIN_BATTERY) { logf_("failed: battery %d %% (< %d %%)", bat, MIN_BATTERY); back(); }
+    char wbf[256];
+    int celsius = lab_env(wbf, sizeof wbf), e = load_a2(wbf, celsius);
+    if (e) { logf_(e == -2 ? "failed: the waveform's A2 codes are not 2 white / 1 black" : "failed: waveform %s", wbf); back(); }
+    const char *bad = NULL;
+    if (lab_compile(&p, &bad)) { logf_("failed: condition %s", bad); back(); }
+    alarm((unsigned)(lab_drive_s() * 1.3 + 120));
+    int rc = lab_run(&p, wbf, celsius);
+    alarm(0);
+    if (rc < 0) back();
+    if (!p.dry) setenv("GLASSINE_EPDD_HV", "0", 1);   /* the panel keeps the test: the daemon runs dry until "glassine-epdlab end" */
+    logf_("glassine-epdd-desktop back%s", p.dry ? "" : " in a dry run (rails off) until glassine-epdlab end");
+    back();
+    return 1;
+}
+
+/* ---- the client ------------------------------------------------------------------ */
+
+static int ctl_send(const char *cmd)
+{
+    int f = open(CTL, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (f < 0) { fprintf(stderr, "glassine-epdlab: %s: %s (glassine-epdd-desktop not running?)\n", CTL, strerror(errno)); return -1; }
+    ssize_t n = write(f, cmd, strlen(cmd));
+    close(f);
+    return n == (ssize_t)strlen(cmd) ? 0 : -1;
+}
+
+static int status_has(const char *what)
+{
+    FILE *f = fopen(status_path, "r");
+    if (!f) return 0;
+    char line[512];
+    int hit = 0;
+    while (fgets(line, sizeof line, f)) if (strstr(line, what)) hit = 1;
+    fclose(f);
+    return hit;
+}
+
+static void status_print(void)
+{
+    FILE *f = fopen(status_path, "r");
+    if (!f) { printf("no epdlab run (%s)\n", status_path); return; }
+    char line[512];
+    while (fgets(line, sizeof line, f)) fputs(line, stdout);
+    fclose(f);
+}
+
+static int start(const char *suite, unsigned seed, int dry)
+{
+    plan p;
+    if (plan_make(&p, suite, seed, dry)) { fprintf(stderr, "glassine-epdlab: suite: dc, dctest, static, arrival, grey, grey2, topup or heal\n"); return 2; }
+    if (access("/dev/ebc", F_OK) == 0) { fprintf(stderr, "glassine-epdlab: the stock kernel's /dev/ebc: mainline only\n"); return 1; }
+    int bat = battery_percent();
+    if (!dry && bat >= 0 && bat < MIN_BATTERY) {
+        fprintf(stderr, "glassine-epdlab: battery %d %%: charge to %d %% first\n", bat, MIN_BATTERY);
+        return 1;
+    }
+    if (bat < 0) fprintf(stderr, "glassine-epdlab: no battery charge readable: not checked\n");
+    char wbf[256];
+    int celsius = lab_env(wbf, sizeof wbf), e = load_a2(wbf, celsius);
+    if (e) { fprintf(stderr, "glassine-epdlab: waveform %s: %s\n", wbf, e == -2 ? "A2 codes not 2 white / 1 black" : "not readable"); return 1; }
+    const char *bad = NULL;
+    if (lab_compile(&p, &bad)) { fprintf(stderr, "glassine-epdlab: condition %s does not compile for this waveform\n", bad); return 1; }
+    double drive = lab_drive_s();
+    printf("suite %s, seed %u%s: %d frames: the drive takes ~%.1f min (%.0f ms a frame), ~%.1f min with the calibration; "
+           "battery %d %%\n", suite, seed, dry ? ", DRY RUN" : "", epdlab.total, drive / 60, FRAME_MS, (drive + CALIB_S) / 60, bat);
+    if (plan_write(&p)) { perror(plan_path); return 1; }
+    unlink(status_path);
+    unlink(judge_path);
+    if (ctl_send("epdlab=start\n")) return 1;
+    printf("glassine-epdd-desktop hands over (the screen INIT-flashes, then shows the labels); waiting for it\n");
+    fflush(stdout);
+    int waits = (int)((drive * 1.3 + CALIB_S + 90) * 10);
+    for (int i = 0; i < waits; i++) {
+        usleep(100000);
+        if (status_has("desktop back") || status_has("failed")) break;
+    }
+    status_print();
+    if (!status_has("T0 drive done")) { fprintf(stderr, "glassine-epdlab: the run did not finish\n"); return 1; }
+    printf("\nT0 = the drive's end (above). Look at the panel now and judge:  glassine-epdlab judge t0 LABEL...\n"
+           "(the labels that look different from the white around them, greyer or lighter; none: judge t0)\n"
+           "Then once more ~10 minutes later: glassine-epdlab judge t10 LABEL...; then key, then end.\n");
+    return 0;
+}
+
+/* the judgments: JUDGE has one line per call, "t0 A3 C5" (the last of a time wins) */
+static int judge_read(int when, int mark[NCELL], int *have)
+{
+    static const char *tn[] = { "t0", "t10" };
+    FILE *f = fopen(judge_path, "r");
+    char line[512];
+    *have = 0;
+    memset(mark, 0, sizeof(int) * NCELL);
+    if (!f) return 0;
+    while (fgets(line, sizeof line, f)) {
+        char *tok = strtok(line, " \n");
+        if (!tok || strcmp(tok, tn[when])) continue;
+        *have = 1;
+        memset(mark, 0, sizeof(int) * NCELL);
+        while ((tok = strtok(NULL, " \n"))) { int k = label_index(tok); if (k >= 0) mark[k] = 1; }
+    }
+    fclose(f);
+    return 0;
+}
+
+static void score_print(const plan *p, int when, const int mark[NCELL])
+{
+    const cond *cs = suite_of(p->suite);
+    for (const cond *c = cs; cs && c->name; c++) {
+        int m = 0, t = 0;
+        char ls[128] = "";
+        for (int i = 0; i < NCELL; i++)
+            if (!strcmp(p->cond[i], c->name)) {
+                t++;
+                if (mark[i]) { char l[3]; label(i, l); m++; strncat(ls, " ", sizeof ls - strlen(ls) - 1); strncat(ls, l, sizeof ls - strlen(ls) - 1); }
+            }
+        printf("  %-8s %-3s %d / %d%s\n", c->name, when ? "t10" : "t0", m, t, ls);
+    }
+}
+
+static int judge(int n, char **lb)
+{
+    plan p;
+    if (plan_read(&p)) { fprintf(stderr, "glassine-epdlab: no plan\n"); return 1; }
+    int when = 0;
+    if (n > 0 && (!strcmp(lb[0], "t0") || !strcmp(lb[0], "t10"))) { when = lb[0][1] == '1'; n--; lb++; }
+    int mark[NCELL] = { 0 };
+    for (int i = 0; i < n; i++) {
+        int k = label_index(lb[i]);
+        if (k < 0) { fprintf(stderr, "glassine-epdlab: %s: not a label (A1..E7)\n", lb[i]); return 2; }
+        if (!strcmp(p.cond[k], "-")) { fprintf(stderr, "glassine-epdlab: %s is an empty cell\n", lb[i]); return 2; }
+        mark[k] = 1;
+    }
+    FILE *f = fopen(judge_path, "a");
+    if (f) {
+        fprintf(f, "%s", when ? "t10" : "t0");
+        for (int i = 0; i < NCELL; i++) if (mark[i]) { char l[3]; label(i, l); fprintf(f, " %s", l); }
+        fprintf(f, "\n");
+        fclose(f);
+    }
+    printf("suite %s, seed %u: judgment %s recorded (%d labels); the key scores it\n", p.suite, p.seed, when ? "t10" : "t0", n);
+    return 0;
+}
+
+static int key(void)
+{
+    plan p;
+    if (plan_read(&p)) { fprintf(stderr, "glassine-epdlab: no plan\n"); return 1; }
+    printf("suite %s, seed %u%s (the labels on the panel name the cells)\n", p.suite, p.seed, p.dry ? ", dry" : "");
+    for (int r = 0; r < NROW; r++) {
+        for (int c = 0; c < NCOL; c++) { char l[3]; label(c * NROW + r, l); printf("  %s %-8s", l, p.cond[c * NROW + r]); }
+        putchar('\n');
+    }
+    for (int w = 0; w < 2; w++) {
+        int mark[NCELL], have;
+        judge_read(w, mark, &have);
+        if (!have) continue;
+        printf("\nmarked as different from white at %s, by condition (marked / cells):\n", w ? "t10" : "t0");
+        score_print(&p, w, mark);
+    }
+    return 0;
+}
+
+#ifndef LAB_NO_MAIN
+int main(int argc, char **argv)
+{
+    if (argc >= 3 && !strcmp(argv[1], "serve")) return serve(argv + 2);
+    if (argc >= 3 && !strcmp(argv[1], "start")) {
+        unsigned seed = argc >= 4 && strcmp(argv[3], "dry") ? (unsigned)strtoul(argv[3], NULL, 10) : (unsigned)time(NULL);
+        int dry = (argc >= 4 && !strcmp(argv[argc - 1], "dry"));
+        return start(argv[2], seed, dry);
+    }
+    if (argc >= 2 && !strcmp(argv[1], "status")) { status_print(); return 0; }
+    if (argc >= 2 && !strcmp(argv[1], "judge")) return judge(argc - 2, argv + 2);
+    if (argc >= 2 && !strcmp(argv[1], "key")) return key();
+    if (argc >= 2 && !strcmp(argv[1], "end")) {
+        if (ctl_send("dry=off\n")) return 1;
+        sleep(1);
+        return ctl_send("full\n") ? 1 : 0;
+    }
+    fprintf(stderr, "usage: glassine-epdlab start dc|static|arrival|grey|grey2|topup|heal [SEED] [dry] | status | judge [t0|t10] LABEL... | key | end\n");
+    return 2;
+}
+#endif

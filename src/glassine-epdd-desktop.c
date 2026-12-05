@@ -192,6 +192,8 @@
  * window's app
  * bench=start hand the panel to glassine-epd-bench for one synthetic test (it
  * execs back; see glassine-epd-bench.c: start it with glassine-epd-bench start)
+ * epdlab=start hand the panel to glassine-epdlab for one blind synthetic test (it
+ * execs back; start it with glassine-epdlab start SUITE, see docs/epdlab.md)
  * park=on|off after a finger lifts, move the pointer onto an invisible
  * corner window (default off; see pointer parking below)
  * pointer=on|off sway: the mouse pointer on the panel (default on; see "the
@@ -773,14 +775,14 @@ static void drive_prof_apply(void)
  * live-only setting keeps, and every reexec dropped it): each
  * key=value of a ctl line is kept (the newest per key, in order), handed to the
  * new image in GLASSINE_EPDD_LIVE and applied after its first eink.conf. Not kept:
- * what reexecs or runs once by itself (gpu= bench= src=
+ * what reexecs or runs once by itself (gpu= bench= epdlab= src=
  * gpu_hang_test=, any =check), the mixtick= test and the CSV paths. */
 #define LIVE_MAX 64
 static char live_kv[LIVE_MAX][96];
 static int live_n;
 static void live_note(const char *line)
 {
-    static const char *skip[] = { "gpu", "bench", "src", "gpu_hang_test", "drive_prof_csv", "main_prof_csv", "mixtick" };
+    static const char *skip[] = { "gpu", "bench", "epdlab", "src", "gpu_hang_test", "drive_prof_csv", "main_prof_csv", "mixtick" };
     const char *t = line;
     while (*t) {
         while (*t == ' ' || *t == '\t' || *t == '\n') t++;
@@ -5379,6 +5381,11 @@ int main(int argc, char **argv)
             const char *bench = NULL;
             if (strstr(cmd, "bench=start")) bench = eng ? "/usr/sbin/glassine-epd-bench" : NULL;
             if (strstr(cmd, "bench=start") && !bench) fprintf(stderr, "glassine-epdd-desktop: bench: the userspace engine only\n");
+            /* epdlab=start: glassine-epdlab takes this process over, the same way */
+            const char *epdlab = NULL;
+            if (strstr(cmd, "epdlab=start")) epdlab = eng ? "/usr/sbin/glassine-epdlab" : NULL;
+            if (strstr(cmd, "epdlab=start") && !epdlab) fprintf(stderr, "glassine-epdd-desktop: epdlab: the userspace engine only\n");
+            if (epdlab && !bench) { bench = epdlab; }
             if ((strstr(cmd, "reexec") || gv || bench) && eng && epd_stream_gpu_dead(eng)) {
                 fprintf(stderr, "glassine-epdd-desktop: no reexec: the GPU hung and is abandoned (until its frame finishes, else reboot)\n");
                 gv = NULL; bench = NULL;
@@ -5399,10 +5406,10 @@ int main(int argc, char **argv)
                 epd_wl_close(wl);               /* and the socket: sway's backend reconnects */
                 wl = NULL;
                 char *self = xself;             /* (self_path, probed above) */
-                if (bench) {                      /* glassine-epd-bench serve SELF ARGS...: it execs SELF ARGS... back */
+                if (bench) {                      /* glassine-epd-bench / glassine-epdlab serve SELF ARGS...: it execs SELF ARGS... back */
                     static char *la[64];
                     int n = 0;
-                    la[n++] = "glassine-epd-bench"; la[n++] = "serve"; la[n++] = self;
+                    la[n++] = epdlab ? "glassine-epdlab" : "glassine-epd-bench"; la[n++] = "serve"; la[n++] = self;
                     for (int i = 1; argv[i] && n < 63; i++) la[n++] = argv[i];
                     la[n] = NULL;
                     fprintf(stderr, "glassine-epdd-desktop: bench: handing over to %s\n", bench);

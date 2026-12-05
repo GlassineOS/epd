@@ -58,6 +58,7 @@ drift from the code. For the settings that are knobs (`src/epd-knobs.h`) see
 | `verbose` | toggles the update log (stderr) |
 | `reload` | re-reads `/etc/glassine/eink.conf` now (it is also re-read when it changes) |
 | `reexec` | the daemon executes its own binary again with the same PID; refused with a message if the GPU is abandoned or the binary doesn't pass an exec probe |
+| `epdlab=start` | hands the process over to `glassine-epdlab` (an exec, same PID) for one blind synthetic panel test; it execs the daemon back when the test is done. Written by `glassine-epdlab start`, not by hand ([epdlab run sheet](epdlab.md)). Refused with a message without the userspace engine or without `/usr/sbin/glassine-epdlab` |
 | `stats` | prints the counters since the last `stats` to the log (stderr), then resets them |
 | `mark` | logs a timestamp (milliseconds, the verbose log's clock) |
 | `sleep`, `wake` | around suspend: a banner is painted and updates stop; the banner is replaced by the screen and updates resume |

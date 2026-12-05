@@ -1,5 +1,6 @@
 # glassine-epdd: the recovery's panel daemon (CPU engine, static)
 # glassine-epd-show: shows a PGM on the panel (boot splash, static)
+# glassine-epdlab: blind synthetic panel tests (raw drive frames; the desktop daemon hands its process over)
 # glassine-epdd-desktop: the desktop session's panel daemon (GPU engine, X11 + Wayland frontends)
 CC ?= cc
 CFLAGS ?= -O2
@@ -8,12 +9,15 @@ DRM_CFLAGS = $(shell pkg-config --cflags libdrm 2>/dev/null || echo -I/usr/inclu
 PREFIX ?= /usr
 S = src
 
-all: glassine-epdd glassine-epd-show glassine-epdd-desktop
+all: glassine-epdd glassine-epd-show glassine-epdlab glassine-epdd-desktop
 
 glassine-epdd: $(S)/glassine-epdd.c $(S)/epd-engine.c $(S)/epd-drm.c $(S)/epd-adapter.h
 	$(CC) -static $(CFLAGS) $(WARN) $(DRM_CFLAGS) -o $@ $(filter %.c,$^) -lm -lpthread
 
 glassine-epd-show: $(S)/glassine-epd-show.c $(S)/epd-engine.c $(S)/epd-drm.c $(S)/epd-adapter.h
+	$(CC) -static $(CFLAGS) $(WARN) $(DRM_CFLAGS) -o $@ $(filter %.c,$^) -lm -lpthread
+
+glassine-epdlab: $(S)/glassine-epdlab.c $(S)/epd-engine.c $(S)/epd-drm.c $(S)/epd-adapter.h
 	$(CC) -static $(CFLAGS) $(WARN) $(DRM_CFLAGS) -o $@ $(filter %.c,$^) -lm -lpthread
 
 DESKTOP_SRC = $(S)/glassine-epdd-desktop.c $(S)/epd-wl.c $(S)/epd-ingest.c $(S)/epd-policy.c \
@@ -29,11 +33,13 @@ check:
 install: all
 	install -Dm755 glassine-epdd $(DESTDIR)$(PREFIX)/sbin/glassine-epdd
 	install -Dm755 glassine-epd-show $(DESTDIR)$(PREFIX)/sbin/glassine-epd-show
+	install -Dm755 glassine-epdlab $(DESTDIR)$(PREFIX)/sbin/glassine-epdlab
+	install -Dm755 $(S)/glassine-epdlab-photo.py $(DESTDIR)$(PREFIX)/bin/glassine-epdlab-photo
 	install -Dm755 glassine-epdd-desktop $(DESTDIR)$(PREFIX)/sbin/glassine-epdd-desktop
 	install -Dm644 $(S)/glassine-epd-proto.h $(DESTDIR)$(PREFIX)/include/glassine/glassine-epd-proto.h
 	install -Dm644 $(S)/glassine-epd-output-proto.h $(DESTDIR)$(PREFIX)/include/glassine/glassine-epd-output-proto.h
 
 clean:
-	rm -f glassine-epdd glassine-epd-show glassine-epdd-desktop
+	rm -f glassine-epdd glassine-epd-show glassine-epdlab glassine-epdd-desktop
 
 .PHONY: all check install clean

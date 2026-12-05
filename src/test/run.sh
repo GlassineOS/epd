@@ -134,6 +134,10 @@ c -o $B/epd-stagger-test ../epd-engine.c ../epd-stagger.c epd-stagger-test.c -lp
 $B/epd-stagger-test "$WBF" > "$V/stagger-cpu.log" && tail -1 "$V/stagger-cpu.log" || { tail -20 "$V/stagger-cpu.log"; false; }
 c -o $B/epd-line-test ../epd-engine.c ../epd-stagger.c epd-line-test.c
 $B/epd-line-test "$WBF" > "$V/line.log" && tail -1 "$V/line.log" || { tail -20 "$V/line.log"; false; }
+# the blind panel test (glassine-epdlab): raw frames == the engine's own frames, the programs (the dc suite's
+# included), the plans, judging, and a dry run on the fake DRM device; needs a GC16 with a black stretch (shake)
+c -DEPD_HOST -I/usr/include/libdrm -o $B/epdlab-test epdlab-test.c ../epd-engine.c ../epd-drm.c -lm -lpthread
+$B/epdlab-test "$V/shake.wbf" > "$V/epdlab.log" 2>&1 && tail -1 "$V/epdlab.log" || { tail -30 "$V/epdlab.log"; false; }
 # the opportunistic hammer (hammer_idle): rule off == the frozen frames (hash from the tree before it), rule on == the
 # shadow frame plus the model's pulses, the accumulator +-1 on them only, the final levels unchanged (the twin)
 c -o $B/epd-hammer-idle-test ../epd-engine.c ../epd-stagger.c epd-hammer-idle-test.c -lpthread
