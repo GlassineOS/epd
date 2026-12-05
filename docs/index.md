@@ -10,7 +10,7 @@ reference for those.
 | [Control FIFO](control-fifo.md) | what can be written to `/run/glassine-epdd-desktop.ctl`, and how a line is read |
 | [Daemon options](daemon-options.md) | the command line and the exit codes of `glassine-epdd`, `glassine-epdd-desktop` and `glassine-epd-show` |
 | [Runtime knobs](knobs.md) | where the list of knobs is, and the three ways to set one |
-| [Panel lab](lab.md) | the blind panel lab `glassine-epdlab`: the suites, the dc retention suite, and a run sheet |
+| [Panel test](epdlab.md) | the blind panel test `glassine-epdlab`: the suites, the dc retention suite, and a run sheet |
 | [Device adapter](device-adapter.md) | the keys of `/etc/glassine/epd.conf` and what a key left out does |
 
 **From source** untested on hardware

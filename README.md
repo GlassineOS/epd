@@ -21,7 +21,7 @@ track of what the panel shows.
 | `src/glassine-epdd.c` | **glassine-epdd**: the recovery's panel daemon (CPU engine, static, no GPU) |
 | `src/glassine-epdd-desktop.c` | **glassine-epdd-desktop**: the desktop session's panel daemon (GPU engine) |
 | `src/glassine-epd-show.c` | **glassine-epd-show**: shows a PGM on the panel (boot splash) |
-| `src/glassine-epdlab.c`, `src/glassine-epdlab-photo.py` | **glassine-epdlab**: the blind panel lab (raw per-cell drive programs, judged by eye or photo) and its photo measuring helper; see [`docs/lab.md`](docs/lab.md) |
+| `src/glassine-epdlab.c`, `src/glassine-epdlab-photo.py` | **glassine-epdlab**: the blind panel test (raw per-cell drive programs, judged by eye or photo) and its photo measuring helper; see [`docs/epdlab.md`](docs/epdlab.md) |
 | `src/glassine-epd-proto.h` | the frame protocol: a client (the recovery's UI) ↔ glassine-epdd |
 | `src/glassine-epd-output-proto.h` | the output protocol: the compositor's e-ink output backend ↔ glassine-epdd-desktop |
 | `src/test/` | host tests (`run.sh`) and a synthetic waveform generator |

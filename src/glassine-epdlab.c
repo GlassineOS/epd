@@ -6,10 +6,10 @@
  * pulses like the rail hammer)? And, the dc suite: does a lasting net drive imbalance
  * leave visible retention after a full GC16, and does payback remove it?
  *
- * Isolation: glassine-epdd-desktop hands its process over (ctl "lab=start": an exec,
+ * Isolation: glassine-epdd-desktop hands its process over (ctl "epdlab=start": an exec,
  * same PID, the session keeps running) and nothing of it runs during a test: no
  * compositor input, no policy, no stagger, no payback, no heal, no model, no GPU. The
- * lab opens the panel itself, INIT-flashes it white, shows a label image with a full
+ * epdlab opens the panel itself, INIT-flashes it white, shows a label image with a full
  * GC16 (every cell gets the waveform's white -> white drive: a calibrated start), waits,
  * then plays per-cell drive programs as raw frames (epd_stream_raw: 2-bit phases
  * straight onto the wire, frame-exact), and execs the daemon back in a dry run (rails
@@ -19,7 +19,7 @@
  * judge first, then decode:
  *
  *   glassine-epdlab start SUITE [SEED] [dry]   run a suite (dry: rails off, a pipeline check)
- *   glassine-epdlab status                     the lab's log (frames, late frames, timings)
+ *   glassine-epdlab status                     the epdlab's log (frames, late frames, timings)
  *   glassine-epdlab judge [t0|t10] LABEL...    the labels that look different from white
  *                                              (greyer or lighter); no label = none; scored per condition
  *   glassine-epdlab key                        the plan, and the scores per condition and judgment time
@@ -272,7 +272,7 @@ static int load_a2(const char *wbf_path, int celsius)
     gc16_ins = pay_insert_at(&gc16_w2w, 0);
     int dw = 1, db = 1;
     for (int v = 1; v < 4; v++) { if (cw[v] > cw[dw]) dw = v; if (cb[v] > cb[db]) db = v; }
-    return dw == 2 && db == 1 ? 0 : -2;         /* the phase codes this lab writes */
+    return dw == 2 && db == 1 ? 0 : -2;         /* the phase codes this epdlab writes */
 }
 
 /* ---- the dc suite ---------------------------------------------------------- */
@@ -474,26 +474,26 @@ static struct {
     epd_rect r[NCELL];
     int f, total;
     int lo, hi;                 /* the wire lines the cells span */
-} lab;
+} epdlab;
 
 static int raw_frame(void *arg, uint32_t *words, int dirty[2])
 {
     (void)arg;
     const int line0 = EPD_DATA0 / EPD_LINE, col0 = EPD_DATA0 % EPD_LINE;
     for (int i = 0; i < NCELL; i++) {
-        int ph = lab.f < lab.s[i].n ? lab.s[i].ph[lab.f] : 0;
+        int ph = epdlab.f < epdlab.s[i].n ? epdlab.s[i].ph[epdlab.f] : 0;
         if (!ph) continue;
         uint32_t v = ph == 1 ? 0x5555u : ph == 2 ? 0xAAAAu : 0xFFFFu;
-        epd_rect r = lab.r[i];
+        epd_rect r = epdlab.r[i];
         for (int y = r.y; y < r.y + r.h; y++) {
             uint32_t *w = words + (size_t)(line0 + PH - 1 - y) * EPD_LINE + col0 + r.x / 8;
             for (int k = 0; k < r.w / 8; k++) w[k] |= v;
         }
     }
     /* every frame the cells' lines whole: cleared (epd_render_begin) and copied */
-    if (lab.lo < dirty[0]) dirty[0] = lab.lo;
-    if (lab.hi > dirty[1]) dirty[1] = lab.hi;
-    return ++lab.f < lab.total;
+    if (epdlab.lo < dirty[0]) dirty[0] = epdlab.lo;
+    if (epdlab.hi > dirty[1]) dirty[1] = epdlab.hi;
+    return ++epdlab.f < epdlab.total;
 }
 
 static char **back_argv;
@@ -557,25 +557,25 @@ static int lab_env(char *wbf, size_t n)
     return epd_adapter_celsius(&ad, NULL);
 }
 
-/* the programs of a plan into lab (frames, rects); 0, or -1 with the condition in *bad */
+/* the programs of a plan into epdlab (frames, rects); 0, or -1 with the condition in *bad */
 static int lab_compile(const plan *p, const char **bad)
 {
     if (is_dc(p->suite)) dc_set_t(p->cond);
-    lab.total = 0; lab.lo = EPD_LINES; lab.hi = 0;
+    epdlab.total = 0; epdlab.lo = EPD_LINES; epdlab.hi = 0;
     for (int i = 0; i < NCELL; i++) {
-        if (compile_suite(p->suite, p->cond[i], &lab.s[i])) { *bad = p->cond[i]; return -1; }
-        lab.r[i] = cell_panel(i);
-        if (lab.s[i].n > lab.total) lab.total = lab.s[i].n;
-        int l0 = EPD_DATA0 / EPD_LINE + PH - lab.r[i].y - lab.r[i].h, l1 = EPD_DATA0 / EPD_LINE + PH - lab.r[i].y;
-        if (l0 < lab.lo) lab.lo = l0;
-        if (l1 > lab.hi) lab.hi = l1;
+        if (compile_suite(p->suite, p->cond[i], &epdlab.s[i])) { *bad = p->cond[i]; return -1; }
+        epdlab.r[i] = cell_panel(i);
+        if (epdlab.s[i].n > epdlab.total) epdlab.total = epdlab.s[i].n;
+        int l0 = EPD_DATA0 / EPD_LINE + PH - epdlab.r[i].y - epdlab.r[i].h, l1 = EPD_DATA0 / EPD_LINE + PH - epdlab.r[i].y;
+        if (l0 < epdlab.lo) epdlab.lo = l0;
+        if (l1 > epdlab.hi) epdlab.hi = l1;
     }
-    lab.total += 3;                             /* ending in frames that drive nothing */
+    epdlab.total += 3;                             /* ending in frames that drive nothing */
     return 0;
 }
 
 /* the drive's expected duration in seconds (frames at FRAME_MS) and the whole run's (+ the calibration) */
-static double lab_drive_s(void) { return lab.total * FRAME_MS / 1e3; }
+static double lab_drive_s(void) { return epdlab.total * FRAME_MS / 1e3; }
 #define CALIB_S 12.0                            /* INIT + GC16 + 3 s settle, roughly */
 
 /* the run: open the panel, calibrate, play the programs; the stream stays closed after it.
@@ -585,7 +585,7 @@ static int lab_run(const plan *p, const char *wbf, int celsius)
     const char *bad = NULL;
     if (lab_compile(p, &bad)) { logf_("failed: condition %s", bad); return -1; }
     logf_("suite %s seed %u%s: %d cells, %d frames (~%.1f min), %d C; A2 %d frames", p->suite, p->seed, p->dry ? " DRY (rails off)" : "",
-          NCELL, lab.total, lab_drive_s() / 60, celsius, a2_b2w.n);
+          NCELL, epdlab.total, lab_drive_s() / 60, celsius, a2_b2w.n);
     epd_stream_gpu = 0;
     epd_stream *s = epd_stream_open(wbf, celsius, !p->dry);
     if (!s) { logf_("failed: the panel would not open"); return -1; }
@@ -603,7 +603,7 @@ static int lab_run(const plan *p, const char *wbf, int celsius)
     epd_stats st0, st1;
     epd_stream_stats_reset(s);
     epd_stream_stats(s, &st0);
-    lab.f = 0;
+    epdlab.f = 0;
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     if (epd_stream_raw(s, raw_frame, NULL)) { logf_("failed: raw frames refused"); epd_stream_close(s); return -1; }
@@ -612,11 +612,11 @@ static int lab_run(const plan *p, const char *wbf, int celsius)
     epd_stream_stats(s, &st1);
     double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
     logf_("T0 drive done: %d of %d frames played, %llu flipped, %llu late (> 0.7 ms after the event), %llu link ups, %llu rail drops, %.0f ms (%.1f ms a frame)",
-          lab.f, lab.total, (unsigned long long)(st1.frames - st0.frames), (unsigned long long)(st1.late - st0.late),
-          (unsigned long long)(st1.links - st0.links), (unsigned long long)(st1.rail_drops - st0.rail_drops), ms, ms / (lab.f ? lab.f : 1));
+          epdlab.f, epdlab.total, (unsigned long long)(st1.frames - st0.frames), (unsigned long long)(st1.late - st0.late),
+          (unsigned long long)(st1.links - st0.links), (unsigned long long)(st1.rail_drops - st0.rail_drops), ms, ms / (epdlab.f ? epdlab.f : 1));
     unsigned long long fl = st1.frames - st0.frames, late = st1.late - st0.late;
     int rc = 0;
-    if (fl != (unsigned long long)lab.total) { logf_("INVALID RUN: %llu of %d frames reached the panel (a link drop?): discard it", fl, lab.total); rc = 1; }
+    if (fl != (unsigned long long)epdlab.total) { logf_("INVALID RUN: %llu of %d frames reached the panel (a link drop?): discard it", fl, epdlab.total); rc = 1; }
     else logf_("valid: every frame reached the panel%s", late ? "; some flipped late (a frame may have shown twice): note it" : "");
     if (!p->dry) epd_stream_save_levels(s, LEVELS);  /* (dry: the panel is unchanged, the daemon's own levels stay right) */
     epd_stream_close(s);
@@ -628,7 +628,7 @@ static int serve(char **argv)
     back_argv = argv;
     setenv("GLASSINE_EPDD_REEXEC", "1", 1);     /* the daemon takes the saved levels */
     signal(SIGALRM, on_alarm);
-    alarm(300);                                 /* a lab that hangs: the daemon comes back anyway (re-armed below to the run's length) */
+    alarm(300);                                 /* a epdlab that hangs: the daemon comes back anyway (re-armed below to the run's length) */
     unlink(status_path);
     plan p;
     if (plan_read(&p)) { logf_("failed: no plan (%s)", plan_path); back(); }
@@ -676,7 +676,7 @@ static int status_has(const char *what)
 static void status_print(void)
 {
     FILE *f = fopen(status_path, "r");
-    if (!f) { printf("no lab run (%s)\n", status_path); return; }
+    if (!f) { printf("no epdlab run (%s)\n", status_path); return; }
     char line[512];
     while (fgets(line, sizeof line, f)) fputs(line, stdout);
     fclose(f);
@@ -700,11 +700,11 @@ static int start(const char *suite, unsigned seed, int dry)
     if (lab_compile(&p, &bad)) { fprintf(stderr, "glassine-epdlab: condition %s does not compile for this waveform\n", bad); return 1; }
     double drive = lab_drive_s();
     printf("suite %s, seed %u%s: %d frames: the drive takes ~%.1f min (%.0f ms a frame), ~%.1f min with the calibration; "
-           "battery %d %%\n", suite, seed, dry ? ", DRY RUN" : "", lab.total, drive / 60, FRAME_MS, (drive + CALIB_S) / 60, bat);
+           "battery %d %%\n", suite, seed, dry ? ", DRY RUN" : "", epdlab.total, drive / 60, FRAME_MS, (drive + CALIB_S) / 60, bat);
     if (plan_write(&p)) { perror(plan_path); return 1; }
     unlink(status_path);
     unlink(judge_path);
-    if (ctl_send("lab=start\n")) return 1;
+    if (ctl_send("epdlab=start\n")) return 1;
     printf("glassine-epdd-desktop hands over (the screen INIT-flashes, then shows the labels); waiting for it\n");
     fflush(stdout);
     int waits = (int)((drive * 1.3 + CALIB_S + 90) * 10);

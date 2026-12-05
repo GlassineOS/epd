@@ -1,7 +1,7 @@
-# Panel lab (`glassine-epdlab`)
+# Panel test (`glassine-epdlab`)
 
 A blind test bench for the panel. `glassine-epdd-desktop` hands its process over on its
-control FIFO (`lab=start`: an exec, same PID, so the session keeps running). The lab
+control FIFO (`epdlab=start`: an exec, same PID, so the session keeps running). The epdlab
 opens the panel itself, flashes it white (INIT), shows a label image with a full GC16
 (every cell starts from the waveform's own white), plays one raw drive program per cell
 (2-bit phases straight onto the wire, frame by frame: no engine, no policy, no payback,
@@ -12,7 +12,7 @@ The cells (160 x 160 px, 5 columns A..E, 7 rows 1..7, labels below them) get the
 conditions shuffled by a seed. You judge by eye without knowing which is which; `key`
 decodes and scores.
 
-Mainline kernel only (the userspace engine). The lab refuses on the stock kernel's
+Mainline kernel only (the userspace engine). The epdlab refuses on the stock kernel's
 `/dev/ebc`, and refuses to start below 40 % battery (a dry run skips this).
 
 ## Commands
@@ -46,7 +46,7 @@ frame.
 
 The other 13 cells are empty (no label). After the imbalance every cell gets the same
 full GC16 white to white at the same frame (the payback cells' is n frames longer, the
-imbalance cells' ends first). The lab then hands back.
+imbalance cells' ends first). The epdlab then hands back.
 
 Deviations from the plain wish, on purpose:
 
@@ -54,12 +54,39 @@ Deviations from the plain wish, on purpose:
   pulses at 1:7 would take half an hour. 1:1 keeps them isolated single pulses and
   the run at about 12 minutes. `DC_GAP` in the source changes it.
 - The payback is not capped at the engine's per-refresh cap (`dc_pay_full`, 48
-  frames): the lab tests the principle with the whole n.
+  frames): the epdlab tests the principle with the whole n.
 - The black-ward symmetry cells (`Bn`) are not in the suite.
 
 Expected duration (printed by `start`): 60 031 frames at about 11.8 ms, so about 11.8
 minutes of drive plus about 12 s of calibration, so about 12 minutes until T0. Then
 about 10 minutes of waiting for the second judgment.
+
+### Results
+
+One run (seed 7), judged by eye once, about ten minutes after the drive (no look at the
+drive's end). Grades: perfect, off-white (not grey yet), light grey, nearly black.
+
+| Condition | Cells | Grade |
+|---|---|---|
+| `C` | 4 | 3 perfect, 1 off-white |
+| `D1000` | 3 | off-white |
+| `D1000P` | 3 | light grey |
+| `D5000`, `D5000P` | 3 + 3 | light grey |
+| `D20000` | 3 | nearly black |
+| `D20000P` | 3 | light grey |
+
+- The imbalance is real on the panel: a lasting white-ward drive on a white pixel
+  leaves retention that one balanced GC16 white to white does not remove, growing with
+  n. It shows toward the opposite rail (darker), not as a whiter white.
+- It is not lasting: one more ordinary full refresh (`glassine-epdlab end`) left no
+  visible trace of any cell, the nearly black ones included.
+- Payback as one block of black frames inside the GC16 helps only at the largest
+  imbalance (nearly black to light grey), changes nothing visible at 5000, and makes
+  1000 worse (light grey instead of off-white): a long black hold followed by the
+  waveform's normal white stretch leaves grey of its own. Payback should come in small
+  parts, often, not as one block.
+- Limits: the pulses are 1:1 (far denser than the hammer's), n is far above the
+  engine's payback caps, one seed, one late look; one control cell looked off-white.
 
 ## Run sheet
 
@@ -98,7 +125,7 @@ For a photo measurement copy `/run/glassine-epdlab.plan` off the device and run
 
 ## If something goes wrong
 
-- The lab hands the panel back by itself when the drive is over, or when it fails to
+- The epdlab hands the panel back by itself when the drive is over, or when it fails to
   start (the log says `failed:` and why), or when its alarm fires (1.3 times the
   expected drive plus two minutes).
 - To stop early: `kill -ALRM $(pidof glassine-epdlab)` execs the daemon back at once

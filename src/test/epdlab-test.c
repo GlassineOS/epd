@@ -5,8 +5,8 @@
  * suite's: frame counts, isolated pulses, the payback frames only inside the GC16's
  * black stretch, final levels white), the blind plans, and a dry pipeline run on the
  * fake DRM device (the programs reach the wire, frame by frame, cell by cell).
- *   cc -O2 -Wall -Wextra -DEPD_HOST -I/usr/include/libdrm -o lab epd-lab-test.c ../epd-engine.c ../epd-drm.c -lm -lpthread
- *   ./lab WAVEFORM.wbf   (a waveform whose GC16 white -> white has a black stretch:
+ *   cc -O2 -Wall -Wextra -DEPD_HOST -I/usr/include/libdrm -o epdlab epdlab-test.c ../epd-engine.c ../epd-drm.c -lm -lpthread
+ *   ./epdlab WAVEFORM.wbf   (a waveform whose GC16 white -> white has a black stretch:
  *                         gen-test-wbf.py OUT shake) */
 #define LAB_NO_MAIN
 #include "../glassine-epdlab.c"
@@ -80,18 +80,18 @@ static void dc_tests(void)
     lab_compile(&p, &(const char *){ NULL });
     int cells = 0;
     for (int i = 0; i < NCELL; i++) {
-        if (!strcmp(p.cond[i], "-")) { if (lab.s[i].n) FAIL("empty cell %d has a program", i); continue; }
+        if (!strcmp(p.cond[i], "-")) { if (epdlab.s[i].n) FAIL("empty cell %d has a program", i); continue; }
         cells++;
         int n = 0, pay = 0;
         dc_parse(p.cond[i], &n, &pay);
-        if (lab.s[i].n != dc_t + gc16_w2w.n + (pay ? n : 0)) FAIL("cell %d (%s): %d frames", i, p.cond[i], lab.s[i].n);
+        if (epdlab.s[i].n != dc_t + gc16_w2w.n + (pay ? n : 0)) FAIL("cell %d (%s): %d frames", i, p.cond[i], epdlab.s[i].n);
     }
     if (cells != 22) FAIL("dc: %d cells with a program, want 22", cells);
     int maxn = 0;
-    for (int i = 0; i < NCELL; i++) if (lab.s[i].n > maxn) maxn = lab.s[i].n;
-    if (lab.total != maxn + 3) FAIL("dc: total %d (longest program %d)", lab.total, maxn);
+    for (int i = 0; i < NCELL; i++) if (epdlab.s[i].n > maxn) maxn = epdlab.s[i].n;
+    if (epdlab.total != maxn + 3) FAIL("dc: total %d (longest program %d)", epdlab.total, maxn);
     printf("dc: %d frames (%.1f min at %.1f ms): T %d, GC16 %d (payback inserted at %d), longest program %d; programs ok\n",
-           lab.total, lab_drive_s() / 60, FRAME_MS, dc_t, gc16_w2w.n, gc16_ins, maxn);
+           epdlab.total, lab_drive_s() / 60, FRAME_MS, dc_t, gc16_w2w.n, gc16_ins, maxn);
 }
 
 /* the pipeline: a dctest run on the fake DRM device (-DEPD_HOST, 85 Hz timer), dry; every flipped
@@ -106,7 +106,7 @@ static void on_flip(uint32_t fb, const uint32_t *w, int lines)
     if (j >= FMAX) return;
     const int line0 = EPD_DATA0 / EPD_LINE, col0 = EPD_DATA0 % EPD_LINE;
     for (int i = 0; i < NCELL; i++) {
-        epd_rect r = lab.r[i];
+        epd_rect r = epdlab.r[i];
         int sig = -1;
         for (int y = r.y; y < r.y + r.h; y += 17) {
             const uint32_t *q = w + (size_t)(line0 + PH - 1 - y) * EPD_LINE + col0 + r.x / 8;
@@ -139,17 +139,17 @@ static void pipeline(void)
     int rc = lab_run(&p, wbf_path, 24);
     if (rc) FAIL("pipeline: lab_run %d", rc);
     int n = __atomic_load_n(&nflip, __ATOMIC_ACQUIRE), at = -1;
-    for (int o = 0; o + lab.total <= n && at < 0; o++) {
+    for (int o = 0; o + epdlab.total <= n && at < 0; o++) {
         int ok = 1;
-        for (int j = 0; j < lab.total && ok; j++)
+        for (int j = 0; j < epdlab.total && ok; j++)
             for (int i = 0; i < NCELL; i++) {
-                int want = j < lab.s[i].n ? lab.s[i].ph[j] : 0;
+                int want = j < epdlab.s[i].n ? epdlab.s[i].ph[j] : 0;
                 if (fsig[o + j][i] != want) { ok = 0; break; }
             }
         if (ok) at = o;
     }
-    if (at < 0) FAIL("pipeline: the %d programs' frames are not in the %d flipped frames", lab.total, n);
-    else printf("pipeline (dry, fake DRM): %d flipped frames; the %d program frames of %d cells found at flip %d\n", n, lab.total, NCELL, at);
+    if (at < 0) FAIL("pipeline: the %d programs' frames are not in the %d flipped frames", epdlab.total, n);
+    else printf("pipeline (dry, fake DRM): %d flipped frames; the %d program frames of %d cells found at flip %d\n", n, epdlab.total, NCELL, at);
     FILE *f = fopen(tmp, "r");
     char line[512];
     int valid = 0;
@@ -229,7 +229,7 @@ int main(int argc, char **argv)
     printf("layout: %d cells of %d px, labels %ld px, none within 20 px of a cell\n", NCELL, CELL, black);
 
     /* 2: raw frames == the engine's own frames: an A2 white -> black over one
-     * cell (the engine) vs that cell's program = the A2's phases (the lab) */
+     * cell (the engine) vs that cell's program = the A2's phases (the epdlab) */
     size_t n;
     FILE *f = fopen(argv[1], "rb");
     static uint8_t wbf[4 << 20];
@@ -243,12 +243,12 @@ int main(int argc, char **argv)
     int ci = 17;                                /* a middle cell */
     epd_rect r = cell_panel(ci);
     epd_submit(&E, r, EPD_A2, 0);              /* (all black) */
-    memset(&lab, 0, sizeof lab);
-    lab.s[ci] = a2_w2b;
-    lab.r[ci] = r;
-    lab.total = a2_w2b.n + 3;
-    lab.lo = EPD_LINES; lab.hi = 0;
-    lab.lo = EPD_DATA0 / EPD_LINE + PH - r.y - r.h; lab.hi = EPD_DATA0 / EPD_LINE + PH - r.y;
+    memset(&epdlab, 0, sizeof epdlab);
+    epdlab.s[ci] = a2_w2b;
+    epdlab.r[ci] = r;
+    epdlab.total = a2_w2b.n + 3;
+    epdlab.lo = EPD_LINES; epdlab.hi = 0;
+    epdlab.lo = EPD_DATA0 / EPD_LINE + PH - r.y - r.h; epdlab.hi = EPD_DATA0 / EPD_LINE + PH - r.y;
     memcpy(wa, E.tpl, sizeof wa);
     memcpy(wb, E.tpl, sizeof wb);
     int dirty[2] = { 0, 0 }, ed[2] = { 0, 0 }, frames = 0, driven = 0, more = 1;
@@ -258,7 +258,7 @@ int main(int argc, char **argv)
         if (busy) { epd_render(&E, wb, ed); epd_advance(&E, NULL, NULL); }
         else for (int l = ed[0]; l < ed[1]; l++) for (int k = 0; k < EPD_LINE; k++) wb[(size_t)l * EPD_LINE + k] &= ~0xFFFFu;
         epd_render_begin(&E, wa, dirty);        /* (as the stream: the last raw frame's lines cleared) */
-        dirty[0] = lab.lo; dirty[1] = lab.hi;   /* (epd_render_begin found no runs once E finished) */
+        dirty[0] = epdlab.lo; dirty[1] = epdlab.hi;   /* (epd_render_begin found no runs once E finished) */
         more = more && raw_frame(NULL, wa, dirty);
         for (size_t k = 0; k < EPD_WORDS; k++) {
             if ((wa[k] ^ wb[k]) & 0xFFFFu) diff++;
@@ -391,6 +391,6 @@ int main(int argc, char **argv)
     printf("plans: ok\n");
     judge_tests();
     pipeline();
-    printf(bad ? "epd-lab: FAILED\n" : "epd-lab: ok\n");
+    printf(bad ? "epdlab: FAILED\n" : "epdlab: ok\n");
     return bad != 0;
 }
