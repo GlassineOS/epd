@@ -335,5 +335,10 @@ r=0; RESID_STRICT=1 $B/epd-resid-test "$WBF" > "$V/resid.log" 2>&1 || r=$?
 if [ $r = 77 ]; then echo "epd-resid: skipped ($(sed -n 's/^skip: //p' "$V/resid.log" | head -1))"
 elif [ $r = 0 ]; then grep '^epd-resid' "$V/resid.log" | cut -c1-110
 else grep '^epd-resid' "$V/resid.log" | tail -30; echo "epd-resid: FAIL"; false; fi
+# the same on the plain CPU engine (no lanes; needs no GPU): the policy's cleanup flash over windows
+# whose last steps still drive must not leave their pixels stale (the flash's leftovers stay owed)
+RESID_NOGPU=1 RESID_FORCE=1 RESID_STRICT=1 $B/epd-resid-test "$WBF" > "$V/resid-cpu.log" 2>&1 ||
+    { grep '^epd-resid' "$V/resid-cpu.log" | tail -30; echo "epd-resid (CPU engine): FAIL"; false; }
+grep '^epd-resid' "$V/resid-cpu.log" | tail -1 | cut -c1-110
 c -o $B/epd-ingest-test ../epd-ingest.c epd-ingest-test.c -lEGL -lgbm -lm
 $B/epd-ingest-test || [ $? = 77 ]

@@ -202,6 +202,9 @@ typedef struct {
      * one waits */
     epd_rect owed[EPD_OWED_Q], strip[EPD_OWED_Q];   /* (strip: the rects of claims cut at their edges, lines_busy) */
     int nowed, nstrip;
+    epd_rect fowed[EPD_OWED_Q];             /* flash boxes with stale pixels still in flight (no lanes), flashed again once idle */
+    int nfowed;
+    uint64_t flash_owed_boxes;
     uint64_t owed_boxes, owed_px;           /* (stats: boxes queued, pixels in them found unfit and owed) */
     /* banded claims and the job (epd_set_band_ops, epd_set_overlap) */
     const struct epd_band_ops *bops;
