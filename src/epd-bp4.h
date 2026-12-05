@@ -112,10 +112,13 @@ typedef struct {
     uint32_t *st, *park, *arm, *ev, *tog;       /* (ST and the lanes': not in bp4_planes) */
     uint32_t *dm;                               /* DM: driven in this run (any decided frame; the opportunistic hammer's pixels) */
     uint32_t *kc[3];                            /* (kidle: the full cycles since the last idle, ctl 3's K / 2) */
+    uint32_t *dch[8];                           /* DC bits 8..15 (dc_wide; unused, 0, in the 8-bit record) */
+    uint32_t *sat[3];                           /* SAT: opportunistic pulses since the last arrival (hammer_sat) */
+    uint32_t *pw[2], *pwd;                      /* PW: payback frames owed (own counter, dc_pay_sep / dc_pay_rest); PWD: the rail (white = 1) they were assigned for */
     int kidle;                                  /* 1: ctl 3's per-pixel K idle (kc); 0: the shared idle mask (the plain gates) */
 } bp4_state;
 #define BP4_NPL 25                              /* the controller's planes (bp4_planes) */
-#define BP4_NALL 34
+#define BP4_NALL 48
 static inline void bp4_planes(const bp4_state *s, uint32_t **pl)
 {
     uint32_t *all[BP4_NPL] = { s->lw, s->p, s->tb, s->pd, s->rv, s->h8, s->op[0], s->op[1], s->op[2], s->op[3], s->ow[0], s->ow[1],
@@ -126,7 +129,9 @@ static inline uint32_t **bp4_slot(bp4_state *s, int i)
 {
     uint32_t **all[BP4_NALL] = { &s->lw, &s->p, &s->tb, &s->pd, &s->rv, &s->h8, &s->op[0], &s->op[1], &s->op[2], &s->op[3], &s->ow[0], &s->ow[1],
                                  &s->ac[0], &s->ac[1], &s->ac[2], &s->ac[3], &s->ac[4], &s->dc[0], &s->dc[1], &s->dc[2], &s->dc[3], &s->dc[4], &s->dc[5], &s->dc[6], &s->dc[7],
-                                 &s->st, &s->park, &s->arm, &s->ev, &s->tog, &s->kc[0], &s->kc[1], &s->kc[2], &s->dm };
+                                 &s->st, &s->park, &s->arm, &s->ev, &s->tog, &s->kc[0], &s->kc[1], &s->kc[2], &s->dm,
+                                 &s->dch[0], &s->dch[1], &s->dch[2], &s->dch[3], &s->dch[4], &s->dch[5], &s->dch[6], &s->dch[7],
+                                 &s->sat[0], &s->sat[1], &s->sat[2], &s->pw[0], &s->pw[1], &s->pwd };
     return all[i];
 }
 static inline int bp4_alloc(bp4_state *s)
@@ -168,59 +173,117 @@ static inline uint32_t bp4_neg(bp4_v a, int n) { return a.v[n - 1]; }
 static inline uint32_t bp4_lt(bp4_v a, bp4_v b, int n) { return bp4_neg(bp4_sub(a, b, n), n); }   /* (signed; no overflow at the widths used) */
 static inline uint32_t bp4_eqc(const bp4_v *a, int c, int n) { uint32_t e = ~0u; for (int i = 0; i < n; i++) e &= (c >> i) & 1 ? a->v[i] : ~a->v[i]; return e; }
 
-/* the cycle's visit of one word: the accumulator folds into dc (8 bits,
- * saturating at +-127), and an arrival that has reached its rail gets its
- * payback. Needs pcap <= 3 (bp3_par_ok) and so hc <= 3, paid <= hc. */
-static inline void bp4_visit_word(bp4_state *s, const epd_stag_par *p, size_t o)
+/* knobs of ctl 4 as the planes see them */
+static inline int bp4_nb(const epd_stag_par *p) { return p->dcwide ? 16 : 8; }               /* DC bits */
+static inline int bp4_prest(const epd_stag_par *p) { return p->payrest < 0 ? 0 : p->payrest > 3 ? 3 : p->payrest; }
+static inline int bp4_hsat(const epd_stag_par *p) { return p->hsat < 0 ? 0 : p->hsat > 7 ? 7 : p->hsat; }
+/* the PW / PWD / SAT planes in play (any of the three knobs on) */
+static inline int bp4_px(const epd_stag_par *p) { return p->paysep || bp4_prest(p) || bp4_hsat(p); }
+/* the record's limit at arm and evict */
+static inline int bp4_dclim(const epd_stag_par *p) { return p->dcwide ? EPD_STAG_DCWIDE : 127; }
+
+/* d (nb planes, two's complement) += sext(a[5]), saturating at +-(2^(nb-1) - 1): an overflow keeps
+ * the operands' sign, the most negative value becomes -(2^(nb-1) - 1) */
+static inline __attribute__((always_inline)) void bp4_dcadd(uint32_t *d, const uint32_t *a, const int nb)
 {
-    const int hc = p->htop < p->pcap ? p->htop : p->pcap;
+    const int tp = nb - 1;
+    uint32_t c = 0, sm[16], nz = 0;
+    for (int i = 0; i < nb; i++) {
+        uint32_t bb = a[i < 5 ? i : 4], x = d[i] ^ bb;
+        sm[i] = x ^ c;
+        c = (d[i] & bb) | (x & c);
+    }
+    uint32_t ovf = ~(d[tp] ^ a[4]) & (sm[tp] ^ d[tp]);
+    for (int i = 0; i < tp; i++) nz |= sm[i];
+    uint32_t mmin = sm[tp] & ~nz & ~ovf;
+    uint32_t neg = d[tp];                       /* (an overflow keeps the operands' sign) */
+    d[0] = sm[0] | ovf | mmin;
+    for (int i = 1; i < tp; i++) d[i] = (sm[i] & ~ovf) | (~neg & ovf);
+    d[tp] = (sm[tp] & ~ovf) | (neg & ovf);
+}
+
+/* SAT >= M (a constant 1..7), bit-sliced */
+static inline uint32_t bp4_sat_ge(const bp4_state *s, size_t o, int M)
+{
+    uint32_t br = 0;                            /* borrow of sat - M: lt */
+    for (int i = 0; i < 3; i++) { uint32_t a_ = s->sat[i][o], b_ = (M >> i) & 1 ? ~0u : 0; br = (~a_ & b_) | (~(a_ ^ b_) & br); }
+    return ~br;
+}
+
+/* the cycle's visit of one word: the accumulator folds into dc (8 bits saturating at +-127, or 16 at
+ * +-32767: dc_wide), an arrival that has reached its rail gets its payback (into OW, shared with the
+ * hammer; with dc_pay_sep into PW), and (dc_pay_rest) a pixel resting at its rail whose rail pays its
+ * debt is owed payrest frames. Needs pcap <= 3 (bp3_par_ok) and so hc <= 3, paid <= hc. */
+static inline __attribute__((always_inline)) void bp4_visit_nb(bp4_state *s, const epd_stag_par *p, size_t o, const int nb)
+{
+    const int hc = p->htop < p->pcap ? p->htop : p->pcap, tp = nb - 1, prest = bp4_prest(p), sep = p->paysep != 0;
     uint32_t a[5], anz = 0;
     for (int i = 0; i < 5; i++) anz |= a[i] = s->ac[i][o];
     uint32_t pd = s->pd[o];
-    if (!anz && !pd) return;                    /* (nothing to fold, nothing waits) */
-    uint32_t d[8];
-    for (int i = 0; i < 8; i++) d[i] = s->dc[i][o];
-    if (anz) {                                  /* d += sext(acc); an overflow or -128 saturates */
-        uint32_t c = 0, sm[8];
-        for (int i = 0; i < 8; i++) {
-            uint32_t bb = a[i < 5 ? i : 4], x = d[i] ^ bb;
-            sm[i] = x ^ c;
-            c = (d[i] & bb) | (x & c);
-        }
-        uint32_t ovf = ~(d[7] ^ a[4]) & (sm[7] ^ d[7]);
-        uint32_t m128 = sm[7] & ~(sm[0] | sm[1] | sm[2] | sm[3] | sm[4] | sm[5] | sm[6]) & ~ovf;
-        uint32_t neg = d[7];                    /* (an overflow keeps the operands' sign) */
-        d[0] = sm[0] | ovf | m128;
-        for (int i = 1; i < 7; i++) d[i] = (sm[i] & ~ovf) | (~neg & ovf);
-        d[7] = (sm[7] & ~ovf) | (neg & ovf);
-        for (int i = 0; i < 8; i++) s->dc[i][o] = d[i];
+    if (!anz && !pd && !prest) return;          /* (nothing to fold, nothing waits, nothing to pay at rest) */
+    uint32_t d[16];
+    for (int i = 0; i < nb; i++) d[i] = i < 8 ? s->dc[i][o] : s->dch[i - 8][o];
+    if (anz) {
+        bp4_dcadd(d, a, nb);
+        for (int i = 0; i < nb; i++) { if (i < 8) s->dc[i][o] = d[i]; else s->dch[i - 8][o] = d[i]; }
         for (int i = 0; i < 5; i++) s->ac[i][o] = 0;
     }
-    uint32_t go = pd & ~(s->op[0][o] | s->op[1][o] | s->op[2][o] | s->op[3][o]);   /* (at its rail: q == 0) */
-    if (!go) return;
+    uint32_t qz = ~(s->op[0][o] | s->op[1][o] | s->op[2][o] | s->op[3][o]);
+    uint32_t go = pd & qz;                      /* (at its rail: q == 0) */
+    if (!go && !prest) return;
     /* owe = lw ? -d : d, only as far as clamp(owe + paid, 0, pcap) needs it:
      * >= 3, <= -3, or its exact value in -2..2 (d's low 3 bits) */
     uint32_t lw = s->lw[o];
-    uint32_t ge3 = ~d[7] & (d[6] | d[5] | d[4] | d[3] | d[2] | (d[1] & d[0]));
-    uint32_t le3 = d[7] & ~(d[6] & d[5] & d[4] & d[3] & d[2] & d[1]);
+    uint32_t hi = 0, lo = ~0u;
+    for (int i = 2; i < tp; i++) hi |= d[i];
+    for (int i = 1; i < tp; i++) lo &= d[i];
+    uint32_t ge3 = ~d[tp] & (hi | (d[1] & d[0]));
+    uint32_t le3 = d[tp] & ~lo;
     uint32_t big = (lw & le3) | (~lw & ge3), small = (lw & ge3) | (~lw & le3);
-    uint32_t n0 = d[0], n1 = d[1] ^ d[0], n2 = d[2] ^ (d[1] | d[0]);    /* (-d, 3 bits: ~d + 1) */
-    uint32_t x0 = (lw & n0) | (~lw & d[0]), x1 = (lw & n1) | (~lw & d[1]), x2 = (lw & n2) | (~lw & d[2]);
-    x0 = (x0 & ~big & ~small) | big | small;    /* 3 = 011, -3 = 101 */
-    x1 = (x1 & ~big & ~small) | big;
-    x2 = (x2 & ~big & ~small) | small;
     uint32_t h8 = s->h8[o], w0 = s->ow[0][o], w1 = s->ow[1][o];
-    bp4_v t = { { x0, x1, x2, x2 } }, paid, z = bp4_c(0, 4), pc = bp4_c(p->pcap, 4), hcv = bp4_c(hc, 4);
-    {   bp4_v ow = { { w0, w1, 0, 0 } };
-        paid = bp4_sel(h8, bp4_sub(hcv, ow, 4), z, 4); }
-    t = bp4_add(t, paid, 4);                    /* (-3..6: fits 4 bits signed) */
-    bp4_v bv = bp4_sel(bp4_neg(t, 4) | ~bp4_nz(t, 4), z, bp4_sel(bp4_lt(t, pc, 4), t, pc, 4), 4);
-    if (p->htop > 0) bv = bp4_sel(s->rv[o] & bp4_lt(bv, hcv, 4), hcv, bv, 4);
-    bv = bp4_sub(bv, paid, 4);
-    bv = bp4_sel(bp4_neg(bv, 4), z, bv, 4);
-    s->ow[0][o] = (bv.v[0] & go) | (w0 & ~go);
-    s->ow[1][o] = (bv.v[1] & go) | (w1 & ~go);
-    s->pd[o] &= ~go; s->rv[o] &= ~go; s->h8[o] &= ~go;
+    if (go) {
+        uint32_t n0 = d[0], n1 = d[1] ^ d[0], n2 = d[2] ^ (d[1] | d[0]);    /* (-d, 3 bits: ~d + 1) */
+        uint32_t x0 = (lw & n0) | (~lw & d[0]), x1 = (lw & n1) | (~lw & d[1]), x2 = (lw & n2) | (~lw & d[2]);
+        x0 = (x0 & ~big & ~small) | big | small;    /* 3 = 011, -3 = 101 */
+        x1 = (x1 & ~big & ~small) | big;
+        x2 = (x2 & ~big & ~small) | small;
+        bp4_v t = { { x0, x1, x2, x2 } }, paid, z = bp4_c(0, 4), pc = bp4_c(p->pcap, 4), hcv = bp4_c(hc, 4);
+        {   bp4_v ow = { { w0, w1, 0, 0 } };
+            paid = bp4_sel(h8, bp4_sub(hcv, ow, 4), z, 4); }
+        t = bp4_add(t, paid, 4);                    /* (-3..6: fits 4 bits signed) */
+        bp4_v bv = bp4_sel(bp4_neg(t, 4) | ~bp4_nz(t, 4), z, bp4_sel(bp4_lt(t, pc, 4), t, pc, 4), 4);
+        if (p->htop > 0) bv = bp4_sel(s->rv[o] & bp4_lt(bv, hcv, 4), hcv, bv, 4);
+        bv = bp4_sub(bv, paid, 4);
+        bv = bp4_sel(bp4_neg(bv, 4), z, bv, 4);
+        if (!sep) {
+            s->ow[0][o] = (bv.v[0] & go) | (w0 & ~go);
+            s->ow[1][o] = (bv.v[1] & go) | (w1 & ~go);
+        } else {                                /* the hammer's frames stay in OW; PW = the rest of the budget (>= 0), at least what it already owes on this rail */
+            bp4_v ow = { { w0, w1, 0, 0 } }, r = bp4_sub(bv, ow, 4);
+            r = bp4_sel(bp4_neg(r, 4), z, r, 4);
+            uint32_t keep = ~(lw ^ s->pwd[o]);
+            bp4_v old = { { s->pw[0][o], s->pw[1][o], 0, 0 } };
+            r = bp4_sel(keep & bp4_lt(r, old, 4), old, r, 4);
+            s->pw[0][o] = (r.v[0] & go) | (s->pw[0][o] & ~go);
+            s->pw[1][o] = (r.v[1] & go) | (s->pw[1][o] & ~go);
+            s->pwd[o] = (lw & go) | (s->pwd[o] & ~go);
+        }
+        s->pd[o] &= ~go; s->rv[o] &= ~go; s->h8[o] &= ~go;
+    }
+    if (prest) {                                /* a pixel resting at its rail (nothing owed, nothing waiting) whose rail pays a debt >= 3 */
+        uint32_t owed = s->ow[0][o] | s->ow[1][o] | s->pw[0][o] | s->pw[1][o];
+        uint32_t m = qz & ~owed & ~s->pd[o] & ~go & big;
+        if (m) {
+            if (prest & 1) s->pw[0][o] |= m;
+            if (prest & 2) s->pw[1][o] |= m;
+            s->pwd[o] = (lw & m) | (s->pwd[o] & ~m);
+        }
+    }
+}
+
+static inline void bp4_visit_word(bp4_state *s, const epd_stag_par *p, size_t o)
+{
+    if (p->dcwide) bp4_visit_nb(s, p, o, 16); else bp4_visit_nb(s, p, o, 8);
 }
 
 /* one word's decisions on its group frame (M0: the lanes deciding, MI: the
@@ -245,6 +308,13 @@ static inline void bp4_pulse_ac(bp4_state *s, size_t o, uint32_t pulse, uint32_t
     }
 }
 
+/* SAT += 1 on the pulsed pixels (a pixel pulses only below hammer_sat <= 7: no overflow) */
+static inline void bp4_pulse_sat(bp4_state *s, size_t o, uint32_t pulse)
+{
+    uint32_t c = pulse;
+    for (int i = 0; i < 3; i++) { uint32_t a_ = s->sat[i][o]; s->sat[i][o] = a_ ^ c; c = a_ & c; }
+}
+
 static inline uint32_t bp4_word(bp4_state *s, const epd_stag_par *p, size_t o, uint32_t M0, uint32_t MI, uint32_t idle, uint32_t hp)
 {
     const int R = p->R, hc = p->htop < p->pcap ? p->htop : p->pcap;
@@ -252,11 +322,23 @@ static inline uint32_t bp4_word(bp4_state *s, const epd_stag_par *p, size_t o, u
     uint32_t drv = MI & P;
     uint32_t q0 = s->op[0][o], q1 = s->op[1][o], q2 = s->op[2][o], q3 = s->op[3][o], b0 = s->ow[0][o], b1 = s->ow[1][o];
     uint32_t arrive = M0 & (lw ^ tb), qnz = q0 | q1 | q2 | q3;
-    uint32_t pulse = hp ? M0 & hp & s->dm[o] & ~((lw ^ tb) | b0 | b1 | qnz | s->pd[o]) : 0;
-    if (M0 && !(M0 & ((lw ^ tb) | b0 | b1 | qnz))) {   /* (light: nothing to do) */
+    /* the separate payback counter (dc_pay_sep, dc_pay_rest): payable when no arrival waits and the rail is the one it was assigned for */
+    const int px = bp4_px(p), hsat = bp4_hsat(p);
+    uint32_t pw0 = 0, pw1 = 0, pwa = 0;         /* (PW as owed now: payable; pwa: any PW, payable or not) */
+    if (px) {
+        pwa = s->pw[0][o] | s->pw[1][o];
+        uint32_t ok = ~(s->pd[o] | arrive) & ~(lw ^ s->pwd[o]);
+        pw0 = s->pw[0][o] & ok; pw1 = s->pw[1][o] & ok;
+    }
+    uint32_t pulse = 0;
+    if (hp) {
+        pulse = M0 & hp & s->dm[o] & ~((lw ^ tb) | b0 | b1 | qnz | s->pd[o] | pwa);
+        if (hsat) pulse &= ~bp4_sat_ge(s, o, hsat);
+    }
+    if (M0 && !(M0 & ((lw ^ tb) | b0 | b1 | qnz | pw0 | pw1))) {   /* (light: nothing to do) */
         s->p[o] = P & ~M0;
         if (s->kidle && !p->sidle) for (int i = 0; i < 3; i++) s->kc[i][o] &= ~M0;
-        if (pulse) bp4_pulse_ac(s, o, pulse, lw);
+        if (pulse) { bp4_pulse_ac(s, o, pulse, lw); if (hsat) bp4_pulse_sat(s, o, pulse); }
         return drv | pulse;
     }
     if (!M0) return drv;
@@ -271,9 +353,9 @@ static inline uint32_t bp4_word(bp4_state *s, const epd_stag_par *p, size_t o, u
     uint32_t h8 = p->htop > 0 ? arrive & qnz : 0;          /* a reversal: it had not reached its rail */
     uint32_t c0 = (hc & 1) ? h8 : 0, c1 = (hc & 2) ? h8 : 0;
     b0 = (c0 & arrive) | (b0 & ~arrive); b1 = (c1 & arrive) | (b1 & ~arrive);
-    uint32_t bnz = b0 | b1;
+    uint32_t bnz = b0 | b1 | pw0 | pw1;
     uint32_t act = M0 & (arrive | n1 | bnz);
-    uint32_t ge1 = n1 | bnz, ge2 = n2 | b1 | (n1 & bnz);
+    uint32_t ge1 = n1 | bnz, ge2 = n2 | b1 | pw1 | (b0 & pw0) | (n1 & bnz);
     if (s->kidle && !p->sidle) {                             /* ctl 3's K (epd-stagger.c px): a full cycle idles when 2 kc + 2 > K, kc >= K / 2 */
         unsigned T = (unsigned)p->K / 2;
         uint32_t br = 0;
@@ -289,7 +371,11 @@ static inline uint32_t bp4_word(bp4_state *s, const epd_stag_par *p, size_t o, u
 #endif
     /* pay = max(nn - need, 0): need 0 pays nn, need 1 pays 1 of a 2 */
     uint32_t p1 = (~n1 & nn1) | (n1 & ~n2 & nn2), p2 = ~n1 & nn2;
-    uint32_t r0 = b0 ^ p1, bw = ~b0 & p1, r1 = b1 ^ p2 ^ bw;
+    /* the hammer's frames (OW) are paid first, the payback's (PW) the rest */
+    uint32_t hz = b0 | b1, pz = p2 & b0 & ~b1;
+    uint32_t d1h = (p1 & hz) | pz, d2h = p2 & b1, d1w = (p1 & ~hz) | pz, d2w = p2 & ~hz;
+    uint32_t r0 = b0 ^ d1h, bw = ~b0 & d1h, r1 = b1 ^ d2h ^ bw;
+    uint32_t t0 = pw0 ^ d1w, tw = ~pw0 & d1w, t1 = pw1 ^ d2w ^ tw;     /* (PW - paid, on the payable ones) */
     /* q' = max(need - nn, 0) */
     uint32_t qn[4], bo = 0, sb[4] = { nn1, nn2, 0, 0 };
     for (int i = 0; i < 4; i++) {
@@ -309,11 +395,17 @@ static inline uint32_t bp4_word(bp4_state *s, const epd_stag_par *p, size_t o, u
     for (int i = 0; i < 4; i++) s->op[i][o] = (qn[i] & act) | (qv[i] & ~act);
     s->ow[0][o] = (r0 & act) | (s->ow[0][o] & ~act);
     s->ow[1][o] = (r1 & act) | (s->ow[1][o] & ~act);
+    if (px) {
+        uint32_t pa = act & (pw0 | pw1);
+        s->pw[0][o] = (t0 & pa) | (s->pw[0][o] & ~pa);
+        s->pw[1][o] = (t1 & pa) | (s->pw[1][o] & ~pa);
+        if (hsat) for (int i = 0; i < 3; i++) s->sat[i][o] &= ~arrive;      /* (a change: the pixel's optical count starts again) */
+    }
     s->pd[o] |= arrive;
     s->rv[o] = (s->rv[o] & ~arrive) | (arrive & qnz);
     s->h8[o] = (s->h8[o] & ~arrive) | h8;
     s->dm[o] |= act & ge1;                      /* (driven in this run) */
-    s->st[o] |= act & (nnz | arrive);           /* (px: a step or a new level makes it stale) */
+    s->st[o] |= act & (arrive | (nnz & (n1 | b0 | b1)));    /* (px: a step or a new level makes it stale; frames owed from PW alone, into the rail it rests at, do not) */
     lw = (lw & ~act) | (tb & act);
     s->lw[o] = lw;
     s->p[o] = (P & ~M0) | (act & nn2);
@@ -321,7 +413,7 @@ static inline uint32_t bp4_word(bp4_state *s, const epd_stag_par *p, size_t o, u
         uint32_t inc = act & nn2, c = inc;
         for (int i = 0; i < 3; i++) { uint32_t a_ = s->kc[i][o], sm = a_ ^ c; c = a_ & c; s->kc[i][o] = (sm & inc) | (a_ & ~M0); }
     }
-    if (pulse) bp4_pulse_ac(s, o, pulse, lw);
+    if (pulse) { bp4_pulse_ac(s, o, pulse, lw); if (hsat) bp4_pulse_sat(s, o, pulse); }
     return drv | (act & ge1) | pulse;
 }
 
@@ -403,16 +495,20 @@ static inline void bp4_lane_arm(bp4_state *s, const epd_stag_par *p, size_t o, i
         int op = EPD_STAG_OP(c), dc = EPD_STAG_DC(c);
         op = op > p->R ? p->R : op;
         int q = lw ? p->R - op : op;
-        dc = dc > 127 ? 127 : dc < -127 ? -127 : dc;
+        { int lim = bp4_dclim(p); dc = dc > lim ? lim : dc < -lim ? -lim : dc; }
         bp4_setbit(s->lw, o, bit, lw);
         bp4_setbit(s->st, o, bit, EPD_STAG_STALE(c));
         for (int i = 0; i < 4; i++) bp4_setbit(s->op[i], o, bit, (q >> i) & 1);
         for (int i = 0; i < 8; i++) bp4_setbit(s->dc[i], o, bit, (dc >> i) & 1);
+        if (p->dcwide) for (int i = 0; i < 8; i++) bp4_setbit(s->dch[i], o, bit, (dc >> (8 + i)) & 1);
     }
     s->p[o] &= ~a; s->pd[o] &= ~a; s->rv[o] &= ~a; s->h8[o] &= ~a; s->dm[o] &= ~a;
     for (int i = 0; i < 3; i++) s->kc[i][o] &= ~a;
     for (int i = 0; i < 2; i++) s->ow[i][o] &= ~a;
     for (int i = 0; i < 5; i++) s->ac[i][o] &= ~a;
+    for (int i = 0; i < 3; i++) s->sat[i][o] &= ~a;
+    for (int i = 0; i < 2; i++) s->pw[i][o] &= ~a;
+    s->pwd[o] &= ~a;
 }
 /* evict: the lanes of e park, their final D written (the accumulator folded,
  * saturating at +-127; k 0); their planes cleared (the visit skips them) */
@@ -424,9 +520,12 @@ static inline void bp4_lane_evict(bp4_state *s, const epd_stag_par *p, size_t o,
         for (int i = 0; i < 4; i++) q |= (int)((s->op[i][o] >> sh) & 1) << i;
         for (int i = 0; i < 5; i++) ac |= (int)((s->ac[i][o] >> sh) & 1) << i;
         for (int i = 0; i < 8; i++) dc |= (int)((s->dc[i][o] >> sh) & 1) << i;
-        dc = (int)(int8_t)dc + (ac >= 16 ? ac - 32 : ac);
-        dc = dc > 127 ? 127 : dc < -127 ? -127 : dc;
+        if (p->dcwide) { for (int i = 0; i < 8; i++) dc |= (int)((s->dch[i][o] >> sh) & 1) << (8 + i); dc = (int)(int16_t)dc; }
+        else dc = (int)(int8_t)dc;
+        dc += ac >= 16 ? ac - 32 : ac;
+        { int lim = bp4_dclim(p); dc = dc > lim ? lim : dc < -lim ? -lim : dc; }
         for (int i = 0; i < 8; i++) bp4_setbit(s->dc[i], o, 1u << sh, (dc >> i) & 1);
+        if (p->dcwide) for (int i = 0; i < 8; i++) bp4_setbit(s->dch[i], o, 1u << sh, (dc >> (8 + i)) & 1);
         int lw = (int)((s->lw[o] >> sh) & 1);
         D[(size_t)y * EPD_PK_S + 32 * k + j] = epd_stag_cold(lw ? 30 : 0, lw ? p->R - q : q, (int)((s->st[o] >> sh) & 1), dc);
     }
@@ -434,6 +533,9 @@ static inline void bp4_lane_evict(bp4_state *s, const epd_stag_par *p, size_t o,
     for (int i = 0; i < 3; i++) s->kc[i][o] &= ~e;
     for (int i = 0; i < 2; i++) s->ow[i][o] &= ~e;
     for (int i = 0; i < 5; i++) s->ac[i][o] &= ~e;
+    for (int i = 0; i < 3; i++) s->sat[i][o] &= ~e;
+    for (int i = 0; i < 2; i++) s->pw[i][o] &= ~e;
+    s->pwd[o] &= ~e;
     s->park[o] |= e;
 }
 /* the acks of word o (row y) after its frame: per byte M0 hit, all 8 parked,

@@ -627,6 +627,7 @@ static void ln_settle_gpu(epd_gpu *g, int R)
 
 /* ctl 4: the twin's frame (S.f; the masks of p's layout; arms from E's D,
  * evicts into DSH, acks into S.ack) */
+static long b4_seen[2];                         /* (pixel-frames with payback owed in PW; with a pulse count) */
 static void b4_twin_frame(const epd_stag_par *p)
 {
     long long mk = bp_masks_key(p);
@@ -640,9 +641,13 @@ static void b4_twin_frame(const epd_stag_par *p)
     dsy(DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
     bp4_lane_rows(&T4, &M4, p, bp4_vm(p), S.f, E.tpl, W, 0, EPD_H, E.pk->D, DSH, S.ack);
     dsy(DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+    if (p->payrest || p->paysep || p->hsat) for (size_t o = 0; o < BP_NW; o++) {      /* (what the knobs did: pixel-frames seen) */
+        b4_seen[0] += (unsigned)__builtin_popcount(T4.pw[0][o] | T4.pw[1][o]);
+        b4_seen[1] += (unsigned)__builtin_popcount(T4.sat[0][o] | T4.sat[1][o] | T4.sat[2][o]);
+    }
     epd_stag_advance(&S);
 }
-/* the twin's planes as the GPU's S texels (BP_NK x 7 EPD_H, layer L at rows L EPD_H) */
+/* the twin's planes as the GPU's S texels (BP_NK x 11 EPD_H, layer L at rows L EPD_H) */
 static void b4_texels(const bp4_state *s, uint32_t *u)
 {
     const size_t L = (size_t)4 * BP_NW;
@@ -656,12 +661,16 @@ static void b4_texels(const bp4_state *s, uint32_t *u)
         for (int j = 0; j < 4; j++) t[5 * L + j] = s->dc[4 + j][i];
         t[6 * L + 0] = s->st[i]; t[6 * L + 1] = s->park[i]; t[6 * L + 2] = s->dm[i]; t[6 * L + 3] = 0;
         t[7 * L + 0] = s->kc[0][i]; t[7 * L + 1] = s->kc[1][i]; t[7 * L + 2] = s->kc[2][i]; t[7 * L + 3] = 0;
+        for (int j = 0; j < 4; j++) t[8 * L + j] = s->dch[j][i];
+        for (int j = 0; j < 4; j++) t[9 * L + j] = s->dch[4 + j][i];
+        t[10 * L + 0] = s->sat[0][i]; t[10 * L + 1] = s->sat[1][i]; t[10 * L + 2] = s->sat[2][i]; t[10 * L + 3] = s->pw[0][i];
+        t[6 * L + 3] = s->pw[1][i]; t[7 * L + 3] = s->pwd[i];
     }
 }
 /* ctl 4: the GPU's planes and acks against the twin's */
 static int b4_state_cmp(epd_gpu *g, const char *when)
 {
-    size_t n = (size_t)4 * 8 * BP_NW, fi = 0;
+    size_t n = (size_t)4 * 11 * BP_NW, fi = 0;
     uint32_t *u = malloc(n * 4), *v = malloc(n * 4);
     if (!u || !v) exit(2);
     epd_gpu_bp4_read(g, u);
@@ -1442,8 +1451,9 @@ static void gpu_part(int frames)
     epd_stag_lanes_park(&S);
     /* parked: an engine state with greys and a DC record everywhere, of which
      * only the targets' rects come in (the rest must stay inert) */
+    const int dcs = getenv("STAG_DCSEED") ? atoi(getenv("STAG_DCSEED")) : 0;   /* (the payback knobs: larger records, +-dcs, so debts are there to pay) */
     for (size_t i = 0; i < (size_t)EPD_W * EPD_H; i++) {
-        epd_px_put(&E, i, EPD_F_LEVEL | EPD_F_DC, 2 * (int)(i % 16), 0, 0, 0, (int)(i % 7) - 3, 0);
+        epd_px_put(&E, i, EPD_F_LEVEL | EPD_F_DC, 2 * (int)(i % 16), 0, 0, 0, dcs ? (int)(i % (2 * dcs + 1)) - dcs : (int)(i % 7) - 3, 0);
     }
     tsy(SY_E); dsy(SY_E);
     ln_resolve(ALL);
@@ -1472,6 +1482,10 @@ static void gpu_part(int frames)
             p.ctl = 4;
             p.sidle = getenv("STAG_SIDLE") != NULL;     /* (stagger_idle=shared) */
             if (getenv("STAG_HIDLE")) p.hidle = atoi(getenv("STAG_HIDLE"));   /* (hammer_idle=N: the opportunistic hammer; the twin and the GPU) */
+            if (getenv("STAG_DCWIDE")) p.dcwide = atoi(getenv("STAG_DCWIDE"));    /* (dc_wide=1: the 16-bit record) */
+            if (getenv("STAG_PAYREST")) p.payrest = atoi(getenv("STAG_PAYREST")); /* (dc_pay_rest=N: the visit pays resting pixels) */
+            if (getenv("STAG_PAYSEP")) p.paysep = atoi(getenv("STAG_PAYSEP"));    /* (dc_pay_sep=1: payback in its own counter) */
+            if (getenv("STAG_HSAT")) p.hsat = atoi(getenv("STAG_HSAT"));          /* (hammer_sat=M: the pulses stop after M) */
         }
         long odd = 0;                           /* (payrule: pixels seen with a budget) */
         long gl0 = 0;                           /* (greys at entry: a flip from the rails keeps no budget) */
@@ -1559,13 +1573,14 @@ static void gpu_part(int frames)
             hs_line(sc[k].name, "gpu-words", hs_g);
             hs_line(sc[k].name, "cpu-words", hs_c);
             if (B4) {
-                size_t n4 = (size_t)4 * 8 * BP_NW;
+                size_t n4 = (size_t)4 * 11 * BP_NW;
                 uint32_t *u = malloc(n4 * 4);
                 if (!u) exit(2);
                 epd_gpu_bp4_read(g, u);
-                hs_line(sc[k].name, "gpu-planes", hs(HS_0, u, n4 * 4));
+                /* (layers 0-7: the recorded values; the later layers, the wide record and the payback counters, are 0 with the knobs off and compared by b4_state_cmp) */
+                hs_line(sc[k].name, "gpu-planes", hs(HS_0, u, n4 * 4 / 11 * 8));
                 b4_texels(&T4, u);
-                hs_line(sc[k].name, "twin-planes", hs(HS_0, u, n4 * 4));
+                hs_line(sc[k].name, "twin-planes", hs(HS_0, u, n4 * 4 / 11 * 8));
                 free(u);
                 epd_gpu_stag_acks(g, S2.ack, 0, EPD_H);
                 hs_line(sc[k].name, "gpu-acks", hs(HS_0, S2.ack, (size_t)BP_GW * EPD_H));
@@ -1603,6 +1618,11 @@ static void gpu_part(int frames)
         ndaily += !strncmp(sc[k].name, "daily", 5);
     }
     if (ndaily) hand_back(g, "after the daily scenarios");   /* (the engine's frames after a daily-config run, same GPU) */
+    if (gframes && (getenv("STAG_PAYREST") || getenv("STAG_PAYSEP") || getenv("STAG_HSAT"))) {
+        printf("knobs: %ld pixel-frames with payback owed in its own counter, %ld with a pulse count\n", b4_seen[0], b4_seen[1]);
+        if ((getenv("STAG_PAYREST") || getenv("STAG_PAYSEP")) && !b4_seen[0] && getenv("STAG_DCSEED")) FAIL("the payback counter was never used: the gate saw nothing of dc_pay_rest / dc_pay_sep");
+        if (getenv("STAG_HSAT") && !b4_seen[1]) FAIL("the pulse count was never used: the gate saw nothing of hammer_sat");
+    }
     if (gframes) printf("GPU vs CPU: %ld frames, %ld bad; GPU %.2f ms a frame (incl. readback), CPU %.2f\n", gframes, words_bad,
            t_gpu / gframes * 1e3, t_cpu / gframes * 1e3);
     if (HSH) {                                  /* (the reference values only: the timed parts below are not deterministic) */

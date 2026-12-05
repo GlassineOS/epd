@@ -132,7 +132,7 @@ void epd_gpu_stag_lanes_park(epd_gpu *g);
 int epd_gpu_stag_acks(epd_gpu *g, uint8_t *ack, int y0, int y1);
 /* stagger_ctl 4 (epd-bp4.h; lanes only): the planes' textures and programs
  * (0; -1 not available: a ctl 4 frame runs ctl 3); the planes as RGBA32UI
- * texels, BP_NK x 8 EPD_H (u: BP_NK * 8 * EPD_H * 4 words; tests, check);
+ * texels, BP_NK x 11 EPD_H (u: BP_NK * 11 * EPD_H * 4 words; tests, check);
  * with epd_gpu_stag_timer the GPU ms of the pack, the visit, the drive, and
  * the frames ([3]) */
 int epd_gpu_bp4_open(epd_gpu *g);

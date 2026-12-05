@@ -247,6 +247,43 @@ static void dcrec(const char *dir)
         CHECK(!bv, "dc record: and hold the record clamped to +-127 (%ld pixels differ)", bv);
         bp4_free(&SA); bp4_free(&SB);
     }
+    /* dc_wide: the planes hold the whole 16-bit record (the file's format is unchanged: int16 a pixel), an arm and an evict
+     * round trip give the same cold word back, and the record the file holds is what the planes hold */
+    {
+        static uint32_t DA[(size_t)EPD_PK_S * EPD_H], DO[(size_t)EPD_PK_S * EPD_H];
+        for (int y = 0; y < EPD_H; y++)
+            for (int x = 0; x < EPD_W; x++) {
+                size_t i = (size_t)y * EPD_W + x;
+                DA[(size_t)y * EPD_PK_S + x] = epd_stag_cold(30 * (int)(i % 2), 0, 0, epd_px_dc(B, i));
+            }
+        bp4_state SW;
+        epd_stag_par par = { 0 };
+        par.R = 8; par.dcwide = 1;
+        if (bp4_alloc(&SW)) { printf("no memory\n"); exit(2); }
+        for (int y = 0; y < EPD_H; y++)
+            for (int k = 0; k < BP_NK; k++) {
+                uint32_t all = k == BP_NK - 1 ? 0xFFFF0000u : 0xFFFFFFFFu;
+                bp4_lane_arm(&SW, &par, (size_t)y * BP_NK + k, y, k, all, DA);
+            }
+        long bv = 0, br = 0;
+        for (int y = 0; y < EPD_H; y++)
+            for (int x = 0; x < EPD_W; x++) {
+                size_t o = (size_t)y * BP_NK + x / 32;
+                int sh = 31 - x % 32, dc = 0;
+                for (int i = 0; i < 8; i++) dc |= (int)((SW.dc[i][o] >> sh) & 1) << i | (int)((SW.dch[i][o] >> sh) & 1) << (8 + i);
+                bv += (int16_t)dc != epd_px_dc(B, (size_t)y * EPD_W + x);
+            }
+        for (int y = 0; y < EPD_H; y++)
+            for (int k = 0; k < BP_NK; k++) {
+                uint32_t all = k == BP_NK - 1 ? 0xFFFF0000u : 0xFFFFFFFFu;
+                bp4_lane_evict(&SW, &par, (size_t)y * BP_NK + k, y, k, all, DO);
+            }
+        for (int y = 0; y < EPD_H; y++)
+            for (int x = 0; x < EPD_W; x++) br += EPD_STAG_DC(DO[(size_t)y * EPD_PK_S + x]) != EPD_STAG_DC(DA[(size_t)y * EPD_PK_S + x]);
+        CHECK(!bv, "dc record: with dc_wide the 16 planes hold the record as it is (%ld pixels differ)", bv);
+        CHECK(!br, "dc record: with dc_wide an arm and an evict give the record back (%ld pixels differ)", br);
+        bp4_free(&SW);
+    }
     /* a file that is not exactly this format leaves the record alone and says so */
     epd_engine *C = mk();
     set_dc(C, flat130);
