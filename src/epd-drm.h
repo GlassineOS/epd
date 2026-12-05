@@ -216,6 +216,7 @@ int epd_stream_levels_lost(epd_stream *s);
 /* epd_stream_stag_cellord: stagger_stripe=wbayer: EPD_STAG_CORD_WBAYER */
 /* epd_stream_stag_htop: hammer_top= */
 /* epd_stream_stag_hidle: hammer_idle= */
+/* epd_stream_stag_dcwide, _payrest, _paysep, _hsat: dc_wide=, dc_pay_rest=, dc_pay_sep=, hammer_sat= */
 /* epd_stream_gpu_hang_test: gpu_hang_test=1 (a test of the GPU's revive) */
 /* epd_stream_stag_a21: stagger_a21= */
 /* epd_stream_jit: 1: render each frame just before it is due (default) */

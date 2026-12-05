@@ -117,6 +117,10 @@ static void ref_apply(const char *cmd, epd_stream *eng)
     }
     if ((v = strstr(cmd, "hammer_top="))) epd_stream_stag_htop = atoi(v + 11) < 0 ? 0 : atoi(v + 11) > 7 ? 7 : atoi(v + 11);
     if ((v = strstr(cmd, "hammer_idle="))) epd_stream_stag_hidle = atoi(v + 12) < 0 ? 0 : atoi(v + 12) > 32 ? 32 : atoi(v + 12);
+    if ((v = strstr(cmd, "dc_wide="))) epd_stream_stag_dcwide = atoi(v + 8) < 0 ? 0 : atoi(v + 8) > 1 ? 1 : atoi(v + 8);
+    if ((v = strstr(cmd, "dc_pay_rest="))) epd_stream_stag_payrest = atoi(v + 12) < 0 ? 0 : atoi(v + 12) > 3 ? 3 : atoi(v + 12);
+    if ((v = strstr(cmd, "dc_pay_sep="))) epd_stream_stag_paysep = atoi(v + 11) < 0 ? 0 : atoi(v + 11) > 1 ? 1 : atoi(v + 11);
+    if ((v = strstr(cmd, "hammer_sat="))) epd_stream_stag_hsat = atoi(v + 11) < 0 ? 0 : atoi(v + 11) > 7 ? 7 : atoi(v + 11);
 #ifdef EPD_GPU
     if ((v = strstr(cmd, "stagger_timer="))) epd_gpu_stag_timer = atoi(v + 14) != 0;
 #endif
@@ -256,6 +260,9 @@ int main(int argc, char **argv)
         { "handoff=lock handoff=inbox", &epd_stream_inbox, 0 },
         { "hammer_idle=4 hammer_idle=9", &epd_stream_stag_hidle, 4 }, { "hammer_idle=99", &epd_stream_stag_hidle, 32 },
         { "hammer_idle=0", &epd_stream_stag_hidle, 0 },
+        { "hammer_sat=3 hammer_sat=5", &epd_stream_stag_hsat, 3 }, { "hammer_sat=99", &epd_stream_stag_hsat, 7 },
+        { "dc_pay_rest=2 dc_pay_rest=1", &epd_stream_stag_payrest, 2 }, { "dc_pay_rest=9", &epd_stream_stag_payrest, 3 },
+        { "dc_wide=1 dc_wide=0", &epd_stream_stag_dcwide, 1 }, { "dc_pay_sep=1 dc_pay_sep=0", &epd_stream_stag_paysep, 1 },
     };
     for (unsigned d = 0; d < sizeof dup / sizeof *dup; d++) {
         *dup[d].p = -9;

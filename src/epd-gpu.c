@@ -215,7 +215,7 @@ struct epd_gpu {
             int on, wx, wy, dlead, park, kid, uber, hn;
             long long mkey;                   /* (bp_masks_key) */
             GLuint S, Q, GM, fbS, ppk, pp, pv, pl, pd[2], pu[2], tq[4];
-            GLint u_box, u_vr, u_vpar, u_l[2], u_d[2][7], u_u[2][3];   /* (pu: R, pass, g0) */
+            GLint u_box, u_vr, u_vpar, u_vkx, u_lkx, u_l[2], u_d[2][8], u_u[2][3];   /* (pu: R, pass, g0) */
         } b4;
     } sg;
 };
@@ -1895,9 +1895,22 @@ double epd_gpu_bp4_ms[4];
 #define B4_HEAD \
     "#version 310 es\n" \
     "precision highp int; precision highp usampler2D; precision highp uimage2D; precision highp image2D; precision highp sampler2D;\n" \
-    "#define LH " STR(EPD_H) "\n#define NK " STR(BP_NK) "\n" \
+    "#define LH " STR(EPD_H) "\n#define NK " STR(BP_NK) "\n#define NL 11\n" \
     "uint heap_u32(highp vec4 v) { uvec4 u = uvec4(v * 255.0 + 0.5); return u.x | u.y << 8 | u.z << 16 | u.w << 24; }\n" \
-    "uvec2 heap_u64(highp vec4 v) { uvec4 u = uvec4(v * 65535.0 + 0.5); return uvec2(u.x | u.y << 16, u.z | u.w << 16); }\n"
+    "uvec2 heap_u64(highp vec4 v) { uvec4 u = uvec4(v * 65535.0 + 0.5); return uvec2(u.x | u.y << 16, u.z | u.w << 16); }\n" \
+    /* (d += sext(a), saturating at +-(2^(nb-1) - 1): bp4_dcadd) */ \
+    "void dcadd(inout uint d[16], in uint a[5], int nb) {\n" \
+    "  int tp = nb - 1;\n" \
+    "  uint cy = 0u, sm[16], nz = 0u;\n" \
+    "  for (int i = 0; i < 16; i++) { if (i >= nb) break; uint bb = a[min(i, 4)], x = d[i] ^ bb; sm[i] = x ^ cy; cy = (d[i] & bb) | (x & cy); }\n" \
+    "  uint ng = d[tp];\n" \
+    "  uint ovf = ~(ng ^ a[4]) & (sm[tp] ^ ng);\n" \
+    "  for (int i = 0; i < 15; i++) { if (i >= tp) break; nz |= sm[i]; }\n" \
+    "  uint mm = sm[tp] & ~nz & ~ovf;\n" \
+    "  d[0] = sm[0] | ovf | mm;\n" \
+    "  for (int i = 1; i < 15; i++) { if (i >= tp) break; d[i] = (sm[i] & ~ovf) | (~ng & ovf); }\n" \
+    "  d[tp] = (sm[tp] & ~ovf) | (ng & ovf);\n" \
+    "}\n"
 /* every lane parked, the rest of S 0 (no upload into a texture stores write: the A509) */
 static const char *b4_park_cs =
     B4_HEAD
@@ -1905,8 +1918,8 @@ static const char *b4_park_cs =
     "layout(rgba32ui, binding = 0) writeonly uniform highp uimage2D S;\n"
     "void main() {\n"
     "  ivec2 c = ivec2(gl_GlobalInvocationID.xy) - ivec2(0, LEADY);\n"
-    "  if (c.y < 0) { imageStore(S, ivec2(min(c.x, NK - 1), 8 * LH + LEADY + c.y), uvec4(uint(c.x))); return; }\n"
-    "  if (c.x >= NK || c.y >= 8 * LH) return;\n"
+    "  if (c.y < 0) { imageStore(S, ivec2(min(c.x, NK - 1), NL * LH + LEADY + c.y), uvec4(uint(c.x))); return; }\n"
+    "  if (c.x >= NK || c.y >= NL * LH) return;\n"
     "  uint pk = c.y >= 6 * LH && c.y < 7 * LH ? (c.x == NK - 1 ? 0xFFFF0000u : 0xFFFFFFFFu) : 0u;\n"
     "  imageStore(S, c, uvec4(0u, pk, 0u, 0u));\n"
     "}\n";
@@ -1942,7 +1955,7 @@ static const char *b4_visit_cs =
     "layout(local_size_x = 32, local_size_y = 4) in;\n"
     "uniform usampler2D SS;\n"
     "uniform int vr;\n"
-    "uniform ivec4 par;\n"
+    "uniform ivec4 par, kx;\n"
     "layout(rgba32ui, binding = 0) writeonly uniform highp uimage2D S;\n"
     "#define N4 4\n"
     "void vadd(in uint a[N4], in uint b[N4], out uint r[N4]) { uint c = 0u; for (int i = 0; i < N4; i++) { uint x = a[i] ^ b[i]; r[i] = x ^ c; c = (a[i] & b[i]) | (x & c); } }\n"
@@ -1953,50 +1966,80 @@ static const char *b4_visit_cs =
     "uint vlt(in uint a[N4], in uint b[N4]) { uint d[N4]; vsub(a, b, d); return d[N4 - 1]; }\n"
     "void main() {\n"
     "  ivec2 g = ivec2(gl_GlobalInvocationID.xy) - ivec2(0, LEADY);\n"
-    "  if (g.y < 0) { imageStore(S, ivec2(min(g.x, NK - 1), 8 * LH + LEADY + g.y), uvec4(uint(g.x))); return; }\n"
+    "  if (g.y < 0) { imageStore(S, ivec2(min(g.x, NK - 1), NL * LH + LEADY + g.y), uvec4(uint(g.x))); return; }\n"
     "  int y = vr + par.w * g.y;\n"
     "  if (g.x >= NK || y >= LH) return;\n"
     "  ivec2 c = ivec2(g.x, y);\n"
     "  uvec4 h = texelFetch(SS, c, 0), q = texelFetch(SS, c + ivec2(0, LH), 0);\n"
     "  uvec4 a = texelFetch(SS, c + ivec2(0, 2 * LH), 0), e = texelFetch(SS, c + ivec2(0, 3 * LH), 0);\n"
     "  uint anz = a.x | a.y | a.z | a.w | e.x, pd = e.y;\n"
-    "  if (anz == 0u && pd == 0u) return;\n"
+    "  int nb = kx.x != 0 ? 16 : 8, tp = nb - 1, prest = kx.y;\n"
+    "  if (anz == 0u && pd == 0u && prest == 0) return;\n"
     "  uvec4 d0 = texelFetch(SS, c + ivec2(0, 4 * LH), 0), d1 = texelFetch(SS, c + ivec2(0, 5 * LH), 0);\n"
-    "  uint d[8] = uint[8](d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w);\n"
-    "  if (anz != 0u) {\n"                  /* d += sext(acc), saturating at +-127 */
-    "    uint av[5] = uint[5](a.x, a.y, a.z, a.w, e.x), cy = 0u, sm[8];\n"
-    "    for (int i = 0; i < 8; i++) { uint bb = av[min(i, 4)], x = d[i] ^ bb; sm[i] = x ^ cy; cy = (d[i] & bb) | (x & cy); }\n"
-    "    uint ovf = ~(d[7] ^ av[4]) & (sm[7] ^ d[7]);\n"
-    "    uint m128 = sm[7] & ~(sm[0] | sm[1] | sm[2] | sm[3] | sm[4] | sm[5] | sm[6]) & ~ovf;\n"
-    "    uint ng = d[7];\n"
-    "    d[0] = sm[0] | ovf | m128;\n"
-    "    for (int i = 1; i < 7; i++) d[i] = (sm[i] & ~ovf) | (~ng & ovf);\n"
-    "    d[7] = (sm[7] & ~ovf) | (ng & ovf);\n"
+    "  uvec4 d2 = uvec4(0u), d3 = uvec4(0u);\n"
+    "  if (kx.x != 0) { d2 = texelFetch(SS, c + ivec2(0, 8 * LH), 0); d3 = texelFetch(SS, c + ivec2(0, 9 * LH), 0); }\n"
+    "  uint d[16] = uint[16](d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w, d2.x, d2.y, d2.z, d2.w, d3.x, d3.y, d3.z, d3.w);\n"
+    "  if (anz != 0u) {\n"
+    "    uint av[5] = uint[5](a.x, a.y, a.z, a.w, e.x);\n"
+    "    dcadd(d, av, nb);\n"
     "    imageStore(S, c + ivec2(0, 4 * LH), uvec4(d[0], d[1], d[2], d[3]));\n"
     "    imageStore(S, c + ivec2(0, 5 * LH), uvec4(d[4], d[5], d[6], d[7]));\n"
+    "    if (kx.x != 0) {\n"
+    "      imageStore(S, c + ivec2(0, 8 * LH), uvec4(d[8], d[9], d[10], d[11]));\n"
+    "      imageStore(S, c + ivec2(0, 9 * LH), uvec4(d[12], d[13], d[14], d[15]));\n"
+    "    }\n"
     "    a = uvec4(0u); e.x = 0u;\n"
     "  }\n"
-    "  uint go = pd & ~(q.x | q.y | q.z | q.w);\n"
-    "  if (go != 0u) {\n"
+    "  uint qz = ~(q.x | q.y | q.z | q.w), go = pd & qz;\n"
+    "  if (go != 0u || prest != 0) {\n"
     "    uint lw = h.x;\n"
-    "    uint ge3 = ~d[7] & (d[6] | d[5] | d[4] | d[3] | d[2] | (d[1] & d[0]));\n"
-    "    uint le3 = d[7] & ~(d[6] & d[5] & d[4] & d[3] & d[2] & d[1]);\n"
+    "    uint hi = 0u, lo = 0xFFFFFFFFu;\n"
+    "    for (int i = 2; i < 15; i++) { if (i >= tp) break; hi |= d[i]; }\n"
+    "    for (int i = 1; i < 15; i++) { if (i >= tp) break; lo &= d[i]; }\n"
+    "    uint dt = d[tp];\n"
+    "    uint ge3 = ~dt & (hi | (d[1] & d[0]));\n"
+    "    uint le3 = dt & ~lo;\n"
     "    uint big = (lw & le3) | (~lw & ge3), small = (lw & ge3) | (~lw & le3);\n"
-    "    uint n0 = d[0], n1 = d[1] ^ d[0], n2 = d[2] ^ (d[1] | d[0]);\n"
-    "    uint x0 = (lw & n0) | (~lw & d[0]), x1 = (lw & n1) | (~lw & d[1]), x2 = (lw & n2) | (~lw & d[2]);\n"
-    "    x0 = (x0 & ~big & ~small) | big | small;\n"
-    "    x1 = (x1 & ~big & ~small) | big;\n"
-    "    x2 = (x2 & ~big & ~small) | small;\n"
-    "    uint t[N4] = uint[N4](x0, x1, x2, x2), ow[N4] = uint[N4](h.z, h.w, 0u, 0u), z[N4], pc[N4], hcv[N4], paid[N4], u[N4], bv[N4];\n"
-    "    vc(z, 0); vc(pc, par.y); vc(hcv, par.z);\n"
-    "    vsub(hcv, ow, u); vsel(e.w, u, z, paid);\n"
-    "    vadd(t, paid, u);\n"
-    "    vsel(vlt(u, pc), u, pc, t); vsel(u[3] | ~vnz(u), z, t, bv);\n"
-    "    if (par.z > 0) { vsel(e.z & vlt(bv, hcv), hcv, bv, u); bv = u; }\n"
-    "    vsub(bv, paid, u); vsel(u[3], z, u, bv);\n"
-    "    h.z = (bv[0] & go) | (h.z & ~go); h.w = (bv[1] & go) | (h.w & ~go);\n"
-    "    e.y &= ~go; e.z &= ~go; e.w &= ~go;\n"
-    "    imageStore(S, c, h);\n"
+    "    uvec4 l10 = uvec4(0u), l6 = uvec4(0u), l7 = uvec4(0u);\n"      /* (SAT0-2 PW0 | ST PARK DM PW1 | KC0-2 PWD) */
+    "    if (kx.y != 0 || kx.z != 0) { l10 = texelFetch(SS, c + ivec2(0, 10 * LH), 0); l6 = texelFetch(SS, c + ivec2(0, 6 * LH), 0); l7 = texelFetch(SS, c + ivec2(0, 7 * LH), 0); }\n"
+    "    uvec4 l10o = l10, l6o = l6, l7o = l7;\n"
+    "    if (go != 0u) {\n"
+    "      uint n0 = d[0], n1 = d[1] ^ d[0], n2 = d[2] ^ (d[1] | d[0]);\n"
+    "      uint x0 = (lw & n0) | (~lw & d[0]), x1 = (lw & n1) | (~lw & d[1]), x2 = (lw & n2) | (~lw & d[2]);\n"
+    "      x0 = (x0 & ~big & ~small) | big | small;\n"
+    "      x1 = (x1 & ~big & ~small) | big;\n"
+    "      x2 = (x2 & ~big & ~small) | small;\n"
+    "      uint t[N4] = uint[N4](x0, x1, x2, x2), ow[N4] = uint[N4](h.z, h.w, 0u, 0u), z[N4], pc[N4], hcv[N4], paid[N4], u[N4], bv[N4];\n"
+    "      vc(z, 0); vc(pc, par.y); vc(hcv, par.z);\n"
+    "      vsub(hcv, ow, u); vsel(e.w, u, z, paid);\n"
+    "      vadd(t, paid, u);\n"
+    "      vsel(vlt(u, pc), u, pc, t); vsel(u[3] | ~vnz(u), z, t, bv);\n"
+    "      if (par.z > 0) { vsel(e.z & vlt(bv, hcv), hcv, bv, u); bv = u; }\n"
+    "      vsub(bv, paid, u); vsel(u[3], z, u, bv);\n"
+    "      if (kx.z == 0) {\n"
+    "        h.z = (bv[0] & go) | (h.z & ~go); h.w = (bv[1] & go) | (h.w & ~go);\n"
+    "      } else {\n"
+    "        uint r[N4], old[N4], r2[N4];\n"
+    "        vsub(bv, ow, r); vsel(r[3], z, r, r2);\n"
+    "        uint keep = ~(lw ^ l7.w);\n"
+    "        old = uint[N4](l10.w, l6.w, 0u, 0u);\n"
+    "        vsel(keep & vlt(r2, old), old, r2, r);\n"
+    "        l10.w = (r[0] & go) | (l10.w & ~go); l6.w = (r[1] & go) | (l6.w & ~go);\n"
+    "        l7.w = (lw & go) | (l7.w & ~go);\n"
+    "      }\n"
+    "      e.y &= ~go; e.z &= ~go; e.w &= ~go;\n"
+    "      imageStore(S, c, h);\n"
+    "    }\n"
+    "    if (prest != 0) {\n"
+    "      uint owed = h.z | h.w | l10.w | l6.w;\n"
+    "      uint m = qz & ~owed & ~e.y & ~go & big;\n"
+    "      if ((prest & 1) != 0) l10.w |= m;\n"
+    "      if ((prest & 2) != 0) l6.w |= m;\n"
+    "      l7.w = (lw & m) | (l7.w & ~m);\n"
+    "    }\n"
+    "    if (l10 != l10o) imageStore(S, c + ivec2(0, 10 * LH), l10);\n"
+    "    if (l6 != l6o) imageStore(S, c + ivec2(0, 6 * LH), l6);\n"
+    "    if (l7 != l7o) imageStore(S, c + ivec2(0, 7 * LH), l7);\n"
     "  }\n"
     "  imageStore(S, c + ivec2(0, 2 * LH), a);\n"
     "  imageStore(S, c + ivec2(0, 3 * LH), e);\n"
@@ -2014,12 +2057,13 @@ static const char *b4_lane_cs =
     "uniform usampler2D SS, QS, GMT;\n"
     "uniform highp sampler2D CS;\n"
     "uniform int g0, R;\n"
+    "uniform ivec4 kx;\n"              /* (dc_wide, dc_pay_rest, dc_pay_sep, hammer_sat) */
     "layout(rgba32ui, binding = 0) writeonly uniform highp uimage2D S;\n"
     "layout(rgba8, binding = 1) writeonly uniform highp image2D C;\n"
     "layout(rgba8, binding = 5) writeonly uniform highp image2D A;\n"
     "void main() {\n"
     "  ivec2 c = ivec2(gl_GlobalInvocationID.xy) - ivec2(0, LEADY);\n"
-    "  if (c.y < 0) { imageStore(S, ivec2(min(c.x, NK - 1), 8 * LH + LEADY + c.y), uvec4(uint(c.x))); return; }\n"
+    "  if (c.y < 0) { imageStore(S, ivec2(min(c.x, NK - 1), NL * LH + LEADY + c.y), uvec4(uint(c.x))); return; }\n"
     "  if (c.x >= NK || c.y >= LH) return;\n"
     "  uvec4 rq = texelFetch(QS, c, 0);\n"
     "  uint m0 = texelFetch(GMT, ivec2(c.x, g0 + (c.y & 63)), 0).r;\n"
@@ -2031,32 +2075,34 @@ static const char *b4_lane_cs =
     "    uvec4 h = texelFetch(SS, c, 0), q = texelFetch(SS, c + ivec2(0, LH), 0);\n"
     "    uvec4 a = texelFetch(SS, c + ivec2(0, 2 * LH), 0), e = texelFetch(SS, c + ivec2(0, 3 * LH), 0);\n"
     "    uvec4 d0 = texelFetch(SS, c + ivec2(0, 4 * LH), 0), d1 = texelFetch(SS, c + ivec2(0, 5 * LH), 0);\n"
+    "    uvec4 d2 = uvec4(0u), d3 = uvec4(0u), l10 = texelFetch(SS, c + ivec2(0, 10 * LH), 0), l7 = texelFetch(SS, c + ivec2(0, 7 * LH), 0);\n"
+    "    bool wide = kx.x != 0;\n"
+    "    int lim = wide ? 32767 : 127, nb = wide ? 16 : 8;\n"
+    "    if (wide) { d2 = texelFetch(SS, c + ivec2(0, 8 * LH), 0); d3 = texelFetch(SS, c + ivec2(0, 9 * LH), 0); }\n"
     "    uint lw = h.x, P = h.y, b0 = h.z, b1 = h.w;\n"
     /* (the armed bits cleared once, then each one OR'd in: the
      * arm frame's loop ~1,350 ops a full word) */
     "    uint na = ~am;\n"
-    "    lw &= na; st &= na; q &= uvec4(na); d0 &= uvec4(na); d1 &= uvec4(na);\n"
+    "    lw &= na; st &= na; q &= uvec4(na); d0 &= uvec4(na); d1 &= uvec4(na); d2 &= uvec4(na); d3 &= uvec4(na);\n"
     "    for (uint m = am; m != 0u; m &= m - 1u) {\n"
     "      uint b = uint(findLSB(m));\n"
     "      uint cv = heap_u32(texelFetch(CS, ivec2(32 * c.x + 31 - int(b), c.y), 0));\n"
-    "      int l = int(cv & 31u), op = min(int((cv >> 5) & 63u), R), dc = clamp(int(cv) >> 16, -127, 127);\n"
-    "      uint qv = uint(l >= 15 ? R - op : op), dv = uint(dc) & 255u;\n"   /* (level >= 15: white; an odd payrule level: its rail) */
+    "      int l = int(cv & 31u), op = min(int((cv >> 5) & 63u), R), dc = clamp(int(cv) >> 16, -lim, lim);\n"
+    "      uint qv = uint(l >= 15 ? R - op : op), dv = uint(dc) & 65535u;\n"   /* (level >= 15: white; an odd payrule level: its rail) */
     "      lw |= uint(l >= 15) << b;\n"
     "      st |= ((cv >> 11) & 1u) << b;\n"
     "      q |= ((uvec4(qv) >> uvec4(0u, 1u, 2u, 3u)) & 1u) << b;\n"
     "      d0 |= ((uvec4(dv) >> uvec4(0u, 1u, 2u, 3u)) & 1u) << b;\n"
     "      d1 |= ((uvec4(dv) >> uvec4(4u, 5u, 6u, 7u)) & 1u) << b;\n"
+    "      if (wide) { d2 |= ((uvec4(dv) >> uvec4(8u, 9u, 10u, 11u)) & 1u) << b; d3 |= ((uvec4(dv) >> uvec4(12u, 13u, 14u, 15u)) & 1u) << b; }\n"
     "    }\n"
-    "    if (em != 0u) {\n"                /* the evicted lanes' accumulator into dc (the visit's add, saturating at +-127) */
-    "      uint av[5] = uint[5](a.x, a.y, a.z, a.w, e.x), d[8] = uint[8](d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w), cy = 0u, sm[8], n[8];\n"
-    "      for (int i = 0; i < 8; i++) { uint bb = av[min(i, 4)], x = d[i] ^ bb; sm[i] = x ^ cy; cy = (d[i] & bb) | (x & cy); }\n"
-    "      uint ovf = ~(d[7] ^ av[4]) & (sm[7] ^ d[7]);\n"
-    "      uint m128 = sm[7] & ~(sm[0] | sm[1] | sm[2] | sm[3] | sm[4] | sm[5] | sm[6]) & ~ovf;\n"
-    "      n[0] = sm[0] | ovf | m128;\n"
-    "      for (int i = 1; i < 7; i++) n[i] = (sm[i] & ~ovf) | (~d[7] & ovf);\n"
-    "      n[7] = (sm[7] & ~ovf) | (d[7] & ovf);\n"
-    "      for (int i = 0; i < 8; i++) d[i] = (n[i] & em) | (d[i] & ~em);\n"
+    "    if (em != 0u) {\n"                /* the evicted lanes' accumulator into dc (the visit's add, saturating) */
+    "      uint av[5] = uint[5](a.x, a.y, a.z, a.w, e.x), d[16] = uint[16](d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w, d2.x, d2.y, d2.z, d2.w, d3.x, d3.y, d3.z, d3.w);\n"
+    "      uint n[16] = d;\n"
+    "      dcadd(n, av, nb);\n"
+    "      for (int i = 0; i < 16; i++) d[i] = (n[i] & em) | (d[i] & ~em);\n"
     "      d0 = uvec4(d[0], d[1], d[2], d[3]); d1 = uvec4(d[4], d[5], d[6], d[7]);\n"
+    "      d2 = uvec4(d[8], d[9], d[10], d[11]); d3 = uvec4(d[12], d[13], d[14], d[15]);\n"
     "    }\n"
     "    uint cl = am | em;\n"             /* (both: P, OW, AC, PD, RV, H8 cleared) */
     "    P &= ~cl; b0 &= ~cl; b1 &= ~cl; a &= uvec4(~cl); e &= uvec4(~cl);\n"
@@ -2067,17 +2113,19 @@ static const char *b4_lane_cs =
     "    imageStore(S, c + ivec2(0, 3 * LH), e);\n"
     "    imageStore(S, c + ivec2(0, 4 * LH), d0);\n"
     "    imageStore(S, c + ivec2(0, 5 * LH), d1);\n"
-    "    imageStore(S, c + ivec2(0, 6 * LH), uvec4(st, pk, l6.z & ~cl, l6.w));\n"
-    "#if KIDLE\n"
-    "    uvec4 l7 = texelFetch(SS, c + ivec2(0, 7 * LH), 0);\n"
-    "    imageStore(S, c + ivec2(0, 7 * LH), uvec4(l7.xyz & uvec3(~cl), l7.w));\n"
-    "#endif\n"
+    "    if (wide) { imageStore(S, c + ivec2(0, 8 * LH), d2); imageStore(S, c + ivec2(0, 9 * LH), d3); }\n"
+    "    uvec4 l10n = l10 & uvec4(~cl);\n"       /* (SAT, PW0 cleared; PW1 in L6, PWD in L7: below) */
+    "    if (l10n != l10) imageStore(S, c + ivec2(0, 10 * LH), l10n);\n"
+    "    imageStore(S, c + ivec2(0, 6 * LH), uvec4(st, pk, l6.z & ~cl, l6.w & ~cl));\n"
+    "    imageStore(S, c + ivec2(0, 7 * LH), uvec4(l7.xyz & uvec3(~cl), l7.w & ~cl));\n"
     "    for (uint m = em; m != 0u; m &= m - 1u) {\n"     /* the evicted lanes' final D (k 0; the drive's decisions skip parked bits) */
     "      uint b = uint(findLSB(m)), w = (lw >> b) & 1u;\n"
     "      uint qv = ((q.x >> b) & 1u) | ((q.y >> b) & 1u) << 1 | ((q.z >> b) & 1u) << 2 | ((q.w >> b) & 1u) << 3;\n"
     "      uint dv = ((d0.x >> b) & 1u) | ((d0.y >> b) & 1u) << 1 | ((d0.z >> b) & 1u) << 2 | ((d0.w >> b) & 1u) << 3 |\n"
     "                ((d1.x >> b) & 1u) << 4 | ((d1.y >> b) & 1u) << 5 | ((d1.z >> b) & 1u) << 6 | ((d1.w >> b) & 1u) << 7;\n"
-    "      uint op = w != 0u ? uint(R) - qv : qv, dc = uint(int(dv << 24) >> 24) & 65535u;\n"
+    "      if (wide) dv |= ((d2.x >> b) & 1u) << 8 | ((d2.y >> b) & 1u) << 9 | ((d2.z >> b) & 1u) << 10 | ((d2.w >> b) & 1u) << 11 |\n"
+    "                      ((d3.x >> b) & 1u) << 12 | ((d3.y >> b) & 1u) << 13 | ((d3.z >> b) & 1u) << 14 | ((d3.w >> b) & 1u) << 15;\n"
+    "      uint op = w != 0u ? uint(R) - qv : qv, dc = (wide ? dv : uint(int(dv << 24) >> 24)) & 65535u;\n"
     "      imageStore(C, ivec2(32 * c.x + 31 - int(b), c.y), unpackUnorm4x8((w != 0u ? 30u : 0u) | op << 5 | ((st >> b) & 1u) << 11 | dc << 16));\n"
     "    }\n"
     "  }\n"
@@ -2096,7 +2144,7 @@ static const char *b4_drive_cs =
     "layout(local_size_x = WX, local_size_y = WY) in;\n"
     "uniform usampler2D SS, QS, GMT, TP;\n"
     "uniform int g0, gi, kt, pw, cyc, hrow;\n"   /* (hrow: the opportunistic hammer's phase row in GMT, -1 off) */
-    "uniform ivec4 par;\n"              /* (R, pcap, min(htop, pcap) or 0, M) */
+    "uniform ivec4 par, kx;\n"          /* (R, pcap, min(htop, pcap) or 0, M); (dc_wide, dc_pay_rest, dc_pay_sep, hammer_sat) */
     "layout(rgba32ui, binding = 0) writeonly uniform highp uimage2D S;\n"
     "#if DIRECT\n"
     "layout(rgba8, binding = 3) writeonly uniform highp image2D F;\n"
@@ -2110,16 +2158,17 @@ static const char *b4_drive_cs =
     "}\n"
     "void main() {\n"
     "  ivec2 c = ivec2(gl_GlobalInvocationID.xy) - ivec2(0, LEADY);\n"
-    "  if (c.y < 0) { imageStore(S, ivec2(min(c.x, NK - 1), 8 * LH + LEADY + c.y), uvec4(uint(c.x))); return; }\n"
+    "  if (c.y < 0) { imageStore(S, ivec2(min(c.x, NK - 1), NL * LH + LEADY + c.y), uvec4(uint(c.x))); return; }\n"
     "  if (c.x >= NK || c.y >= LH) return;\n"
     "  int line = " STR(DATA_LINE0) " + LH - 1 - c.y, col = " STR(DATA_COL0) " + 4 * c.x;\n"
     "  bool full = c.x < NK - 1;\n"     /* (the last plane word: 2 wire words) */
     "  uvec4 h = texelFetch(SS, c, 0), q0 = texelFetch(SS, c + ivec2(0, LH), 0), l6 = texelFetch(SS, c + ivec2(0, 6 * LH), 0);\n"
     "  uint tb = texelFetch(QS, c, 0).x;\n"
+    "  bool px = (kx.y | kx.z | kx.w) != 0;\n"
     "#if KIDLE\n"
     "  uvec4 l7 = texelFetch(SS, c + ivec2(0, 7 * LH), 0);\n"
     "#else\n"
-    "  uvec4 l7 = uvec4(0u);\n"
+    "  uvec4 l7 = px ? texelFetch(SS, c + ivec2(0, 7 * LH), 0) : uvec4(0u);\n"       /* (PWD in L7.w) */
     "#endif\n"
     "  uint m0 = texelFetch(GMT, ivec2(c.x, g0 + (c.y & 63)), 0).r, mi = texelFetch(GMT, ivec2(c.x, gi + (c.y & 63)), 0).r;\n"
     "#if DIRECT\n"
@@ -2131,13 +2180,31 @@ static const char *b4_drive_cs =
     "  uint kc[3] = uint[3](l7.x, l7.y, l7.z);\n"
     "  uint M0 = m0 & ~pk, drv = mi & P;\n"
     "  uint qnz = q.x | q.y | q.z | q.w, arrive = M0 & (lw ^ tb);\n"
-    "  bool heavy = (M0 & ((lw ^ tb) | b0 | b1 | qnz)) != 0u;\n"
+    /* the separate payback counter and the pulse count (dc_pay_sep, dc_pay_rest, hammer_sat): layers 10, 11 */
+    "  uvec4 l10 = uvec4(0u);\n"
+    "  if (px) l10 = texelFetch(SS, c + ivec2(0, 10 * LH), 0);\n"
+    "  uvec4 l10o = l10;\n"
+    "  uint pwa = l10.w | l6.w;\n"          /* (any PW) */
+    "  bool ldp = (pwa & M0) != 0u;\n"
+    "  uint pw0 = 0u, pw1 = 0u, pw1n = l6.w;\n"
+    "  if (ldp) {\n"                          /* (payable: no arrival waits (PD, or one now), the rail it was assigned for) */
+    "    a0 = texelFetch(SS, c + ivec2(0, 2 * LH), 0); e0 = texelFetch(SS, c + ivec2(0, 3 * LH), 0);\n"
+    "    a = a0; e = e0;\n"
+    "    uint ok = ~(e0.y | arrive) & ~(lw ^ l7.w);\n"
+    "    pw0 = l10.w & ok; pw1 = l6.w & ok;\n"
+    "  }\n"
+    "  bool heavy = (M0 & ((lw ^ tb) | b0 | b1 | qnz | pw0 | pw1)) != 0u;\n"
     /* the opportunistic hammer: the words with resting pulse candidates load the accumulator and PD too */
     "  uint hp = hrow >= 0 ? texelFetch(GMT, ivec2(c.x, hrow + (c.y & 63)), 0).r : 0u;\n"
     "  uint mk = l6.z;\n"                 /* (driven in this run: the pixels the hammer may pulse) */
-    "  uint pc = M0 & hp & mk & ~((lw ^ tb) | b0 | b1 | qnz);\n"
+    "  uint pc = M0 & hp & mk & ~((lw ^ tb) | b0 | b1 | qnz | pwa);\n"
+    "  if (kx.w > 0) {\n"                     /* (hammer_sat: SAT >= M stops the pulses of the pixel) */
+    "    uint br = 0u;\n"
+    "    for (int i = 0; i < 3; i++) { uint a_ = i == 0 ? l10.x : i == 1 ? l10.y : l10.z, b_ = ((kx.w >> i) & 1) != 0 ? 0xFFFFFFFFu : 0u; br = (~a_ & b_) | (~(a_ ^ b_) & br); }\n"
+    "    pc &= br;\n"
+    "  }\n"
     "  bool ld = heavy || pc != 0u;\n"
-    "  if (ld) {\n"
+    "  if (ld && !ldp) {\n"
     "    a0 = texelFetch(SS, c + ivec2(0, 2 * LH), 0); e0 = texelFetch(SS, c + ivec2(0, 3 * LH), 0);\n"
     "    a = a0; e = e0;\n"
     "  }\n"
@@ -2160,11 +2227,14 @@ static const char *b4_drive_cs =
     "    uint h8 = par.z > 0 ? arrive & qnz : 0u;\n"
     "    uint c0 = (par.z & 1) != 0 ? h8 : 0u, c1 = (par.z & 2) != 0 ? h8 : 0u;\n"
     "    b0 = (c0 & arrive) | (b0 & ~arrive); b1 = (c1 & arrive) | (b1 & ~arrive);\n"
-    "    uint bnz = b0 | b1, act = M0 & (arrive | n1 | bnz);\n"
-    "    uint ge1 = n1 | bnz, ge2 = n2 | b1 | (n1 & bnz);\n"
+    "    uint bnz = b0 | b1 | pw0 | pw1, act = M0 & (arrive | n1 | bnz);\n"
+    "    uint ge1 = n1 | bnz, ge2 = n2 | b1 | pw1 | (b0 & pw0) | (n1 & bnz);\n"
     "    uint nn2 = ge2 & ~idle, nn1 = ge1 & ~nn2;\n"
     "    uint p1 = (~n1 & nn1) | (n1 & ~n2 & nn2), p2 = ~n1 & nn2;\n"
-    "    uint r0 = b0 ^ p1, bw = ~b0 & p1, r1 = b1 ^ p2 ^ bw;\n"
+    "    uint hz = b0 | b1, pz = p2 & b0 & ~b1;\n"      /* (the hammer's frames first, then the payback's) */
+    "    uint d1h = (p1 & hz) | pz, d2h = p2 & b1, d1w = (p1 & ~hz) | pz, d2w = p2 & ~hz;\n"
+    "    uint r0 = b0 ^ d1h, bw = ~b0 & d1h, r1 = b1 ^ d2h ^ bw;\n"
+    "    uint t0 = pw0 ^ d1w, tw = ~pw0 & d1w, t1 = pw1 ^ d2w ^ tw;\n"
     "    uint qn[4], bo = 0u, sb[4] = uint[4](nn1, nn2, 0u, 0u);\n"
     "    for (int i = 0; i < 4; i++) { uint d = n[i] ^ sb[i] ^ bo; bo = (~n[i] & (sb[i] | bo)) | (sb[i] & bo); qn[i] = d; }\n"
     "    uint nnz = nn1 | nn2, ntb = ~tb & nnz;\n"
@@ -2174,7 +2244,12 @@ static const char *b4_drive_cs =
     "              ((qn[2] & ~bo) & act) | (q.z & ~act), ((qn[3] & ~bo) & act) | (q.w & ~act));\n"
     "    a = uvec4(av[0], av[1], av[2], av[3]);\n"
     "    e = uvec4(av[4], e.y | arrive, (e.z & ~arrive) | (arrive & qnz), (e.w & ~arrive) | h8);\n"
-    "    st |= act & (nnz | arrive);\n"
+    "    st |= act & (arrive | (nnz & (n1 | b0 | b1)));\n"
+    "    if (px) {\n"
+    "      uint pa = act & (pw0 | pw1);\n"
+    "      l10.w = (t0 & pa) | (l10.w & ~pa); pw1n = (t1 & pa) | (l6.w & ~pa);\n"
+    "      if (kx.w > 0) { l10.x &= ~arrive; l10.y &= ~arrive; l10.z &= ~arrive; }\n"
+    "    }\n"
     "    P = (P & ~M0) | (act & nn2);\n"
     "    b0 = (r0 & act) | (b0 & ~act); b1 = (r1 & act) | (b1 & ~act);\n"
     "    lw = (lw & ~act) | (tb & act);\n"
@@ -2192,18 +2267,20 @@ static const char *b4_drive_cs =
     "    a = uvec4(av[0], av[1], av[2], av[3]);\n"
     "    e.x = av[4];\n"
     "    drv |= pulse;\n"
+    "    if (kx.w > 0) { uint cs = pulse, x0 = l10.x ^ cs, c0 = l10.x & cs, x1 = l10.y ^ c0, c1 = l10.y & c0; l10.x = x0; l10.y = x1; l10.z ^= c1; }\n"
     "  }\n"
     /* the stores */
-    "  uvec4 h2 = uvec4(lw, P, b0, b1), l62 = uvec4(st, pk, mk, l6.w);\n"
+    "  uvec4 h2 = uvec4(lw, P, b0, b1), l62 = uvec4(st, pk, mk, pw1n);\n"
     "  if (h2 != h) imageStore(S, c, h2);\n"
     "  if (q != q0) imageStore(S, c + ivec2(0, LH), q);\n"
     "  if (ld && a != a0) imageStore(S, c + ivec2(0, 2 * LH), a);\n"
     "  if (ld && e != e0) imageStore(S, c + ivec2(0, 3 * LH), e);\n"
     "  if (l62 != l6) imageStore(S, c + ivec2(0, 6 * LH), l62);\n"
-    "#if KIDLE\n"
+    "  if (px) {\n"
+    "    if (l10 != l10o) imageStore(S, c + ivec2(0, 10 * LH), l10);\n"
+    "  }\n"
     "  uvec4 l72 = uvec4(kc[0], kc[1], kc[2], l7.w);\n"
     "  if (l72 != l7) imageStore(S, c + ivec2(0, 7 * LH), l72);\n"
-    "#endif\n"
     "  uint wh = drv & lw, bk = drv & ~lw;\n"
     "#if DIRECT\n"
     "  uint tv[4] = uint[4](t0, t1, t2, t3);\n"
@@ -2233,7 +2310,7 @@ static char *b4_uber_src(void)
         "uniform usampler2D SS, QS, GMT, TP;\n"
         "uniform highp sampler2D CS;\n"
         "uniform int g0, R, gi, kt, pw, cyc, pass, hrow;\n"
-        "uniform ivec4 par;\n"
+        "uniform ivec4 par, kx;\n"
         "layout(rgba32ui, binding = 0) writeonly uniform highp uimage2D S;\n"
         "layout(rgba8, binding = 1) writeonly uniform highp image2D C;\n"
         "layout(rgba8, binding = 5) writeonly uniform highp image2D A;\n"
@@ -2308,11 +2385,13 @@ static int b4_open(epd_gpu *g)
     U1I(p, "SS", GS_H);
     g->sg.b4.u_vr = g->glGetUniformLocation(p, "vr");
     g->sg.b4.u_vpar = g->glGetUniformLocation(p, "par");
+    g->sg.b4.u_vkx = g->glGetUniformLocation(p, "kx");
     p = g->sg.b4.pl;
     g->glUseProgram(p);
     U1I(p, "SS", GS_H); U1I(p, "QS", GS_OC); U1I(p, "GMT", GS_GM); U1I(p, "CS", GS_C);
     g->sg.b4.u_l[0] = g->glGetUniformLocation(p, "g0");
     g->sg.b4.u_l[1] = g->glGetUniformLocation(p, "R");
+    g->sg.b4.u_lkx = g->glGetUniformLocation(p, "kx");
     /* the lanes and the drive as two programs by default (3.08 vs 4.05 ms a frame on a real
      * scroll); needs a kernel fix (a5xx CP_RB_WPTR under the ring's preempt_lock): before
      * it two programs hung ~4 times in 10 min under foreign GPU load, after it 0 in 45,617 frames.
@@ -2332,8 +2411,8 @@ static int b4_open(epd_gpu *g)
         p = g->sg.b4.pd[i];
         g->glUseProgram(p);
         U1I(p, "SS", GS_H); U1I(p, "QS", GS_OC); U1I(p, "GMT", GS_GM); U1I(p, "TP", 0);
-        static const char *un[7] = { "g0", "gi", "kt", "pw", "par", "cyc", "hrow" };
-        for (int j = 0; j < 7; j++) g->sg.b4.u_d[i][j] = g->glGetUniformLocation(p, un[j]);
+        static const char *un[8] = { "g0", "gi", "kt", "pw", "par", "cyc", "hrow", "kx" };
+        for (int j = 0; j < 8; j++) g->sg.b4.u_d[i][j] = g->glGetUniformLocation(p, un[j]);
         if (g->sg.b4.uber) {
             U1I(p, "CS", GS_C);
             static const char *uu[3] = { "R", "pass", "g0" };
@@ -2342,7 +2421,7 @@ static int b4_open(epd_gpu *g)
     }
     g->glUseProgram(g->prog);
     while (g->glGetError() != GL_NO_ERROR) {}
-    g->sg.b4.S = tex(g, GL_RGBA32UI, BP_NK, 8 * EPD_H + 64);
+    g->sg.b4.S = tex(g, GL_RGBA32UI, BP_NK, 11 * EPD_H + 64);
     g->sg.b4.Q = tex(g, GL_RGBA32UI, BP_NK, EPD_H + 64);
     g->sg.b4.GM = tex(g, GL_R32UI, BP_NK, 128 + 64 * EPD_STAG_HIDLE_MAX);   /* (rows 128 on: the opportunistic hammer's phase masks) */
     if (!(g->sg.b4.fbS = fbo_of(g, g->sg.b4.S)) || g->glGetError() != GL_NO_ERROR) { fprintf(stderr, "epd-gpu: stagger_ctl 4: texture setup failed: ctl 3 runs\n"); return -1; }
@@ -2351,20 +2430,20 @@ static int b4_open(epd_gpu *g)
     g->sg.b4.park = 1;
     g->sg.b4.on = 1;
     fprintf(stderr, "epd-gpu: stagger_ctl 4: bit planes (%.1f MB), drive %dx%d, LEAD %d px, lanes + drive %s\n",
-            (double)BP_NK * (9 * EPD_H + 128) * 16 / 1e6 + BP_NK * 128 * 4 / 1e6, wx, wy, g->sg.b4.dlead * wy, g->sg.b4.uber ? "one program" : "two programs");
+            (double)BP_NK * (12 * EPD_H + 128) * 16 / 1e6 + BP_NK * 128 * 4 / 1e6, wx, wy, g->sg.b4.dlead * wy, g->sg.b4.uber ? "one program" : "two programs");
     return 0;
 }
 
 int epd_gpu_bp4_open(epd_gpu *g) { return b4_open(g); }
 
-/* the planes as RGBA32UI texels, BP_NK x 7 EPD_H (tests, stagger=check) */
+/* the planes as RGBA32UI texels, BP_NK x 11 EPD_H (tests, stagger=check) */
 void epd_gpu_bp4_read(epd_gpu *g, uint32_t *u)
 {
     if (g->sg.b4.on <= 0) return;
     g->glMemoryBarrier(GL_ALL_BARRIER_BITS);
     g->glFinish();
     g->glBindFramebuffer(GL_FRAMEBUFFER, g->sg.b4.fbS);
-    g->glReadPixels(0, 0, BP_NK, 8 * EPD_H, GL_RGBA_INTEGER, GL_UNSIGNED_INT, u);
+    g->glReadPixels(0, 0, BP_NK, 11 * EPD_H, GL_RGBA_INTEGER, GL_UNSIGNED_INT, u);
     g->glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
@@ -2390,7 +2469,7 @@ static void b4_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, struct targe
     if (g->sg.b4.park) {
         g->glUseProgram(g->sg.b4.ppk);
         g->glBindImageTexture(0, g->sg.b4.S, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32UI);
-        g->glDispatchCompute((BP_NK + 31) / 32, (8 * EPD_H + 3) / 4 + 2, 1);
+        g->glDispatchCompute((BP_NK + 31) / 32, (11 * EPD_H + 3) / 4 + 2, 1);
         g->glMemoryBarrier(GL_ALL_BARRIER_BITS);
         g->sg.b4.park = 0;
         g->sg.mall = 1;
@@ -2425,6 +2504,7 @@ static void b4_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, struct targe
         g->glUseProgram(g->sg.b4.pv);
         g->glUniform1i(g->sg.b4.u_vr, vr);
         g->glUniform4i(g->sg.b4.u_vpar, p->R, p->pcap, hc, M);
+        g->glUniform4i(g->sg.b4.u_vkx, p->dcwide != 0, bp4_prest(p), p->paysep != 0, bp4_hsat(p));
         bind(g, GS_H, g->sg.b4.S);
         g->glBindImageTexture(0, g->sg.b4.S, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32UI);
         if (tm) g->sg.begin_q(0x88BF, g->sg.b4.tq[1]);
@@ -2442,6 +2522,7 @@ static void b4_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, struct targe
         g->glUniform1i(uu[2], fm * 64);
         g->glUniform1i(uu[0], p->R);
         g->glUniform1i(uu[1], 0);
+        g->glUniform4i(g->sg.b4.u_d[direct][7], p->dcwide != 0, bp4_prest(p), p->paysep != 0, bp4_hsat(p));
         if (direct) {
             bind(g, 0, g->tpl);
             g->glBindImageTexture(3, tg->itex, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
@@ -2451,6 +2532,7 @@ static void b4_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, struct targe
         g->glUseProgram(g->sg.b4.pl);
         g->glUniform1i(g->sg.b4.u_l[0], fm * 64);
         g->glUniform1i(g->sg.b4.u_l[1], p->R);
+        g->glUniform4i(g->sg.b4.u_lkx, p->dcwide != 0, bp4_prest(p), p->paysep != 0, bp4_hsat(p));
     }
     bind(g, GS_H, g->sg.b4.S);
     bind(g, GS_OC, g->sg.b4.Q);
@@ -2473,6 +2555,7 @@ static void b4_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, struct targe
     g->glUniform1i(u[5], (int)(f / 2));
     g->glUniform1i(u[6], g->sg.b4.hn ? 128 + (int)(((uint32_t)g->sg.b4.hn - (f / 2) % (uint32_t)g->sg.b4.hn) % (uint32_t)g->sg.b4.hn) * 64 : -1);
     g->glUniform4i(u[4], p->R, p->pcap, hc, M);
+    g->glUniform4i(u[7], p->dcwide != 0, bp4_prest(p), p->paysep != 0, bp4_hsat(p));
     bind(g, GS_H, g->sg.b4.S);
     bind(g, GS_OC, g->sg.b4.Q);
     bind(g, GS_GM, g->sg.b4.GM);
