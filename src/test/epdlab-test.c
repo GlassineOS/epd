@@ -164,14 +164,11 @@ static void melt_tests(const uint8_t *wbf, size_t wn)
         }
         /* an independent decode of the waveform for the R and F arms */
         epd_wbf w;
-        uint8_t *fr[2];
-        int nf[2];
+        uint8_t *fr;
+        int nf;
         if (epd_wbf_load(&w, wbf, wn)) { FAIL("wbf"); return; }
-        int t = epd_wbf_temp_index(&w, 24);
-        nf[0] = epd_wbf_frames(&w, melt_rmode, t, &fr[0]);
-        nf[1] = epd_wbf_frames(&w, EPD_GC16, t, &fr[1]);
-        if (nf[0] <= 0 || nf[1] <= 0) { FAIL("wbf frames"); return; }
-        if (melt_ropp || melt_rsame) FAIL("the R mode %d: %d opposite frames, same as GC16 %d (the synthetic waveform has distinct one-way grey modes)", melt_rmode, melt_ropp, melt_rsame);
+        nf = epd_wbf_frames(&w, EPD_GC16, epd_wbf_temp_index(&w, 24), &fr);
+        if (nf <= 0) { FAIL("wbf frames"); return; }
         long checked = 0, pulses = 0;
         for (int kind = 0; kind < MELT_NKIND; kind++) {
             const int type = melt_kinds[kind].type;
@@ -185,9 +182,9 @@ static void melt_tests(const uint8_t *wbf, size_t wn)
                         if (o < A && prev != now) want = now ? a2_b2w.ph[o] : a2_w2b.ph[o];
                     } else if (f < pe) want = melt_kinds[kind].hammer && (f - he) % 8 == 0 ? (rail ? 2 : 1) : 0;
                     else if (f >= a0) {
-                        int o = f - a0, ln = nf[type == MT_F];
+                        int o = f - a0;
                         if (type == MT_M) want = o < own_n(rail, melt_lvl[band]) ? (rail ? 1 : 2) : 0;
-                        else if (type == MT_R || type == MT_F) want = o < ln ? fr[type == MT_F][o * 1024 + (melt_lvl[band] << 5 | (rail ? 30 : 0))] & 3 : 0;
+                        else if (type == MT_F) want = o < nf ? fr[o * 1024 + (melt_lvl[band] << 5 | (rail ? 30 : 0))] & 3 : 0;
                     }
                     if (got != want) { FAIL("kind %s pixel %d frame %d: phase %d, want %d", melt_kinds[kind].name, idx, f, got, want); bad_arm = 1; break; }
                     if (f >= he && f < pe && got) pulses++;
@@ -206,7 +203,7 @@ static void melt_tests(const uint8_t *wbf, size_t wn)
         long hp = 0, np = 0;
         for (int f = he; f < pe; f++) {
             hp += !!melt_ph(0, 5, f); np += !!melt_ph(1, 5, f);
-            if (melt_ph(0, 5, f) != melt_ph(2, 5, f) || melt_ph(0, 5, f) != melt_ph(4, 5, f)) FAIL("MH / RH / F differ in the pre at %d", f);
+            if (melt_ph(0, 5, f) != melt_ph(2, 5, f) || melt_ph(0, 5, f) != melt_ph(3, 5, f)) FAIL("MH / F / D differ in the pre at %d", f);
         }
         if (hp != mcfg->pre / MELT_HAMMER || np) FAIL("%s: hammer pulses %ld (want %d), N %ld", sn[cfg], hp, mcfg->pre / MELT_HAMMER, np);
         /* the rest is idle for every kind and pixel sampled; one one-way move per pixel in the arm */
@@ -219,9 +216,9 @@ static void melt_tests(const uint8_t *wbf, size_t wn)
                 const seq *sq = melt_armseq(0, rail, b);
                 if (sq->n != own_n(rail, melt_lvl[b]) || fabs(own_level(rail, sq->n) - melt_lvl[b]) > 2) FAIL("M arm rail %d band %d: %d frames", rail, b, sq->n);
             }
-        printf("melt %s: history %d steps of %d frames, pre %d, rest %d, arm at frame %d, run %d frames; %ld sampled pixel programs ok, %ld pulses, R mode %d\n",
-               sn[cfg], S, per, mcfg->pre, mcfg->rest, a0, melt_len(), checked, pulses, melt_rmode);
-        free(fr[0]); free(fr[1]);
+        printf("melt %s: history %d steps of %d frames, pre %d, rest %d, arm at frame %d, run %d frames; %ld sampled pixel programs ok, %ld pulses\n",
+               sn[cfg], S, per, mcfg->pre, mcfg->rest, a0, melt_len(), checked, pulses);
+        free(fr);
     }
     /* the engine: the history's first A2 step, and the GC16 from the dithered state to the band levels, frame for frame over a cell */
     melt_select("melttest");
@@ -245,7 +242,7 @@ static void melt_tests(const uint8_t *wbf, size_t wn)
         }
         for (int ly = 0; ly < CELL; ly++)
             for (int lx = 0; lx < CELL; lx++) m_cont[(size_t)(r.y + ly) * PW + r.x + lx] = (uint8_t)melt_gray(melt_lvl[m_band[ly * CELL + lx]]);
-        d = melt_engine_run(&E, r, EPD_GC16, 4, melt_arm0(), 1, &nfr);                      /* (kind F) */
+        d = melt_engine_run(&E, r, EPD_GC16, 2, melt_arm0(), 1, &nfr);                      /* (kind F) */
         if (d) FAIL("melt: the GC16 from the dither: %ld words differ from the engine's frames (%d frames)", d, nfr);
         printf("melt vs engine: GC16 rail -> band levels over cell %d: %d frames, %ld words differ\n", ci, nfr, d);
     }

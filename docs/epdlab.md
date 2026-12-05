@@ -96,7 +96,8 @@ greys. If the rails are surely saturated (the rail hammer: isolated single pulse
 pixel's own rail), a pixel's state is known, so each dithered pixel could go straight
 from its rail to its target grey with a one-way partial drive: no flash, the dither
 "melts". Does that leave (a) no visible dither residue, (b) levels close to GC16's, (c) a
-picture that is stable after 10 minutes? And does the panel's own grey mode do it as well?
+picture that is stable after 10 minutes? (The panel's own grey mode is not compared: the
+device's waveform has none, see below.)
 
 Every cell shows the same picture: four horizontal bands (40 px each, top of the view
 first) of the GC16 levels 26, 22, 18, 14 (0..30, 30 = white), as the daemon's own ordered
@@ -116,15 +117,13 @@ the same frame:
 
 | Condition | Cells | Precondition | Arm |
 |---|---|---|---|
-| `MH` | 5 | H | the own curves (below): n frames from the rail toward the target, one way |
-| `MN` | 5 | N | the same |
-| `RH` | 3 | H | the waveform's own grey mode, rail level -> target level at the device temperature (below) |
-| `RN` | 3 | N | the same |
+| `MH` | 8 | H | the own curves (below): n frames from the rail toward the target, one way |
+| `MN` | 8 | N | the same |
 | `F` | 4 | H | a full GC16, rail level -> target level (the flashing reference) |
 | `D` | 3 | H | nothing: the dither stays (the control, residue at its largest) |
 
 The other 12 cells are empty (no label). `melttest` is the same with a 3-step history, a
-16-frame precondition and 4 frames of rest, and 2 cells per condition: about 1 s of drive.
+16-frame precondition and 4 frames of rest, and 3, 3, 2, 2 cells: about 1 s of drive.
 
 ### The own curves
 
@@ -142,7 +141,7 @@ nearest the target (ties: fewer frames):
 | 3 | 14 | 5 (13.5) | 1 (12.0) |
 
 Approximate on purpose: the suite tells how approximate. The levels are the even ones
-because only those are GC16 states (the strip under the grid is 30 - 2k): the F and R arms
+because only those are GC16 states (the strip under the grid is 30 - 2k): the F arm
 can only reach those, so the targets are 26, 22, 18, 14 and not the 15 / 27 of the first
 sketch. Nothing above 26 is reachable from white (n = 1 is the dead zone, n = 2 lands at
 26), and from black n = 1 already lands at 12, so 14 is the one band where the black rail
@@ -151,25 +150,17 @@ at 0.3 s, 2 at 10 s) is not compensated: that is what the 10-minute judgment sho
 
 ### The waveform's modes
 
-The start looks at modes 5, 4, 3 (GLD16, GLR16, GL16 of a mode version 0x19 file) at the
-device temperature and uses the first whose rail -> level moves never turn back (no
-opposite-direction frame) and differ from GC16's; none such: GLD16 anyway, and the start
-prints and the log keeps which (`GLASSINE_EPDLAB_RMODE=n` forces a mode). GLD16 first
-because it is the reduced-flash grey mode made for dithered pictures.
-
-On the Note Air 1's own waveform file (checked on the host: modes 2 to 5 are 38 frames at
-24 C) the modes 3, 4 and 5 are frame for frame identical to each other and to GC16 for
-every transition except the near-white same-level ones (29 and 30), so for the dither's
-rail -> grey moves there is **no non-flashing grey mode**: the R arms drive exactly what
-GC16 drives (77 opposite-direction frames over the 8 moves: it flashes). `RH` is then `F`
-repeated, and `RN` is `F` after N instead of H (so it measures whether the hammer matters
-for GC16). The start prints this note. DU (22 frames) only reaches black and white, DU4 only
-four levels (0, 10, 20, 30).
+The device's own waveform file has no non-flashing grey mode for these moves: its modes 3,
+4 and 5 (GL16, GLR16, GLD16) are frame for frame identical to each other and to GC16 (38
+frames at 24 C), except for 9 near-white same-level transitions (29 and 30). A rail -> grey
+move in any of them flashes (a black stretch and a white stretch in one transition). DU only
+reaches black and white, DU4 only four levels (0, 10, 20, 30). So there is no arm for the
+panel's own grey mode; the suite compares the own-curve melt with GC16 only.
 
 ### Deviations from the plain wish
 
-- The cell counts are MH 5, MN 5, RH 3, RN 3, F 4, D 3 (23 cells), not 4, 4, 4, 4, 4, 3:
-  on the file above RH repeats F, so the melt arms (the question) got the cells.
+- The cell counts are MH 8, MN 8, F 4, D 3 (23 cells): an arm for the panel's own grey
+  mode would only repeat F (see above), so its cells went to the melt arms.
 - All pixels pulse in the same frame in the hammer; the daemon's hammer may stagger them.
 - D is given the H precondition (like F), so F against D differs only by the GC16.
 - The history shifts the pattern only: the bands stay put (a pixel keeps its band's

@@ -32,9 +32,9 @@
  *            the daemon's ordered dither shown by A2 and shifted by a few px per step (a
  *            scroll's history), then a precondition (H: ~3 s of isolated single pulses into
  *            each pixel's own rail, 1:7, the rail hammer; N: idle), 1 s rest, then the arm:
- *            MH/MN the own curves (n frames from the rail toward the target), RH/RN the
- *            waveform's own grey mode rail -> level, F full GC16 (flashing reference, after
- *            H), D nothing (the dither stays). MH 5, MN 5, RH 3, RN 3, F 4, D 3 cells.
+ *            MH/MN the own curves (n frames from the rail toward the target), F full
+ *            GC16 (flashing reference, after H), D nothing (the dither stays). MH 8, MN 8,
+ *            F 4, D 3 cells (the device waveform has no non-flashing grey mode to compare).
  *            Judge: the labels with visible dither texture or a clearly different tone.
  *   melttest the melt suite, seconds long (a pipeline check)
  *   dc       (the new one) from the calibrated white. C: nothing (4). Dn: a white-ward
@@ -139,9 +139,9 @@ static const cond suite_dctest[] = {
     { "C", 4 }, { "D30", 3 }, { "D60", 3 }, { "D30P", 3 }, { "D60P", 3 }, { NULL, 0 } };
 
 static const cond suite_melt[] = {
-    { "MH", 5 }, { "MN", 5 }, { "RH", 3 }, { "RN", 3 }, { "F", 4 }, { "D", 3 }, { NULL, 0 } };
+    { "MH", 8 }, { "MN", 8 }, { "F", 4 }, { "D", 3 }, { NULL, 0 } };
 static const cond suite_melttest[] = {
-    { "MH", 2 }, { "MN", 2 }, { "RH", 2 }, { "RN", 2 }, { "F", 2 }, { "D", 2 }, { NULL, 0 } };
+    { "MH", 3 }, { "MN", 3 }, { "F", 2 }, { "D", 2 }, { NULL, 0 } };
 
 static const cond *suite_of(const char *s)
 {
@@ -376,8 +376,8 @@ static int compile_dc(const char *c, seq *s)
  *            frame); N: idle for the same time;
  *   rest     idle;
  *   arm      M: the own curves, n frames toward the target from the rail (one way);
- *            R: the waveform's own transition rail -> target in the chosen grey mode;
- *            F: the same in GC16 (the flashing reference); D: nothing (the dither stays).
+ *            F: the waveform's GC16 transition rail -> target (the flashing reference);
+ *            D: nothing (the dither stays).
  * The arms start at the same frame in every cell. */
 #define MELT_DX 3               /* px the dither shifts per history step */
 #define MELT_HAMMER 8           /* pre: a pulse every 8th frame (1:7) */
@@ -388,10 +388,10 @@ static const melt_cfg melt_cfg_full = { 11, 10, 256, 85 };      /* 2.6 s history
 static const melt_cfg melt_cfg_test = { 3, 2, 16, 4 };
 static const melt_cfg *mcfg = &melt_cfg_full;
 
-enum { MT_M, MT_R, MT_F, MT_D };        /* arm types */
+enum { MT_M, MT_F, MT_D };        /* arm types */
 static const struct { const char *name; int type, hammer; } melt_kinds[] = {
-    { "MH", MT_M, 1 }, { "MN", MT_M, 0 }, { "RH", MT_R, 1 }, { "RN", MT_R, 0 }, { "F", MT_F, 1 }, { "D", MT_D, 1 } };
-#define MELT_NKIND 6
+    { "MH", MT_M, 1 }, { "MN", MT_M, 0 }, { "F", MT_F, 1 }, { "D", MT_D, 1 } };
+#define MELT_NKIND 4
 
 static int melt_kind(const char *c)
 {
@@ -430,67 +430,34 @@ static int melt_gray(int level) { return 255 - 17 * (30 - level) / 2; }       /*
 
 /* the tables: [rail][band], rail 1 = white (level 30), 0 = black (level 0) */
 static seq m_own[2][MB];                /* M: n frames toward the target */
-static seq m_arm[2][2][MB];             /* [0] R, [1] F: the waveform's rail -> level frames */
-static int melt_ok, melt_rmode = -1, melt_ropp, melt_rsame;      /* the R mode, its opposite-direction frames over the 8 moves, 1 = frame-identical to GC16's */
+static seq m_arm[2][MB];                /* F: the waveform's GC16 rail -> level frames */
+static int melt_ok;
 
-/* the frames of a mode for rail -> band level, one way if the pixel never turns back */
-static int melt_tab(const uint8_t *fr, int nf, seq tab[2][MB], int *opp)
+/* the frames of GC16 for rail -> band level */
+static void melt_tab(const uint8_t *fr, int nf, seq tab[2][MB])
 {
-    if (opp) *opp = 0;
     for (int rail = 0; rail < 2; rail++)
         for (int b = 0; b < MB; b++) {
             tab[rail][b].n = 0;
-            for (int k = 0; k < nf; k++) {
-                int ph = fr[k * 1024 + (melt_lvl[b] << 5 | (rail ? 30 : 0))] & 3;
-                put(&tab[rail][b], ph, 1);
-                if (opp && ph && ph != (rail ? 1 : 2)) (*opp)++;      /* from white only black frames are the way, from black white */
-            }
+            for (int k = 0; k < nf; k++) put(&tab[rail][b], fr[k * 1024 + (melt_lvl[b] << 5 | (rail ? 30 : 0))] & 3, 1);
         }
-    return 0;
 }
 
-/* the waveform's tables: F = GC16; R = the first of GLD16, GLR16, GL16 (modes 5, 4, 3: the grey modes
- * meant for updates without the flash; "D" = made for dithered pictures) whose rail -> level moves never
- * turn back and differ from GC16's; none such: the first that exists (and melt_rsame / melt_ropp say so).
- * GLASSINE_EPDLAB_RMODE=n forces a mode. 0, or -1 if the waveform lacks GC16. */
+/* the waveform's tables: F = GC16 (the device's grey modes 3, 4, 5 equal it for these moves: docs/epdlab.md).
+ * 0, or -1 if the waveform lacks GC16. */
 static int melt_load(const epd_wbf *w, int temp)
 {
     melt_ok = 0;
     for (int rail = 0; rail < 2; rail++)
         for (int b = 0; b < MB; b++) {
             m_own[rail][b].n = 0;
-            int n = own_n(rail, melt_lvl[b]);
-            put(&m_own[rail][b], rail ? 1 : 2, n);
+            put(&m_own[rail][b], rail ? 1 : 2, own_n(rail, melt_lvl[b]));
         }
     uint8_t *g;
     int ng = epd_wbf_frames(w, EPD_GC16, temp, &g);
     if (ng <= 0) return -1;
-    melt_tab(g, ng, m_arm[1], NULL);
-    const char *ev = getenv("GLASSINE_EPDLAB_RMODE");
-    int cand[3] = { 5, 4, 3 }, nc = 3, pick = -1, popp = 0, psame = 0;
-    if (ev && atoi(ev) > 0) { cand[0] = atoi(ev); nc = 1; }
-    static seq tmp[2][MB];
-    for (int i = 0; i < nc; i++) {
-        uint8_t *fr;
-        if (cand[i] >= w->modes) continue;
-        int nf = epd_wbf_frames(w, cand[i], temp, &fr);
-        if (nf <= 0) continue;
-        int opp, same = 1;
-        melt_tab(fr, nf, tmp, &opp);
-        free(fr);
-        for (int rail = 0; rail < 2 && same; rail++)
-            for (int b = 0; b < MB && same; b++)
-                if (tmp[rail][b].n != m_arm[1][rail][b].n || memcmp(tmp[rail][b].ph, m_arm[1][rail][b].ph, (size_t)tmp[rail][b].n)) same = 0;
-        int good = !opp && !same;
-        if (pick < 0 || good) {
-            pick = cand[i]; popp = opp; psame = same;
-            for (int rail = 0; rail < 2; rail++) for (int b = 0; b < MB; b++) { m_arm[0][rail][b].n = 0; cat(&m_arm[0][rail][b], &tmp[rail][b]); }
-        }
-        if (good) break;
-    }
+    melt_tab(g, ng, m_arm);
     free(g);
-    if (pick < 0) return -1;
-    melt_rmode = pick; melt_ropp = popp; melt_rsame = psame;
     melt_ok = 1;
     return 0;
 }
@@ -524,8 +491,7 @@ static const seq *melt_armseq(int kind, int rail, int band)
 {
     switch (melt_kinds[kind].type) {
     case MT_M: return &m_own[rail][band];
-    case MT_R: return &m_arm[0][rail][band];
-    case MT_F: return &m_arm[1][rail][band];
+    case MT_F: return &m_arm[rail][band];
     }
     return NULL;
 }
@@ -936,14 +902,6 @@ static int lab_run(const plan *p, const char *wbf, int celsius)
     return rc;
 }
 
-/* what the waveform gives the melt's R arms (the start prints it, the log keeps it) */
-static void melt_note(char *b, size_t n)
-{
-    snprintf(b, n, "melt: the R arms use waveform mode %d (%s): %d opposite-direction frames over the 8 rail -> level moves%s",
-             melt_rmode, melt_rmode == 5 ? "GLD16" : melt_rmode == 4 ? "GLR16" : melt_rmode == 3 ? "GL16" : "?", melt_ropp,
-             melt_rsame ? "; its frames are IDENTICAL to GC16's for these moves, so RH/RN repeat F's drive (after H / N)" : "");
-}
-
 static int serve(char **argv)
 {
     back_argv = argv;
@@ -962,7 +920,6 @@ static int serve(char **argv)
     if (e) { logf_(e == -2 ? "failed: the waveform's A2 codes are not 2 white / 1 black" : "failed: waveform %s", wbf); back(); }
     const char *bad = NULL;
     if (lab_compile(&p, &bad)) { logf_("failed: condition %s", bad); back(); }
-    if (is_melt(p.suite)) { char nb[300]; melt_note(nb, sizeof nb); logf_("%s", nb); }
     alarm((unsigned)(lab_drive_s() * 1.3 + 120));
     int rc = lab_run(&p, wbf, celsius);
     alarm(0);
@@ -1023,7 +980,6 @@ static int start(const char *suite, unsigned seed, int dry)
     double drive = lab_drive_s();
     printf("suite %s, seed %u%s: %d frames: the drive takes ~%.1f min (%.0f ms a frame), ~%.1f min with the calibration; "
            "battery %d %%\n", suite, seed, dry ? ", DRY RUN" : "", epdlab.total, drive / 60, FRAME_MS, (drive + CALIB_S) / 60, bat);
-    if (is_melt(suite)) { char nb[300]; melt_note(nb, sizeof nb); printf("%s\n", nb); }
     if (plan_write(&p)) { perror(plan_path); return 1; }
     unlink(status_path);
     unlink(judge_path);
