@@ -14,6 +14,11 @@
  *      >= 2 N frames apart; on a fully resting panel every pixel pulses once in N cycles
  *   c. (the GPU against this twin: epd-stagger-test.c with STAG_HIDLE, run.sh)
  *   d. the levels at the end of the scroll are those of the run without the rule
+ *   e. the payback knobs (dc_wide, dc_pay_rest, dc_pay_sep, hammer_sat; all 0 above): the 16-bit record
+ *      saturates, a resting pixel whose rail pays its debt is paid down and no other is touched (no frame,
+ *      no stale mark), an arrival does not discard the payback owed in its own counter (the same scene
+ *      with the shared counter loses it), hammer_sat stops a pixel's pulses after M and an arrival
+ *      starts its count again; knobs on, the scroll still leaves every level at its target
  * The time a frame is printed for the scroll, rule off and on. */
 #include <stdio.h>
 #include <stdint.h>
@@ -144,6 +149,28 @@ static cad_t cadence(int htop, int hidle)
     return c;
 }
 
+static void s_set(uint32_t *pl, size_t o, int sh, int v) { pl[o] = v ? pl[o] | 1u << sh : pl[o] & ~(1u << sh); }
+static int dc_of(const bp4_state *s, int x, int y, int wide)
+{
+    size_t o = (size_t)y * BP_NK + x / 32;
+    int sh = 31 - x % 32, v = 0;
+    for (int i = 0; i < 8; i++) v |= bit(s->dc[i], o, sh) << i | (wide ? bit(s->dch[i], o, sh) << (8 + i) : 0);
+    return wide ? (int16_t)v : (int8_t)v;
+}
+/* the record with the accumulator folded in (what the next visit makes of it) */
+static int full_dc(const bp4_state *s, int x, int y, int wide)
+{
+    size_t o = (size_t)y * BP_NK + x / 32;
+    int sh = 31 - x % 32, a = ac_of(s, o, sh);
+    return dc_of(s, x, y, wide) + (a >= 16 ? a - 32 : a);
+}
+static int sat_of(const bp4_state *s, int x, int y)
+{
+    size_t o = (size_t)y * BP_NK + x / 32;
+    int sh = 31 - x % 32;
+    return bit(s->sat[0], o, sh) | bit(s->sat[1], o, sh) << 1 | bit(s->sat[2], o, sh) << 2;
+}
+
 int main(void)
 {
     uint64_t h0 = run_hash(0, NULL);
@@ -264,12 +291,200 @@ int main(void)
                      a->fpa, b->fpa, a->kidle_pa, b->kidle_pa, a->lat, b->lat);
         }
     }
+    /* e. the payback knobs */
+    {
+        /* e0. the planes of a pixel */
+        #define PXO(x, y) ((size_t)(y) * BP_NK + (x) / 32)
+        #define PXS(x) (31 - (x) % 32)
+        epd_stag_par pw_ = par(0);
+        (void)pw_;
+        /* e1. saturation: the visit's add, 8 and 16 bits */
+        for (int wide = 0; wide < 2; wide++) {
+            static const struct { int dc, ac, want8, want16; } sc[] = {
+                { 125, 10, 127, 135 }, { -120, -16, -127, -136 }, { -127, -1, -127, -128 }, { 127, 15, 127, 142 },
+                { 32765, 10, 127, 32767 }, { -32760, -16, -127, -32767 }, { -32767, -1, -127, -32767 }, { 0, -16, -16, -16 }, { 100, 5, 105, 105 },
+            };
+            for (unsigned k = 0; k < sizeof sc / sizeof *sc; k++) {
+                bp4_state S1;
+                epd_stag_par p = par(0);
+                p.dcwide = wide;
+                if (start(&S1)) exit(2);
+                int dcv = wide ? sc[k].dc : sc[k].dc > 127 ? 127 : sc[k].dc < -127 ? -127 : sc[k].dc;
+                size_t o = PXO(40, 40);
+                int sh = PXS(40), acv = sc[k].ac & 31;
+                for (int i = 0; i < 8; i++) { s_set(S1.dc[i], o, sh, dcv >> i & 1); s_set(S1.dch[i], o, sh, wide ? dcv >> (8 + i) & 1 : 0); }
+                for (int i = 0; i < 5; i++) s_set(S1.ac[i], o, sh, acv >> i & 1);
+                bp4_visit_word(&S1, &p, o);
+                int got = dc_of(&S1, 40, 40, wide);
+                int want = wide ? sc[k].want16 : sc[k].want8;
+                if (wide && want > 32767) want = 32767;
+                if (wide && want < -32767) want = -32767;
+                if (!wide) want = want > 127 ? 127 : want < -127 ? -127 : want;
+                if (got != want) FAIL("e1: %s: dc %d + acc %d = %d, want %d", wide ? "16 bits" : "8 bits", dcv, sc[k].ac, got, want);
+                bp4_free(&S1);
+            }
+        }
+        printf("e1: the record saturates at +-127 (8 bits) and +-32767 (16 bits), -128 never\n");
+        /* e2. dc_pay_rest: the four corners (rail pays, rail does not pay) */
+        for (int wide = 0; wide < 2; wide++) {
+            bp4_state S2;
+            bp_masks m;
+            epd_stag_par p = par(0);
+            p.dcwide = wide; p.payrest = 3;
+            const int D0 = wide ? 90 : 30;
+            if (start(&S2) || bp_masks_make(&m, &p)) exit(2);
+            struct { int x0, y0, black, dc; } rg[4] = { { 100, 100, 1, D0 }, { 300, 100, 1, -D0 }, { 100, 400, 0, -D0 }, { 300, 400, 0, D0 } };
+            for (int r = 0; r < 4; r++)
+                for (int y = rg[r].y0; y < rg[r].y0 + 32; y++)
+                    for (int x = rg[r].x0; x < rg[r].x0 + 100; x++) {
+                        size_t o = PXO(x, y);
+                        int sh = PXS(x);
+                        if (rg[r].black) { s_set(S2.lw, o, sh, 0); s_set(S2.tb, o, sh, 0); }
+                        for (int i = 0; i < 8; i++) { s_set(S2.dc[i], o, sh, rg[r].dc >> i & 1); s_set(S2.dch[i], o, sh, rg[r].dc >> (8 + i) & 1); }
+                    }
+            const int cycles = wide ? 240 : 120;
+            long lastsum[4] = { 0, 0, 0, 0 };
+            int mono = 1;
+            for (int f = 0; f < 2 * cycles; f++) {
+                bp4_rows(&S2, &m, &p, bp4_vm(&p), (uint32_t)f, TPL, W1, 0, EPD_H);
+                if (f % 8 == 7) {
+                    for (int r = 0; r < 4; r++) {
+                        long sm = 0;
+                        for (int y = rg[r].y0; y < rg[r].y0 + 32; y++)
+                            for (int x = rg[r].x0; x < rg[r].x0 + 100; x += 7) sm += abs(full_dc(&S2, x, y, wide));
+                        if ((r == 0 || r == 2) && lastsum[r] && sm > lastsum[r]) mono = 0;
+                        lastsum[r] = sm;
+                    }
+                }
+            }
+            long bad_paid = 0, bad_kept = 0, bad_other = 0, bad_rail = 0;
+            for (int y = 0; y < EPD_H; y++)
+                for (int x = 0; x < EPD_W; x++) {
+                    int in = -1;
+                    for (int r = 0; r < 4; r++) if (x >= rg[r].x0 && x < rg[r].x0 + 100 && y >= rg[r].y0 && y < rg[r].y0 + 32) in = r;
+                    int d = full_dc(&S2, x, y, wide);
+                    size_t o = PXO(x, y);
+                    int sh = PXS(x);
+                    if (bit(S2.lw, o, sh) != bit(S2.tb, o, sh)) bad_rail++;
+                    if (in == 0 || in == 2) { if (abs(d) > 2 || (in == 0 ? d < 0 : d > 0)) bad_paid++; }
+                    else if (in == 1 || in == 3) { if (d != rg[in].dc) bad_kept++; }
+                    else if (d) bad_other++;
+                }
+            long nst = 0;
+            for (size_t o = 0; o < BP_NW; o++) nst += __builtin_popcount(S2.st[o]);
+            printf("e2: %s record: rail pays: |debt| <= 2 left in all but %ld px; rail does not pay: %ld px changed; elsewhere %ld; %ld stale marks\n", wide ? "16-bit" : "8-bit", bad_paid, bad_kept, bad_other, nst);
+            if (bad_paid) FAIL("e2: %ld pixels whose rail pays still owe more than 2 frames (or went past 0)", bad_paid);
+            if (bad_kept) FAIL("e2: %ld pixels whose rail does not pay were driven (a frame into the wrong direction)", bad_kept);
+            if (bad_other || bad_rail) FAIL("e2: pixels outside the regions changed (%ld) or left their rail (%ld)", bad_other, bad_rail);
+            if (nst) FAIL("e2: %ld stale marks: a payback frame into the rail a pixel rests at must not mark it", nst);
+            if (!mono) FAIL("e2: the debt of a paid region rose during the run");
+            bp4_free(&S2); bp_masks_free(&m);
+        }
+        /* e3. dc_pay_sep: an arrival does not discard the payback owed */
+        {
+            int fin[2];
+            for (int sep = 0; sep < 2; sep++) {
+                bp4_state S3;
+                bp_masks m;
+                epd_stag_par p = par(0);
+                p.htop = 0; p.paysep = sep;
+                if (start(&S3) || bp_masks_make(&m, &p)) exit(2);
+                const int X = 500, Y = 700;
+                size_t o = PXO(X, Y);
+                int sh = PXS(X);
+                if (sep) { s_set(S3.pw[0], o, sh, 1); s_set(S3.pw[1], o, sh, 1); s_set(S3.pwd, o, sh, 1); }    /* (3 frames owed on the white rail) */
+                else { s_set(S3.ow[0], o, sh, 1); s_set(S3.ow[1], o, sh, 1); }                               /* (the same in the shared counter) */
+                for (int f = 0; f < 2 * 60; f++) {
+                    if (f == 0) s_set(S3.tb, o, sh, 0);              /* arrival 1: towards black, before the owed frames are paid */
+                    if (f == 4) s_set(S3.tb, o, sh, 1);              /* arrival 2: back */
+                    bp4_rows(&S3, &m, &p, bp4_vm(&p), (uint32_t)f, TPL, W1, 0, EPD_H);
+                    if (sep && f == 1 && !(bit(S3.pw[0], o, sh) && bit(S3.pw[1], o, sh))) FAIL("e3: arrival 1 discarded the owed payback");
+                    if (sep && f == 5 && !(bit(S3.pw[0], o, sh) && bit(S3.pw[1], o, sh))) FAIL("e3: arrival 2 discarded the owed payback");
+                }
+                fin[sep] = full_dc(&S3, X, Y, 0);
+                if (!bit(S3.lw, o, sh) || bit(S3.ow[0], o, sh) || bit(S3.ow[1], o, sh) || bit(S3.pw[0], o, sh) || bit(S3.pw[1], o, sh)) FAIL("e3: sep %d: the pixel is not at rest at white with nothing owed", sep);
+                bp4_free(&S3); bp_masks_free(&m);
+            }
+            printf("e3: after two arrivals the record is %d with the shared counter (the owed frames were replaced) and %d with its own (+%d: they were paid)\n", fin[0], fin[1], fin[1] - fin[0]);
+            if (fin[1] - fin[0] != 3) FAIL("e3: the owed payback is 3 white frames: record %d vs %d", fin[1], fin[0]);
+        }
+        /* e4. hammer_sat */
+        for (int M = 0; M < 2; M++) {
+            const int HS = 3;
+            bp4_state S4;
+            bp_masks m;
+            epd_stag_par p = par(2);
+            p.hsat = M ? HS : 0;
+            if (start(&S4) || bp_masks_make(&m, &p)) exit(2);
+            memcpy(S4.dm, S4.tb, BP_NW * 4);                       /* (every pixel driven in the run) */
+            const int BX = 700, BY = 300;
+            long wrongmid = 0, resume = 0;
+            for (int f = 0; f < 2 * 80; f++) {
+                if (f == 2 * 40) for (int y = BY; y < BY + 40; y++) for (int x = BX; x < BX + 64; x++) s_set(S4.tb, PXO(x, y), PXS(x), 0);
+                if (f == 2 * 40 + 8) for (int y = BY; y < BY + 40; y++) for (int x = BX; x < BX + 64; x++) s_set(S4.tb, PXO(x, y), PXS(x), 1);
+                bp4_rows(&S4, &m, &p, bp4_vm(&p), (uint32_t)f, TPL, W1, 0, EPD_H);
+                if (M && f == 2 * 30) {                            /* the count stands at M everywhere, except in the pixels not yet at rest */
+                    for (int y = 0; y < EPD_H; y += 3) for (int x = 0; x < EPD_W; x += 5) if (sat_of(&S4, x, y) != HS) wrongmid++;
+                }
+                if (M && f == 2 * 40 + 3) {                        /* the block was hit by an arrival: its count started again */
+                    for (int y = BY; y < BY + 40; y++) for (int x = BX; x < BX + 64; x++) if (sat_of(&S4, x, y) != 0 && sat_of(&S4, x, y) != 1) resume++;
+                }
+            }
+            long atm = 0, tot = 0, blk = 0;
+            for (int y = 0; y < EPD_H; y += 3)
+                for (int x = 0; x < EPD_W; x += 5) { tot++; atm += sat_of(&S4, x, y) == HS; }
+            for (int y = BY; y < BY + 40; y++) for (int x = BX; x < BX + 64; x++) blk += sat_of(&S4, x, y) == HS;
+            long dcsum = 0, dcmax = 0;
+            for (int y = 0; y < EPD_H; y += 3) for (int x = 0; x < EPD_W; x += 5) if (!(x >= BX && x < BX + 64 && y >= BY && y < BY + 40)) { int d = full_dc(&S4, x, y, 0); dcsum += d; if (d > dcmax) dcmax = d; }
+            printf("e4: hammer_sat=%d: %ld of %ld sampled px at count %d at the end; the block after its arrivals: %ld of %d; the record of the rest: max %ld (a pixel pulsed %ld times at most)\n",
+                   p.hsat, atm, tot, HS, blk, 40 * 64, dcmax, dcmax);
+            if (M) {
+                if (atm != tot || blk != 40 * 64) FAIL("e4: the count did not stand at %d everywhere at the end", HS);
+                if (wrongmid) FAIL("e4: %ld pixels had not saturated after 30 cycles", wrongmid);
+                if (resume) FAIL("e4: %ld pixels of the arrived block kept their old count", resume);
+                if (dcmax != HS) FAIL("e4: a pixel got %ld pulses, not %d (the record counts +1 a white pulse)", dcmax, HS);
+            } else if (dcmax <= HS) FAIL("e4: without the knob the pulses went on: max %ld", dcmax);
+            (void)dcsum;
+            bp4_free(&S4); bp_masks_free(&m);
+        }
+        /* e5. the knobs on a scroll: the levels at the end are the targets, and the knobs off equal the frozen frames (a above) */
+        {
+            const struct { const char *n; int wide, rest, sep, sat; } kc[] = { { "dc_wide", 1, 0, 0, 0 }, { "dc_pay_rest=3", 0, 3, 0, 0 }, { "dc_pay_sep", 0, 0, 1, 0 },
+                                                                              { "hammer_sat=3", 0, 0, 0, 3 }, { "all (wide, rest 2, sep, sat 2)", 1, 2, 1, 2 } };
+            uint64_t hf0 = 0xcbf29ce484222325ULL;
+            for (int k = -1; k < 5; k++) {
+                bp4_state S5;
+                bp_masks m;
+                epd_stag_par p = par(8);
+                if (k >= 0) { p.dcwide = kc[k].wide; p.payrest = kc[k].rest; p.paysep = kc[k].sep; p.hsat = kc[k].sat; }
+                uint64_t h = 0xcbf29ce484222325ULL;
+                if (start(&S5) || bp_masks_make(&m, &p)) exit(2);
+                for (int f = 0; f < 2 * (SC + REST); f++) {
+                    if (f % 2 == 0 && f / 2 < SC) set_tb(&S5, 5 * (f / 2));
+                    bp4_rows(&S5, &m, &p, bp4_vm(&p), (uint32_t)f, TPL, W1, 0, EPD_H);
+                    h = fnv(h, W1, sizeof W1);
+                }
+                long dif = 0;
+                for (size_t o = 0; o < BP_NW; o++) dif += __builtin_popcount(S5.lw[o] ^ S5.tb[o]);
+                long owed = 0;
+                for (size_t o = 0; o < BP_NW; o++) owed += __builtin_popcount(S5.ow[0][o] | S5.ow[1][o] | S5.pw[0][o] | S5.pw[1][o] | S5.op[0][o] | S5.op[1][o] | S5.op[2][o] | S5.op[3][o]);
+                if (k < 0) hf0 = h;
+                printf("e5: scroll with hammer_idle=8%s%s: frames %s the knobs' off frames; %ld px short of their target, %ld with frames owed at the end\n", k >= 0 ? " + " : "", k >= 0 ? kc[k].n : "",
+                       h == hf0 ? "==" : "differ from", dif, owed);
+                if (dif || owed) FAIL("e5: the run did not come to rest on its targets");
+                if ((k == 0 || k == 2) && h != hf0) FAIL("e5: %s alone changed the scroll's frames (nothing in it owes or pays more than 127)", kc[k].n);
+                bp4_free(&S5); bp_masks_free(&m);
+            }
+        }
+    }
     /* the time of a frame on the scroll: the rule off and on (this host, one thread) */
-    for (int hi = 0; hi < 3; hi++) {
-        int N = hi == 0 ? 0 : hi == 1 ? 8 : 3;
+    for (int hi = 0; hi < 5; hi++) {
+        int N = hi == 0 ? 0 : hi == 1 ? 8 : hi == 2 ? 3 : 8;
         bp4_state S;
         bp_masks m;
         epd_stag_par p = par(N);
+        if (hi == 3) p.dcwide = 1, p.payrest = 3, p.paysep = 1, p.hsat = 3;           /* (all four knobs) */
+        if (hi == 4) p.dcwide = 1;
         if (start(&S) || bp_masks_make(&m, &p)) exit(2);
         double t = 0, ts = 0;
         int ns = 0, nr = 0;
@@ -280,7 +495,7 @@ int main(void)
             double d = now_s() - t0;
             if (f < 2 * SC) { t += d; ns++; } else { ts += d; nr++; }
         }
-        printf("time a frame, hammer_idle=%d: scroll %.2f ms, resting %.2f ms\n", N, 1e3 * t / ns, 1e3 * ts / nr);
+        printf("time a frame, hammer_idle=%d%s: scroll %.2f ms, resting %.2f ms\n", N, hi == 3 ? " + dc_wide dc_pay_rest=3 dc_pay_sep hammer_sat=3" : hi == 4 ? " + dc_wide" : "", 1e3 * t / ns, 1e3 * ts / nr);
         bp4_free(&S); bp_masks_free(&m);
     }
 #endif

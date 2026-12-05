@@ -3112,7 +3112,8 @@ static void lane_start(epd_stream *s)
     s->stg.p = (epd_stag_par){ .G = 2, .n = 1, .ctl = epd_stream_stag_ctl, .pay = epd_stream_stag_pay, .K = epd_stream_stag_k, .sidle = epd_stream_stag_sidle,
                                .dither = 0, .R = s->e.op_r ? s->e.op_r : 9, .payrule = epd_stream_stag_payrule != 0,
                                .pcap = pcap <= 0 || pcap > EPD_STAG_PCAP ? EPD_STAG_PCAP : pcap, .htop = epd_stream_stag_htop,
-                               .hidle = epd_stream_stag_hidle,
+                               .hidle = epd_stream_stag_hidle, .dcwide = epd_stream_stag_dcwide, .payrest = epd_stream_stag_payrest,
+                               .paysep = epd_stream_stag_paysep, .hsat = epd_stream_stag_hsat,
                                .stripe = epd_stream_stag_stripe, .blocks = epd_stream_stag_blocks,
                                .cellw = epd_stream_stag_cellw, .cellh = epd_stream_stag_cellh,
                                .cellord = epd_stream_stag_cellord };
