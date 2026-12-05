@@ -1389,6 +1389,9 @@ static void gpu_part(int frames)
         { "daily: scroll A2/2", 2, 1, 3, 0, 0, 6, 8, 1 | 128 | 512 },
         { "daily: static", 2, 1, 3, 0, 0, 0, 8, 1 | 128 | 512 | 1024 },
         { "daily: window", 2, 1, 3, 0, 0, 6, 8, 1 | 64 | 128 | 512 },
+        /* (pr 1 << 24: the scroll pauses, 24 frames still after every 24 scrolling: the maintenance visit and the
+         * hammer over a mostly resting panel; by name only, STAG_ONLY=pauses: the timing line of this scenario is the one to compare) */
+        { "rest: scroll + pauses", 2, 1, 3, 0, 0, 6, 8, 1 | 128 | 512 | 1 << 24 },
         /* (not the daily path: its stripes off, the blue-noise groups; ) */
         { "daily-bn: scroll A2/2, stripe 0", 2, 1, 3, 0, 0, 6, 8, 1 | 128 },
         { "daily-bn: window, stripe 0", 2, 1, 3, 0, 0, 6, 8, 1 | 64 | 128 },
@@ -1469,6 +1472,7 @@ static void gpu_part(int frames)
     int ndaily = 0;                             /* (daily scenarios run: their hand-back after the table) */
     for (unsigned k = 0; k < (tonly ? 0 : sizeof sc / sizeof *sc); k++) {
         if (only && !strstr(sc[k].name, only)) continue;
+        if (!strncmp(sc[k].name, "rest:", 5) && !only) continue;   /* (by name only: its lines are not in the fixed reference values) */
         long b0 = bad;
         hs_g = hs_c = HS_0;
         y0 = 0;                                 /* (each scenario from the page top: the same alone or in the table) */
@@ -1486,6 +1490,7 @@ static void gpu_part(int frames)
             if (getenv("STAG_PAYREST")) p.payrest = atoi(getenv("STAG_PAYREST")); /* (dc_pay_rest=N: the visit pays resting pixels) */
             if (getenv("STAG_PAYSEP")) p.paysep = atoi(getenv("STAG_PAYSEP"));    /* (dc_pay_sep=1: payback in its own counter) */
             if (getenv("STAG_HSAT")) p.hsat = atoi(getenv("STAG_HSAT"));          /* (hammer_sat=M: the pulses stop after M) */
+            if (getenv("STAG_ROTATE")) { int r = (int)k % 6; p.dcwide = r & 1; p.hsat = r >> 1 & 1 ? 3 : 0; p.paysep = r == 4; p.payrest = r == 5 ? 2 : 0; }   /* (STAG_ROTATE: a different knob set each scenario: the programs switch between runs) */
         }
         long odd = 0;                           /* (payrule: pixels seen with a budget) */
         long gl0 = 0;                           /* (greys at entry: a flip from the rails keeps no budget) */
@@ -1528,7 +1533,7 @@ static void gpu_part(int frames)
                 evs = 3; full = 1;
                 memset(MK, 1, EPD_NPX);
             }
-            int upd = f % 3 == 0 && !((sc[k].pr & 64) && f >= frames / 2 && f > 0) && !((sc[k].pr & 1024) && f > 0);   /* new content every 3rd frame (a 28 fps app) */
+            int upd = f % 3 == 0 && !((sc[k].pr & (1 << 24)) && f % 48 >= 24) && !((sc[k].pr & 64) && f >= frames / 2 && f > 0) && !((sc[k].pr & 1024) && f > 0);   /* new content every 3rd frame (a 28 fps app) */
             if (upd || full) {
                 epd_rect r = { 0, 0, EPD_W, EPD_H };
                 if (upd) {
@@ -1625,6 +1630,7 @@ static void gpu_part(int frames)
     }
     if (gframes) printf("GPU vs CPU: %ld frames, %ld bad; GPU %.2f ms a frame (incl. readback), CPU %.2f\n", gframes, words_bad,
            t_gpu / gframes * 1e3, t_cpu / gframes * 1e3);
+    if (getenv("STAG_SCEN_ONLY")) { epd_gpu_close(g); return; }   /* (the scenarios' own timing lines only) */
     if (HSH) {                                  /* (the reference values only: the timed parts below are not deterministic) */
         free(pg);
         free(TG); free(LD); free(MK); free(PU);
