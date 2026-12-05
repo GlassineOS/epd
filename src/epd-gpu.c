@@ -212,9 +212,10 @@ struct epd_gpu {
          * (pp), visit (pv), drive (pd[direct]); on 0 not tried, 1 ready, -1
          * not available (ctl 3 runs); park: S parked at the next frame */
         struct {
-            int on, wx, wy, dlead, park, mkey, kid, uber;
+            int on, wx, wy, dlead, park, kid, uber, hn;
+            long long mkey;                   /* (bp_masks_key) */
             GLuint S, Q, GM, fbS, ppk, pp, pv, pl, pd[2], pu[2], tq[4];
-            GLint u_box, u_vr, u_vpar, u_l[2], u_d[2][6], u_u[2][3];   /* (pu: R, pass, g0) */
+            GLint u_box, u_vr, u_vpar, u_l[2], u_d[2][7], u_u[2][3];   /* (pu: R, pass, g0) */
         } b4;
     } sg;
 };
@@ -2066,7 +2067,7 @@ static const char *b4_lane_cs =
     "    imageStore(S, c + ivec2(0, 3 * LH), e);\n"
     "    imageStore(S, c + ivec2(0, 4 * LH), d0);\n"
     "    imageStore(S, c + ivec2(0, 5 * LH), d1);\n"
-    "    imageStore(S, c + ivec2(0, 6 * LH), uvec4(st, pk, l6.z, l6.w));\n"
+    "    imageStore(S, c + ivec2(0, 6 * LH), uvec4(st, pk, l6.z & ~cl, l6.w));\n"
     "#if KIDLE\n"
     "    uvec4 l7 = texelFetch(SS, c + ivec2(0, 7 * LH), 0);\n"
     "    imageStore(S, c + ivec2(0, 7 * LH), uvec4(l7.xyz & uvec3(~cl), l7.w));\n"
@@ -2094,7 +2095,7 @@ static const char *b4_drive_cs =
     B4_HEAD
     "layout(local_size_x = WX, local_size_y = WY) in;\n"
     "uniform usampler2D SS, QS, GMT, TP;\n"
-    "uniform int g0, gi, kt, pw, cyc;\n"
+    "uniform int g0, gi, kt, pw, cyc, hrow;\n"   /* (hrow: the opportunistic hammer's phase row in GMT, -1 off) */
     "uniform ivec4 par;\n"              /* (R, pcap, min(htop, pcap) or 0, M) */
     "layout(rgba32ui, binding = 0) writeonly uniform highp uimage2D S;\n"
     "#if DIRECT\n"
@@ -2131,7 +2132,12 @@ static const char *b4_drive_cs =
     "  uint M0 = m0 & ~pk, drv = mi & P;\n"
     "  uint qnz = q.x | q.y | q.z | q.w, arrive = M0 & (lw ^ tb);\n"
     "  bool heavy = (M0 & ((lw ^ tb) | b0 | b1 | qnz)) != 0u;\n"
-    "  if (heavy) {\n"
+    /* the opportunistic hammer: the words with resting pulse candidates load the accumulator and PD too */
+    "  uint hp = hrow >= 0 ? texelFetch(GMT, ivec2(c.x, hrow + (c.y & 63)), 0).r : 0u;\n"
+    "  uint mk = l6.z;\n"                 /* (driven in this run: the pixels the hammer may pulse) */
+    "  uint pc = M0 & hp & mk & ~((lw ^ tb) | b0 | b1 | qnz);\n"
+    "  bool ld = heavy || pc != 0u;\n"
+    "  if (ld) {\n"
     "    a0 = texelFetch(SS, c + ivec2(0, 2 * LH), 0); e0 = texelFetch(SS, c + ivec2(0, 3 * LH), 0);\n"
     "    a = a0; e = e0;\n"
     "  }\n"
@@ -2173,17 +2179,26 @@ static const char *b4_drive_cs =
     "    b0 = (r0 & act) | (b0 & ~act); b1 = (r1 & act) | (b1 & ~act);\n"
     "    lw = (lw & ~act) | (tb & act);\n"
     "    drv |= act & ge1;\n"
+    "    mk |= act & ge1;\n"
     "    if (kt >= 0) {\n"                  /* kc: + 1 on a full cycle, else 0 */
     "      uint inc = act & nn2, ci = inc;\n"
     "      for (int i = 0; i < 3; i++) { uint sm = kc[i] ^ ci; ci = kc[i] & ci; kc[i] = (sm & inc) | (kc[i] & ~M0); }\n"
     "    }\n"
     "  }\n"
+    "  uint pulse = pc & ~e0.y;\n"      /* (no payback waiting: PD before this frame; the arrivals are not candidates) */
+    "  if (pulse != 0u) {\n"            /* a frame into the rail it rests at: +1 white, -1 black in the accumulator */
+    "    uint av[5] = uint[5](a.x, a.y, a.z, a.w, e.x), cy = 0u;\n"
+    "    for (int i = 0; i < 5; i++) { uint v = i == 0 ? pulse : pulse & ~lw, x = av[i] ^ v; uint s = x ^ cy; cy = (av[i] & v) | (x & cy); av[i] = s; }\n"
+    "    a = uvec4(av[0], av[1], av[2], av[3]);\n"
+    "    e.x = av[4];\n"
+    "    drv |= pulse;\n"
+    "  }\n"
     /* the stores */
-    "  uvec4 h2 = uvec4(lw, P, b0, b1), l62 = uvec4(st, pk, l6.z, l6.w);\n"
+    "  uvec4 h2 = uvec4(lw, P, b0, b1), l62 = uvec4(st, pk, mk, l6.w);\n"
     "  if (h2 != h) imageStore(S, c, h2);\n"
     "  if (q != q0) imageStore(S, c + ivec2(0, LH), q);\n"
-    "  if (heavy && a != a0) imageStore(S, c + ivec2(0, 2 * LH), a);\n"
-    "  if (heavy && e != e0) imageStore(S, c + ivec2(0, 3 * LH), e);\n"
+    "  if (ld && a != a0) imageStore(S, c + ivec2(0, 2 * LH), a);\n"
+    "  if (ld && e != e0) imageStore(S, c + ivec2(0, 3 * LH), e);\n"
     "  if (l62 != l6) imageStore(S, c + ivec2(0, 6 * LH), l62);\n"
     "#if KIDLE\n"
     "  uvec4 l72 = uvec4(kc[0], kc[1], kc[2], l7.w);\n"
@@ -2217,7 +2232,7 @@ static char *b4_uber_src(void)
         "layout(local_size_x = WX, local_size_y = WY) in;\n"
         "uniform usampler2D SS, QS, GMT, TP;\n"
         "uniform highp sampler2D CS;\n"
-        "uniform int g0, R, gi, kt, pw, cyc, pass;\n"
+        "uniform int g0, R, gi, kt, pw, cyc, pass, hrow;\n"
         "uniform ivec4 par;\n"
         "layout(rgba32ui, binding = 0) writeonly uniform highp uimage2D S;\n"
         "layout(rgba8, binding = 1) writeonly uniform highp image2D C;\n"
@@ -2317,8 +2332,8 @@ static int b4_open(epd_gpu *g)
         p = g->sg.b4.pd[i];
         g->glUseProgram(p);
         U1I(p, "SS", GS_H); U1I(p, "QS", GS_OC); U1I(p, "GMT", GS_GM); U1I(p, "TP", 0);
-        static const char *un[6] = { "g0", "gi", "kt", "pw", "par", "cyc" };
-        for (int j = 0; j < 6; j++) g->sg.b4.u_d[i][j] = g->glGetUniformLocation(p, un[j]);
+        static const char *un[7] = { "g0", "gi", "kt", "pw", "par", "cyc", "hrow" };
+        for (int j = 0; j < 7; j++) g->sg.b4.u_d[i][j] = g->glGetUniformLocation(p, un[j]);
         if (g->sg.b4.uber) {
             U1I(p, "CS", GS_C);
             static const char *uu[3] = { "R", "pass", "g0" };
@@ -2329,7 +2344,7 @@ static int b4_open(epd_gpu *g)
     while (g->glGetError() != GL_NO_ERROR) {}
     g->sg.b4.S = tex(g, GL_RGBA32UI, BP_NK, 8 * EPD_H + 64);
     g->sg.b4.Q = tex(g, GL_RGBA32UI, BP_NK, EPD_H + 64);
-    g->sg.b4.GM = tex(g, GL_R32UI, BP_NK, 128);
+    g->sg.b4.GM = tex(g, GL_R32UI, BP_NK, 128 + 64 * EPD_STAG_HIDLE_MAX);   /* (rows 128 on: the opportunistic hammer's phase masks) */
     if (!(g->sg.b4.fbS = fbo_of(g, g->sg.b4.S)) || g->glGetError() != GL_NO_ERROR) { fprintf(stderr, "epd-gpu: stagger_ctl 4: texture setup failed: ctl 3 runs\n"); return -1; }
     if (g->sg.gen_q) g->sg.gen_q(4, g->sg.b4.tq);
     g->sg.b4.mkey = -1;
@@ -2357,7 +2372,7 @@ void epd_gpu_bp4_read(epd_gpu *g, uint32_t *u)
  * pack over the noted rects, the visit, the drive (direct: into the target) */
 static void b4_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, struct target *tg, int direct, int tm)
 {
-    int mk = p->stripe << 8 ^ p->cellw << 4 ^ p->cellh << 20 ^ p->cellord << 28 ^ p->blocks << 2;
+    long long mk = bp_masks_key(p);
     if (mk != g->sg.b4.mkey) {
         bp_masks m;
         epd_stag_par q = *p;
@@ -2365,6 +2380,8 @@ static void b4_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, struct targe
         if (bp_masks_make(&m, &q)) return;
         bind(g, GS_GM, g->sg.b4.GM);
         g->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, BP_NK, 128, GL_RED_INTEGER, GL_UNSIGNED_INT, m.gm);
+        if (m.hm) g->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 128, BP_NK, 64 * m.hn, GL_RED_INTEGER, GL_UNSIGNED_INT, m.hm);
+        g->sg.b4.hn = m.hn;
         bp_masks_free(&m);
         g->sg.b4.mkey = mk;
     }
@@ -2454,6 +2471,7 @@ static void b4_frame(epd_gpu *g, const epd_stag_par *p, uint32_t f, struct targe
     g->glUniform1i(u[1], (fm ^ 1) * 64);
     g->glUniform1i(u[2], p->sidle || !g->sg.b4.kid ? -1 : (p->K < 0 ? 0 : p->K > 15 ? 15 : p->K) / 2);
     g->glUniform1i(u[5], (int)(f / 2));
+    g->glUniform1i(u[6], g->sg.b4.hn ? 128 + (int)(((uint32_t)g->sg.b4.hn - (f / 2) % (uint32_t)g->sg.b4.hn) % (uint32_t)g->sg.b4.hn) * 64 : -1);
     g->glUniform4i(u[4], p->R, p->pcap, hc, M);
     bind(g, GS_H, g->sg.b4.S);
     bind(g, GS_OC, g->sg.b4.Q);

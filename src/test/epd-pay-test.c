@@ -30,6 +30,7 @@
 static const unsigned long long FROZEN_OFF = 0x59a43f879e82326cull;   /* hash of the scenario's frames on the engine before the payback */
 extern int epd_dc_pay_run __attribute__((weak));
 extern int epd_dc_pay_full __attribute__((weak));
+extern int epd_dc_pay_sleep __attribute__((weak));
 static void pay_set(int run, int full) { if (&epd_dc_pay_run) { epd_dc_pay_run = run; epd_dc_pay_full = full; } }
 
 static uint8_t img[EPD_W * EPD_H];
@@ -313,6 +314,31 @@ static void grey_case(const char *name, const char *wbf, int same, int paid)
     epd_free(E0); epd_free(E1); free(E0); free(E1);
 }
 
+/* the sleep screen's refresh (epd_submit full 3): the same full-panel GC16 as full 1, its payback cap dc_pay_sleep
+ * instead of dc_pay_full (nobody watches it); the levels it ends at are the same */
+static int sleep_run(int full, int sleepcap, int *kmax, long *paid)
+{
+    epd_engine *e = mk();
+    epd_rect all = { 0, 0, EPD_W, EPD_H };
+    pay_set(0, 0);
+    fill(255); epd_submit(e, all, EPD_GC16, 1); drain(e, NULL);
+    set_dc(e, flat130);
+    pay_set(4, 12); epd_dc_pay_sleep = sleepcap;
+    fill(0); epd_submit(e, all, EPD_GC16, full); epd_schedule(e);
+    *kmax = 0; *paid = 0;
+    for (size_t i = 0; i < EPD_NPX; i++) {
+        int k = 130 - epd_px_dc(e, i);
+        if (k > *kmax) *kmax = k;
+        *paid += k > 0;
+    }
+    int n = drain(e, NULL);
+    long lv = 0;
+    for (size_t i = 0; i < EPD_NPX; i++) lv += epd_px_level(e, i) != 0;
+    CHECK(lv == 0, "sleep screen (full %d): every pixel ends black (%ld differ)", full, lv);
+    epd_free(e); free(e);
+    return n;
+}
+
 int main(int c, char **v)
 {
     if (c < 2) return 2;
@@ -337,6 +363,14 @@ int main(int c, char **v)
     dcrec(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
     converge(2, 12, "run end (flash) cap 12");
     converge(1, 48, "full refresh cap 48");
+    if (&epd_dc_pay_sleep) {
+        int k1, k3, k0; long p1, p3, p0;
+        int n1 = sleep_run(1, 40, &k1, &p1), n3 = sleep_run(3, 40, &k3, &p3), n0 = sleep_run(3, 0, &k0, &p0);
+        CHECK(k1 - k0 == 12, "sleep: a full refresh (full 1) pays the dc_pay_full cap (12 frames over the waveform's own: %d)", k1 - k0);
+        CHECK(k3 - k0 == 40, "sleep: the sleep screen's refresh (full 3) pays dc_pay_sleep (40): %d", k3 - k0);
+        CHECK(n3 - n1 == 28, "sleep: and is %d frames longer than the full refresh (28)", n3 - n1);
+        CHECK(n1 - n0 == 12 && p1 == p3 && p3 == p0, "sleep: dc_pay_sleep 0 pays nothing in it (refresh %d frames shorter than full 1; %ld px)", n1 - n0, p0);
+    }
     /* off: no run changes (a flash with the knobs at 0 is today's) */
     { epd_engine *E1 = mk(); pay_set(0, 0); set_dc(E1, flat130); fill(255);
       epd_rect all = { 0, 0, EPD_W, EPD_H }; epd_submit(E1, all, EPD_GC16, 1); drain(E1, NULL);

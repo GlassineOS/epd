@@ -145,6 +145,10 @@
 /* hammer_top=: the rail hammer, an optical reset (epd_stag_par.htop): an
  * arrival at black / white gets 2 frames past its need into the rail. On by
  * default; 0 = off (glassine-settings: Rail hammer) */
+/* hammer_idle=N: the opportunistic hammer (ctl 4; epd_stag_par.hidle): while a run
+ * is on, every pixel resting at a rail gets one frame into its own rail about
+ * every N cycles (0..32; default 8; 0 = off), in a slot it would not use,
+ * phased by its blue-noise rank. Next run */
 /* epd_stream_gpu_hang_test: gpu_hang_test=1: the next GPU frame not waited for = a hang (gpu_revive's test) */
 /* stagger_a21=on (ctl 3, default off): A2/1 -- 1-frame steps (A2/2)
  * at G 1 instead of G = n + 1 = 2: every pixel decides on every panel frame
@@ -372,7 +376,7 @@ struct epd_stream {
         int c4;                 /* the check follows C4 (cgl: allocated) */
         bp4_state C4;
         bp_masks M4;
-        int m4k;
+        long long m4k;
         uint32_t *dsh;
         /* the lanes: the A2 pass on the engine's D and T. A lane-class
          * update's lines are placed from the content plane straight into T,
@@ -2882,7 +2886,7 @@ static void stag_check_render(epd_stream *s)
     s->stg.xread = 0;
     if (s->stg.c4) {                    /* ctl 4: the twin's frame (no self-step: the planes are not read back) */
         const epd_stag_par *p = &s->stg.fp;
-        int mk = p->stripe << 8 ^ p->cellw << 4 ^ p->cellh << 20 ^ p->cellord << 28 ^ p->blocks << 2;
+        long long mk = bp_masks_key(p);
         if (!s->stg.M4.gm || mk != s->stg.m4k) {
             bp_masks_free(&s->stg.M4);
             if (bp_masks_make(&s->stg.M4, p)) { fprintf(stderr, "epd: stagger check: no memory (ctl 4)\n"); s->stg.cok = 0; return; }
@@ -3108,6 +3112,7 @@ static void lane_start(epd_stream *s)
     s->stg.p = (epd_stag_par){ .G = 2, .n = 1, .ctl = epd_stream_stag_ctl, .pay = epd_stream_stag_pay, .K = epd_stream_stag_k, .sidle = epd_stream_stag_sidle,
                                .dither = 0, .R = s->e.op_r ? s->e.op_r : 9, .payrule = epd_stream_stag_payrule != 0,
                                .pcap = pcap <= 0 || pcap > EPD_STAG_PCAP ? EPD_STAG_PCAP : pcap, .htop = epd_stream_stag_htop,
+                               .hidle = epd_stream_stag_hidle,
                                .stripe = epd_stream_stag_stripe, .blocks = epd_stream_stag_blocks,
                                .cellw = epd_stream_stag_cellw, .cellh = epd_stream_stag_cellh,
                                .cellord = epd_stream_stag_cellord };

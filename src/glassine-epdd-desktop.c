@@ -376,6 +376,12 @@
  * the model short of the whole drive) gets N frames (0..7)
  * past its need into the rail -- an optical reset (default
  * 2; 0 = off; next run)
+ * hammer_idle=N the opportunistic hammer (stagger_ctl 4): while a run is on, a
+ * pixel resting at a rail (nothing to drive, nothing owed)
+ * gets one frame into its own rail about every N cycles
+ * (0..32; phased per pixel by its blue-noise rank; only in a
+ * slot with no real work; counted in the DC record, never
+ * gated by it). Default 8; 0 = off; next run
  * gpu_hang_test=1 a test: the next GPU drive frame is not waited for and
  * taken as hung (the abandon), the revive brings the GPU
  * back once it finished (2 s later)
@@ -1061,6 +1067,7 @@ static int eng_wait_box(box b)
  * as DC-loaded — a full A2 one way is 9, so 60 = several unbalanced pushes */
 #define DC_WARN 60
 static int send_a2len;          /* send: the A2 cut of the update being sent (0 = none) */
+static int send_sleep;          /* send: the sleep screen's full refresh (epd_submit full 3: dc_pay_sleep) */
 static __thread int send_ink;   /* send: a pen piece (the engine's ink first: epd_stream_submit_ink) */
 static epd_wl *wl;                 /* (defined with the wl source below) */
 /* ahead=predict: ms until sway should be answered (<= 0: now) — the next read
@@ -1090,6 +1097,7 @@ static void eng_update(const struct onyx_epdc_update *u)
     /* update_mode 2 (engine only): a flash of just the pixels that need one (epd_submit full 2) */
     epd_rect r = { u->x, u->y, u->width, u->height };
     int full = u->update_mode == 2 ? 2 : u->update_mode == 1;
+    if (full == 1 && send_sleep) full = 3;
     if (send_ink) epd_stream_submit_ink(eng, r, mode, full);
     else epd_stream_submit(eng, r, mode, full);
     tm.submit += tsec() - t0;
@@ -4237,7 +4245,11 @@ static void vlog(const char *fmt, ...)
 static void act_one(Display *dpy, Window root, const action *a, const frame *fr)
 {
     switch (a->kind) {
-    case A_SEND:     pthread_mutex_lock(&buf_mu); send(a->b, a->wf, a->mode, a->n); pthread_mutex_unlock(&buf_mu); break;
+    case A_SEND:     pthread_mutex_lock(&buf_mu);
+                     send_sleep = pol.state == S_ASLEEP && a->mode == M_SCREEN;   /* ("sleep": the banner's full refresh) */
+                     send(a->b, a->wf, a->mode, a->n);
+                     send_sleep = 0;
+                     pthread_mutex_unlock(&buf_mu); break;
     case A_GRAB:
     case A_GRAB_ALL:
         if (fr) { pthread_mutex_lock(&buf_mu); commit(fr, a->kind == A_GRAB_ALL, C_ALL); pthread_mutex_unlock(&buf_mu); }

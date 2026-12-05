@@ -89,6 +89,7 @@
 #define EPD_STAG_GMAX 16            /* phase groups */
 #define EPD_STAG_NMAX 15            /* drive frames of a step */
 #define EPD_STAG_DCMAX 30000
+#define EPD_STAG_HIDLE_MAX 32       /* hammer_idle: the most cycles between pulses (the mask table: that many x 64 rows) */
 #define EPD_STAG_PCAP 7             /* payrule's cap: the odd levels hold b <= 7 */
 
 typedef struct {
@@ -109,6 +110,15 @@ typedef struct {
      * past the need into it (the budget b, max with the DC's; <= pcap). Frames
      * into a rail leave it at the rail (blind epdlab) */
     int htop;
+    /* the opportunistic hammer (ctl 4 only; 0 = off): every pixel resting at a
+     * rail (level at its target, nothing to drive, nothing owed, no payback
+     * waiting) gets one frame into its OWN rail on its group frame when
+     * (rank + cycle) % hidle == 0 (rank = its blue-noise rank, so a tile's
+     * pixels do not pulse together): at most one pulse in hidle cycles per
+     * pixel, never two frames in a row, never in a slot with real work. It
+     * counts in the accumulator like any frame; the DC record never gates it.
+     * <= EPD_STAG_HIDLE_MAX */
+    int hidle;
     /* phase groups as column stripes : 0 the blue-noise ranks
      * (epd_bn_rank, fine-grained); W > 0: stripes W pixels wide, stripe s in
      * group (epd_stag_srank(s) * G) >> 12 -- the bit-reversed stripe index, so

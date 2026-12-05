@@ -101,6 +101,7 @@ typedef struct {
     uint32_t id;
     int kept;                               /* started in part, its rest waits for payback pixels */
     int flash;                              /* full == 2 at submit: only stale or changed pixels (full = 1) */
+    int sleep;                              /* full == 3 at submit: the sleep screen's refresh (full = 1; dc_pay_sleep) */
     /* with pixel ops (epd_set_pixel_ops): the run slots whose pixels over r
      * head elsewhere than its target (it waits for them); found by the query
      * when bvalid is 0, kept up to date by claims over r (bvalid 0) and
@@ -706,7 +707,8 @@ void epd_levels(uint8_t *d, const uint8_t *s, int n);
  * a partial update that changes nothing never runs. full = 2: a flash of
  * only the pixels that need one: changed, or driven by anything but an exact
  * GC16/GL16 since their last one (e->stale); the rest is left as it is.
- * Returns its id, 0 if empty or the queue is full. */
+ * full = 3: a full-panel update as 1, for the sleep screen (nobody watches it):
+ * its DC payback cap is dc_pay_sleep, not dc_pay_full. Returns its id, 0 if empty or the queue is full. */
 uint32_t epd_submit(epd_engine *e, epd_rect r, int mode, int full);
 /* a pen piece (ink first, design 4.6 part 1): as epd_submit, but it never
  * waits behind an earlier pending update's rect (the order rule), starts at

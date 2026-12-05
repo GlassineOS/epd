@@ -72,6 +72,7 @@ static void ref_apply(const char *cmd, epd_stream *eng)
     /* DC payback (every claim): atoi clamped 0..48 */
     if ((v = strstr(cmd, "dc_pay_run="))) { int n = atoi(v + 11); __atomic_store_n(&epd_dc_pay_run, n < 0 ? 0 : n > 48 ? 48 : n, __ATOMIC_RELAXED); }
     if ((v = strstr(cmd, "dc_pay_full="))) { int n = atoi(v + 12); __atomic_store_n(&epd_dc_pay_full, n < 0 ? 0 : n > 48 ? 48 : n, __ATOMIC_RELAXED); }
+    if ((v = strstr(cmd, "dc_pay_sleep="))) { int n = atoi(v + 13); __atomic_store_n(&epd_dc_pay_sleep, n < 0 ? 0 : n > 96 ? 96 : n, __ATOMIC_RELAXED); }
     if (strstr(cmd, "drive_overlap=on")) __atomic_store_n(&epd_stream_drive_overlap, 1, __ATOMIC_RELAXED);
     if (strstr(cmd, "drive_overlap=off")) __atomic_store_n(&epd_stream_drive_overlap, 0, __ATOMIC_RELAXED);
     /* (upd_parse's) */
@@ -115,6 +116,7 @@ static void ref_apply(const char *cmd, epd_stream *eng)
         fprintf(stderr, "glassine-epdd-desktop: gpu_hang_test: the next GPU frame is taken as hung (abandon, then the revive)\n");
     }
     if ((v = strstr(cmd, "hammer_top="))) epd_stream_stag_htop = atoi(v + 11) < 0 ? 0 : atoi(v + 11) > 7 ? 7 : atoi(v + 11);
+    if ((v = strstr(cmd, "hammer_idle="))) epd_stream_stag_hidle = atoi(v + 12) < 0 ? 0 : atoi(v + 12) > 32 ? 32 : atoi(v + 12);
 #ifdef EPD_GPU
     if ((v = strstr(cmd, "stagger_timer="))) epd_gpu_stag_timer = atoi(v + 14) != 0;
 #endif
@@ -154,8 +156,12 @@ static int ref_env(const char *var)
         return n < 1 ? 1 : n > EPD_CLAIM_BANDS_MAX ? EPD_CLAIM_BANDS_MAX : n;
     }
     if (!strcmp(var, "GLASSINE_DC_PAY_RUN") || !strcmp(var, "GLASSINE_DC_PAY_FULL")) {
-        n = v ? atoi(v) : !strcmp(var, "GLASSINE_DC_PAY_RUN") ? 12 : 48;
+        n = v ? atoi(v) : !strcmp(var, "GLASSINE_DC_PAY_RUN") ? 4 : 48;
         return n < 0 ? 0 : n > 48 ? 48 : n;
+    }
+    if (!strcmp(var, "GLASSINE_DC_PAY_SLEEP")) {
+        n = v ? atoi(v) : 96;
+        return n < 0 ? 0 : n > 96 ? 96 : n;
     }
     return -999;
 }
@@ -248,6 +254,8 @@ int main(int argc, char **argv)
         { "jit=off jit=on", &epd_stream_jit, 0 }, { "jit=on jit=off", &epd_stream_jit, 1 },
         { "stagger_k=3 stagger_k=5", &epd_stream_stag_k, 3 }, { "claim_kernel=check claim_kernel=soa", &epd_claim_kernel, 2 },
         { "handoff=lock handoff=inbox", &epd_stream_inbox, 0 },
+        { "hammer_idle=4 hammer_idle=9", &epd_stream_stag_hidle, 4 }, { "hammer_idle=99", &epd_stream_stag_hidle, 32 },
+        { "hammer_idle=0", &epd_stream_stag_hidle, 0 },
     };
     for (unsigned d = 0; d < sizeof dup / sizeof *dup; d++) {
         *dup[d].p = -9;

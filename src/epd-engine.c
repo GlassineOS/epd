@@ -955,7 +955,7 @@ static void fold(epd_engine *e, epd_rect *rp, int *modep, int *fullp, int *flash
 static uint32_t submit_x(epd_engine *e, epd_rect r, int mode, int full, int ink)
 {
     if (!clip(&r) || e->npend >= EPD_MAX_PENDING) return 0;
-    int flash = full == 2;
+    int flash = full == 2, sleep = full == 3;
     full = full != 0;
     /* non-blocking payback: a cut-A2 step takes in every update that waits for
      * payback pixels (kept) and overlaps it — its rect grows to the union
@@ -986,7 +986,7 @@ static uint32_t submit_x(epd_engine *e, epd_rect r, int mode, int full, int ink)
         epd_pend *q = &e->pend[i];
         int same = q->mode == mode || (e->nonblock && a2_step(q->mode, q->full) && a2_step(mode, full) &&
                                        EPD_MODE_BASE(q->mode) == EPD_MODE_BASE(mode));   /* cut A2: any length */
-        if (!same || q->job || q->ink != ink || q->full != full || q->flash != flash || q->r.x < r.x || q->r.y < r.y ||
+        if (!same || q->job || q->ink != ink || q->full != full || q->flash != flash || q->sleep != sleep || q->r.x < r.x || q->r.y < r.y ||
             q->r.x + q->r.w > r.x + r.w || q->r.y + q->r.h > r.y + r.h) continue;
         int between = 0;
         for (int j = i + 1; j < e->npend && !between; j++) between = overlap(e->pend[j].r, q->r);
@@ -1003,7 +1003,7 @@ static uint32_t submit_x(epd_engine *e, epd_rect r, int mode, int full, int ink)
      * later pending update overlaps the union (ordering) or the union gets large. */
     for (int i = e->npend - 1; i >= 0; i--) {
         epd_pend *q = &e->pend[i];
-        if (q->mode != mode || q->job || q->ink != ink || q->full != full || q->flash != flash || passes(q, r, 0)) continue;
+        if (q->mode != mode || q->job || q->ink != ink || q->full != full || q->flash != flash || q->sleep != sleep || passes(q, r, 0)) continue;
         epd_rect g = { q->r.x - EPD_MERGE_GAP, q->r.y - EPD_MERGE_GAP,
                        q->r.w + 2 * EPD_MERGE_GAP, q->r.h + 2 * EPD_MERGE_GAP };
         if (!overlap(g, r)) continue;
@@ -1021,7 +1021,7 @@ static uint32_t submit_x(epd_engine *e, epd_rect r, int mode, int full, int ink)
     }
     epd_pend *p = &e->pend[e->npend++];
     p->r = r; p->mode = mode; p->full = full; p->id = e->next_id++;
-    p->kept = 0; p->flash = flash; p->bvalid = 0; p->job = 0; p->ink = ink;
+    p->kept = 0; p->flash = flash; p->sleep = sleep; p->bvalid = 0; p->job = 0; p->ink = ink;
     p->lw = e->lines_busy && !epd_bw_partial(mode, full) && e->lines_busy(e->lines_busy_ctx, r, 1, NULL);
     if (!e->next_id) e->next_id = 1;
     return p->id;
@@ -3589,7 +3589,7 @@ static epd_rect ext_rect(const epd_claim_plan *pl, const epd_claim_out *o, int k
  * ladder (1, 2, 4, ... cap): a pixel pays the largest class within
  * min(its surplus, cap); the rest is paid by later refreshes. Only white-ward
  * surplus (dc > 0) and never more than dc: the record stays >= 0. */
-#define PAY_KMAX 48
+#define PAY_KMAX 96
 #define PAY_RUNMIN 12                   /* black frames in a row that count as the black phase */
 typedef struct {
     int n0;                             /* the base GC16's frames */
@@ -3683,9 +3683,10 @@ static inline void pay_put(epd_engine *e, size_t i, int busy, int dc)
 /* 1 if some pixels were moved to payback slots (pp: what to start) */
 static int pay_pass(epd_engine *e, const epd_pend *p, const epd_claim_plan *pl, const claim_runs *cr, const epd_claim_out *out, paypass *pp)
 {
-    int *cp = p->full && !p->flash ? &epd_dc_pay_full : &epd_dc_pay_run;
+    const int sl = p->sleep && p->full && !p->flash;           /* (the sleep screen's refresh: nobody watches it) */
+    int *cp = sl ? &epd_dc_pay_sleep : p->full && !p->flash ? &epd_dc_pay_full : &epd_dc_pay_run;
     int cap = __atomic_load_n(cp, __ATOMIC_RELAXED);
-    if (cap < 0) cap = p->full && !p->flash ? KNOB_DEF(epd_dc_pay_full) : KNOB_DEF(epd_dc_pay_run);   /* (not set: the env's or the first value) */
+    if (cap < 0) cap = sl ? KNOB_DEF(epd_dc_pay_sleep) : p->full && !p->flash ? KNOB_DEF(epd_dc_pay_full) : KNOB_DEF(epd_dc_pay_run);   /* (not set: the env's or the first value) */
     if (cap <= 0 || EPD_MODE_BASE(cr->ma) != EPD_GC16 || cr->sd >= 0 || cr->sa < 0 || out->x1[EPD_CL_A] < 0) return 0;
     if (cap > PAY_KMAX) cap = PAY_KMAX;
     paytab *m = pay_tab(e, p->full);
