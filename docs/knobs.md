@@ -167,5 +167,19 @@ looks only at optical certainty.
   a pixel; only optical certainty (the pulses since the pixel last changed) decides, never the record.
   On a white page it ends the white-ward debt the pulses piled up.
 
+Cost of the knobs on the GPU: the engine's programs are built per knob set (`b4_key` in
+`src/epd-gpu.c`: dc_wide, dc_pay_rest 0..3, dc_pay_sep, hammer_sat on/off; a set is built when the first
+run asks for it and kept). The knobs' code is in the source behind `XDCW`, `XPREST`, `XPSEP`, `XHSAT`; with all
+of them off the program is the text of a build without the knobs (the lead-store row apart), reading and writing
+the same 8 layers: `src/test/run.sh` freezes the hash of that text (`glsl-pp.py`). A first
+version compiled one program for every set (a 16-bit loop with a run-time width, array indexes by uniform) and
+cost the whole panel 50 % more GPU time a frame with every knob off. What each knob adds now:
+
+- `hammer_sat` alone: the pulse count SAT sits in layer 10, read and written only by the words that have a
+  pulse candidate or an arrival (one more fetch there); no other word, no visit pass changes.
+- `dc_wide`: the visit reads and writes layers 8 and 9 of words with an accumulator; the lanes at arm and evict.
+- `dc_pay_sep`, `dc_pay_rest`: the payback counter PW (layer 10 and the spare planes of layers 6 and 7) is read by
+  every word of the drive; `dc_pay_rest` also walks every word of the visit row (no early return).
+
 Eye test suggestion: `dc_wide=1 dc_pay_rest=2 dc_pay_sep=1 hammer_sat=4` with the daily
 `hammer_idle=8 hammer_top=2`.
