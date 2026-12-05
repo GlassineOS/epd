@@ -1,5 +1,9 @@
 # GlassineOS/epd
 
+> This is a hobby project. It is largely written with AI coding agents and has not been
+> reviewed by subsystem experts. It runs as root and drives panel high voltage: read it
+> before you trust it. (Organization decision 0003.)
+
 The e-ink panel engine and the daemons that own the panel. On a device whose display
 controller is a software TCON (the kernel only scans out what it's given), every
 refresh is computed here: the engine turns grey frames into the panel's drive
