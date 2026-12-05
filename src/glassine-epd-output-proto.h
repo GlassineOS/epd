@@ -9,6 +9,12 @@
  * then does the backend give the buffer back to sway's swapchain and let sway
  * render the next frame (wlr_output_send_frame): apps draw at the panel's pace.
  *
+ * The message struct, the rect, MAXRECT and the type numbers are in
+ * glassine-epd-proto.h (included below); this file adds the socket path, the
+ * capability flags, the FRAME field values, the cursor constants and the LUT
+ * tag. There is no version number in this protocol: HELLO's seq carries the
+ * backend's CAP_* flags, and a peer ignores what it does not know.
+ *
  * Socket: GLASSINE_EPD_SOCK, AF_UNIX SOCK_SEQPACKET (one message per packet),
  * root:<panel group> 0660 (group video, or $GLASSINE_EPD_GROUP): the backend's user must be in it (or root); the
  * daemon refuses other peers at accept (SO_PEERCRED) and keeps the backend it has.
@@ -86,17 +92,14 @@
  * DONE unread, its damage rides on the newer one, whose buffer holds
  * the whole picture)
  */
-#ifndef GLASSINE_EPD_PROTO_H
-#define GLASSINE_EPD_PROTO_H
+#ifndef GLASSINE_EPD_OUTPUT_PROTO_H
+#define GLASSINE_EPD_OUTPUT_PROTO_H
 #include <stddef.h>
 #include <stdint.h>
+#include "glassine-epd-proto.h"   /* the wire: message struct, rect, MAXRECT, type numbers */
 
 #define GLASSINE_EPD_SOCK "/run/glassine-epd.sock"
-#define GLASSINE_EPD_MAXRECT 32                  /* more damage rects: sent as their bounding box */
 
-enum { GLASSINE_EPD_BUF = 1, GLASSINE_EPD_FRAME = 2, GLASSINE_EPD_DROP = 3, GLASSINE_EPD_DONE = 4, GLASSINE_EPD_DMABUF = 5,
-       GLASSINE_EPD_HELLO = 6, GLASSINE_EPD_NEXT = 7, GLASSINE_EPD_CURSOR_IMG = 8, GLASSINE_EPD_CURSOR_POS = 9,
-       GLASSINE_EPD_LUT = 12, GLASSINE_EPD_BAND = 13 };
 #define GLASSINE_EPD_CAP_NEXT 1u
 #define GLASSINE_EPD_CAP_LUM 2u
 #define GLASSINE_EPD_CAP_GAMMA 4u
@@ -112,15 +115,6 @@ enum { GLASSINE_EPD_BUF = 1, GLASSINE_EPD_FRAME = 2, GLASSINE_EPD_DROP = 3, GLAS
 #define GLASSINE_EPD_CUR_PANEL 1u                /* the grey output: R8 frames in panel order */
 #define GLASSINE_EPD_CUR_SLOT 65536u             /* one memfd slot: up to 128 x 128 ARGB */
 #define GLASSINE_EPD_CUR_MAX 128
-
-struct glassine_epd_rect { int32_t x, y, w, h; };
-
-struct glassine_epd_msg {
-    uint32_t type, id;
-    uint32_t width, height, stride, format, offset;    /* BUF */
-    uint32_t seq, nrect;                                /* FRAME, DONE */
-    struct glassine_epd_rect rect[GLASSINE_EPD_MAXRECT];
-};
 
 /* a gamma table's tag: FNV-1a of its 256 bytes, never 0 */
 static inline uint32_t glassine_epd_lut_tag(const uint8_t lut[256])

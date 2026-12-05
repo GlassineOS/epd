@@ -203,6 +203,9 @@ c -o $B/epd-grey-test epd-grey-test.c -lm
 $B/epd-grey-test | tail -1
 c -fvect-cost-model=cheap -o $B/epd-brush-test ../epd-brush.c epd-brush-test.c -lm
 $B/epd-brush-test | tail -1
+# the two protocol headers: both include orders compile, the wire is unchanged
+c -o $B/proto-headers-test proto-headers-test.c && $B/proto-headers-test
+c -DORDER -o $B/proto-headers-test2 proto-headers-test.c && $B/proto-headers-test2
 c -o $B/epd-wl-test ../epd-wl.c epd-wl-test.c
 $B/epd-wl-test 2>/dev/null
 
