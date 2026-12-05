@@ -3673,11 +3673,143 @@ typedef struct {
 } paypass;
 
 static uint8_t pay_kq[EPD_NPX];         /* (the drive thread only) a pixel's class */
+static uint8_t pay_rowk[EPD_H];         /* rows of the rect with a pixel of some class (pass 1 -> 2) */
 
-static inline void pay_put(epd_engine *e, size_t i, int busy, int dc)
+/* The pass runs per row, in bands on the claim's pool (epd_claim_bands) like the pixel pass:
+ * 1 classes the pixels (a surplus the GC16 takes, how many frames it pays) and counts them,
+ * the slots are taken from the counts, 2 moves the pixels of a class with a slot into it.
+ * One pixel at a time through epd_px_* (a division and the packed offset each, pk_put's
+ * atomic row mark each) it was 7.7 ns a pixel on the host, 60-70 on the device: 155 ms for a
+ * 2.4 Mpx run-end cleanup, on the drive thread (epd-claim-setup-bench) */
+typedef struct {
+    unsigned seen;                      /* pass 1: the classes met (a bit per ladder index) */
+    uint64_t other, rail, grey;         /* ... the stats' */
+    uint64_t px[PAY_KMAX + 1];          /* pass 2: pixels moved per class, their box */
+    int x0[PAY_KMAX + 1], y0[PAY_KMAX + 1], x1[PAY_KMAX + 1], y1[PAY_KMAX + 1];
+} pay_band;
+
+typedef struct {
+    epd_engine *e;
+    const paytab *m;
+    epd_rect r;
+    int oa, cap, nl, n;
+    int lad[8];                         /* the classes (frames), in order */
+    uint8_t kof[PAY_KMAX + 1];          /* the class of a surplus (by want) */
+    unsigned kbit[PAY_KMAX + 1];        /* a class as a bit of its ladder index (0: none) */
+    int slot[PAY_KMAX + 1];             /* pass 2: a class's run slot, -1 none */
+    pay_band b[EPD_CLAIM_BANDS_MAX];
+} pay_job;
+
+/* pass 1, one row (packed: D, W, T at the row's words, else the arrays): kq = the pixel's class,
+ * 0 none; the stats; the classes met as ladder bits. A quarter of the pixels have a surplus, in
+ * no pattern: those are listed without a branch first (the host's mispredicts were half of the
+ * pass), then looked at */
+static inline __attribute__((always_inline)) int pay_row1(pay_job *J, pay_band *B, int y, int packed)
 {
-    if (e->level) { e->busy[i] = (uint8_t)busy; e->dc[i] = (int16_t)dc; }
-    if (e->pk) pk_put(e->pk, i, EPD_F_BUSY | EPD_F_DC, 0, 0, busy, 0, dc, 0);
+    const epd_engine *e = J->e;
+    const epd_rect r = J->r;
+    uint8_t *restrict kq = pay_kq + (size_t)y * EPD_W + r.x;
+    const uint8_t *restrict ins = J->m->ins;
+    const size_t o0 = (size_t)y * EPD_W + r.x, q0 = (size_t)y * EPD_PK_S + r.x;
+    const uint32_t *restrict D = packed ? e->pk->D + q0 : NULL;
+    const uint16_t *restrict W = packed ? e->pk->W + q0 : NULL;
+    const uint8_t *restrict T = packed ? e->pk->T + q0 : NULL;
+    const int16_t *restrict DC = packed ? NULL : e->dc + o0;
+    const uint8_t *restrict TG = packed ? NULL : e->target + o0, *restrict BZ = packed ? NULL : e->busy + o0, *restrict LV = packed ? NULL : e->level + o0;
+    int16_t idx[EPD_W];
+    int n = 0;
+    for (int x = 0; x < r.w; x++) {
+        idx[n] = (int16_t)x;
+        n += (packed ? (int16_t)(D[x] >> 16) : DC[x]) > 0;
+    }
+    memset(kq, 0, (unsigned)r.w);
+    unsigned any = 0;
+    for (int j = 0; j < n; j++) {
+        const int x = idx[j];
+        int d, t, bz, lev;
+        if (packed) {
+            const uint32_t dd = D[x];
+            d = (int16_t)(dd >> 16); t = T[x] & 31; bz = (int)EPD_PK_BUSY(W[x]); lev = epd_pk_lev(dd, W[x], T[x]);
+        } else {
+            d = DC[x]; t = TG[x]; bz = BZ[x]; lev = LV[x];
+        }
+        if (bz != J->oa) B->other++;
+        else if (!ins[(t << 5 | lev) & 1023]) { if (t == 0 || t == 30) B->rail++; else B->grey++; }
+        else { const uint8_t k = J->kof[d < J->cap ? d : J->cap]; kq[x] = k; any = 1; B->seen |= J->kbit[k]; }
+    }
+    return (int)any;
+}
+
+static void pay_part1(void *arg, int i)
+{
+    pay_job *J = arg;
+    const int ya = (int)((long)J->r.h * i / J->n), yb = (int)((long)J->r.h * (i + 1) / J->n);
+    pay_band *B = &J->b[i];
+    memset(B, 0, sizeof *B);
+    for (int y = J->r.y + ya; y < J->r.y + yb; y++)
+        pay_rowk[y] = (uint8_t)(J->e->dc ? pay_row1(J, B, y, 0) : pay_row1(J, B, y, 1));
+}
+
+/* pass 2, one row (arr: the arrays, pkd: the packed words; both in check): the pixels of a
+ * class with a slot move into it (busy = slot + 1, DC less the frames it pays), D/W as pk_put
+ * makes them. Returns the classes met, as ladder bits (their rows' bounds and marks once per
+ * row, not per pixel) */
+static inline __attribute__((always_inline)) unsigned pay_row2(pay_job *J, pay_band *B, int y, int arr, int pkd)
+{
+    epd_engine *e = J->e;
+    const epd_rect r = J->r;
+    const uint8_t *restrict kq = pay_kq + (size_t)y * EPD_W + r.x;
+    const size_t o0 = (size_t)y * EPD_W + r.x, q0 = (size_t)y * EPD_PK_S + r.x;
+    uint32_t *restrict D = pkd ? e->pk->D + q0 : NULL;
+    uint16_t *restrict W = pkd ? e->pk->W + q0 : NULL;
+    const uint8_t *restrict T = pkd ? e->pk->T + q0 : NULL;
+    int16_t *restrict DC = arr ? e->dc + o0 : NULL;
+    uint8_t *restrict BZ = arr ? e->busy + o0 : NULL;
+    const int *restrict slot = J->slot;
+    unsigned used = 0;
+    int16_t idx[EPD_W];
+    int n = 0;
+    for (int x = 0; x < r.w; x++) { idx[n] = (int16_t)x; n += kq[x] != 0; }
+    for (int j = 0; j < n; j++) {
+        const int x = idx[j], k = kq[x];
+        if (slot[k] < 0) continue;
+        const int b = slot[k] + 1;
+        const int dc = (int16_t)((arr ? DC[x] : (int16_t)(D[x] >> 16)) - k);
+        if (arr) { BZ[x] = (uint8_t)b; DC[x] = (int16_t)dc; }
+        if (pkd) {
+            uint32_t d = D[x];
+            if (W[x] == EPD_PK_FIN) d = (d & ~31u) | (T[x] & 31u);     /* (resolved: D's level is T's) */
+            d = (d & 0xFFFFu) | (uint32_t)(uint16_t)dc << 16;
+            D[x] = d;
+            W[x] = epd_pk_w(b, T[x], (int)(d & 31));
+        }
+        if (x + r.x < B->x0[k]) B->x0[k] = x + r.x;
+        if (x + r.x > B->x1[k]) B->x1[k] = x + r.x;
+        B->px[k]++;
+        used |= J->kbit[k];
+    }
+    return used;
+}
+
+static void pay_part2(void *arg, int i)
+{
+    pay_job *J = arg;
+    epd_engine *e = J->e;
+    const epd_rect r = J->r;
+    const int ya = (int)((long)r.h * i / J->n), yb = (int)((long)r.h * (i + 1) / J->n);
+    pay_band *B = &J->b[i];
+    for (int k = 0; k <= PAY_KMAX; k++) { B->px[k] = 0; B->x0[k] = B->y0[k] = INT32_MAX; B->x1[k] = B->y1[k] = -1; }
+    for (int y = r.y + ya; y < r.y + yb; y++) {
+        if (!pay_rowk[y]) continue;
+        const unsigned used = e->dc ? (e->pk ? pay_row2(J, B, y, 1, 1) : pay_row2(J, B, y, 1, 0)) : pay_row2(J, B, y, 0, 1);
+        for (int c = 0; used >> c; c++) {
+            if (!(used >> c & 1)) continue;
+            const int k = J->lad[c];
+            if (y < B->y0[k]) B->y0[k] = y;
+            B->y1[k] = y;
+            if (e->pk) pk_mark(e->pk, J->slot[k] + 1, y);
+        }
+    }
 }
 
 /* 1 if some pixels were moved to payback slots (pp: what to start) */
@@ -3691,35 +3823,37 @@ static int pay_pass(epd_engine *e, const epd_pend *p, const epd_claim_plan *pl, 
     if (cap > PAY_KMAX) cap = PAY_KMAX;
     paytab *m = pay_tab(e, p->full);
     if (!m) return 0;
+    static pay_job J;                   /* (the drive thread only) */
     int lad[8], nl = 0;                 /* the classes: 1, 2, 4, ... < cap, cap */
     for (int k = 1; k < cap && nl < 7; k *= 2) lad[nl++] = k;
     lad[nl++] = cap;
-    const epd_rect r = (epd_rect){ pl->r.x + out->x0[EPD_CL_A], pl->r.y + out->y0[EPD_CL_A],
-                                   out->x1[EPD_CL_A] - out->x0[EPD_CL_A] + 1, out->y1[EPD_CL_A] - out->y0[EPD_CL_A] + 1 };
-    uint64_t cnt[PAY_KMAX + 1] = { 0 };
-    for (int y = r.y; y < r.y + r.h; y++)
-        for (int x = r.x; x < r.x + r.w; x++) {
-            size_t i = (size_t)y * EPD_W + x;
-            uint8_t k = 0;
-            int d = epd_px_dc(e, i);
-            if (d > 0) {                /* (a surplus: paid, or counted why not) */
-                int t = epd_px_target(e, i);
-                if (epd_px_busy(e, i) != pl->oa) e->pay_other++;
-                else if (!m->ins[(t << 5 | epd_px_level(e, i)) & 1023]) { if (t == 0 || t == 30) e->pay_none_rail++; else e->pay_none_grey++; }
-                else {
-                    int want = d < cap ? d : cap;
-                    for (int c = 0; c < nl; c++) if (lad[c] <= want) k = (uint8_t)lad[c];
-                    cnt[k]++;
-                }
-            }
-            pay_kq[i] = k;
-        }
+    J.e = e; J.m = m; J.oa = pl->oa; J.cap = cap; J.nl = nl;
+    J.r = (epd_rect){ pl->r.x + out->x0[EPD_CL_A], pl->r.y + out->y0[EPD_CL_A],
+                      out->x1[EPD_CL_A] - out->x0[EPD_CL_A] + 1, out->y1[EPD_CL_A] - out->y0[EPD_CL_A] + 1 };
+    const epd_rect r = J.r;
+    J.kof[0] = 0;
+    for (int w = 1; w <= cap; w++) {
+        uint8_t k = 0;
+        for (int c = 0; c < nl; c++) if (lad[c] <= w) k = (uint8_t)lad[c];
+        J.kof[w] = k;
+    }
+    for (int c = 0; c < nl; c++) { J.kbit[lad[c]] = 1u << c; J.lad[c] = lad[c]; }
+    int nb = __atomic_load_n(&epd_claim_bands, __ATOMIC_RELAXED);
+    if (nb < 0) nb = KNOB_DEF(epd_claim_bands);
+    if (nb > EPD_CLAIM_BANDS_MAX) nb = EPD_CLAIM_BANDS_MAX;
+    J.n = nb <= 1 || (long)r.w * r.h < EPD_BAND_MIN_PX || r.h < nb ? 1 : nb;
+    bands_run(e, pay_part1, &J, J.n);
+    unsigned seen = 0;
+    for (int i = 0; i < J.n; i++) {
+        e->pay_other += J.b[i].other; e->pay_none_rail += J.b[i].rail; e->pay_none_grey += J.b[i].grey;
+        seen |= J.b[i].seen;
+    }
     int taken[PAY_KMAX + 1], nt = 0;
     pp->m = m; pp->J = 0; pp->frames = 0;
     for (int k = 0; k <= PAY_KMAX; k++) { pp->slot[k] = -1; pp->px[k] = 0; pp->r[k] = (epd_rect){ INT32_MAX, INT32_MAX, 0, 0 }; }
     for (int c = 0; c < nl; c++) {
         int k = lad[c];
-        if (!cnt[k]) continue;
+        if (!(seen >> c & 1)) continue;
         int s = slot_free(e, cr->sa, cr->sd, taken, nt, NULL, 0);
         if (s < 0) continue;            /* (no slot: those pixels pay later) */
         taken[nt++] = s; pp->slot[k] = s;
@@ -3728,22 +3862,22 @@ static int pay_pass(epd_engine *e, const epd_pend *p, const epd_claim_plan *pl, 
     if (!pp->J) return 0;
     EPD_WIN(e->pk);
     if (e->pk && e->cst == 1) epd_pk_w_rows(e, r.y, r.y + r.h);
+    for (int k = 0; k <= PAY_KMAX; k++) J.slot[k] = pp->slot[k];
+    bands_run(e, pay_part2, &J, J.n);
     int x1[PAY_KMAX + 1], y1[PAY_KMAX + 1];
     for (int k = 0; k <= PAY_KMAX; k++) x1[k] = y1[k] = -1;
-    for (int y = r.y; y < r.y + r.h; y++)
-        for (int x = r.x; x < r.x + r.w; x++) {
-            size_t i = (size_t)y * EPD_W + x;
-            int k = pay_kq[i];
-            if (!k || pp->slot[k] < 0) continue;
-            pay_put(e, i, pp->slot[k] + 1, epd_px_dc(e, i) - k);
+    for (int i = 0; i < J.n; i++)
+        for (int k = 0; k <= PAY_KMAX; k++) {
+            const pay_band *B = &J.b[i];
+            if (!B->px[k]) continue;
             epd_rect *q = &pp->r[k];
-            if (x < q->x) q->x = x;
-            if (y < q->y) q->y = y;
-            if (x > x1[k]) x1[k] = x;
-            if (y > y1[k]) y1[k] = y;
-            pp->px[k]++;
-            pp->frames += k;
+            if (B->x0[k] < q->x) q->x = B->x0[k];
+            if (B->y0[k] < q->y) q->y = B->y0[k];
+            if (B->x1[k] > x1[k]) x1[k] = B->x1[k];
+            if (B->y1[k] > y1[k]) y1[k] = B->y1[k];
+            pp->px[k] += B->px[k];
         }
+    for (int k = 1; k <= PAY_KMAX; k++) pp->frames += (int64_t)pp->px[k] * k;
     for (int k = 0; k <= PAY_KMAX; k++)
         if (pp->px[k]) { pp->r[k].w = x1[k] - pp->r[k].x + 1; pp->r[k].h = y1[k] - pp->r[k].y + 1; }
     return 1;
