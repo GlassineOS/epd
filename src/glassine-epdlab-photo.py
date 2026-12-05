@@ -14,6 +14,12 @@ calibrated levels, 30 = white at its left .. 0 = black at its right), so
 "B3 = level 22" means: three black frames from white look like GC16 level 22.
 A second photo (later) gives the drift per condition.
 
+The melt suite's plan also lists the cells' four horizontal bands ("bands" and
+"bandpx" lines): each band is then measured on its own (its mean grey, so a
+dithered band reads as the grey it averages to) and compared with its target level,
+with its texture (the spread of the band's pixels in the photo, relative to its
+mean: the dither's residue shows as a larger number than a smooth GC16 band's).
+
 Needs numpy + Pillow. The geometry is glassine-epdlab.c's (view = portrait)."""
 import sys
 import numpy as np
@@ -32,6 +38,18 @@ def label(i):
 
 def cell_xy(i):
     return COL0 + i // NROW * COLP, ROW0 + i % NROW * ROWP
+
+
+def read_bands(path):
+    """the melt suite's band levels (top of the view first) and their height in px, or (None, 0)"""
+    bands, px = None, 0
+    for line in open(path):
+        w = line.split()
+        if w and w[0] == 'bands':
+            bands = [int(v) for v in w[1:]]
+        if len(w) == 2 and w[0] == 'bandpx':
+            px = int(w[1])
+    return (bands, px) if bands and px else (None, 0)
 
 
 def read_plan(path):
@@ -150,7 +168,7 @@ def ring(g, h, x, y, w, hgt, a, b):
     return np.median(np.concatenate(parts))
 
 
-def measure(path, plan_cond, corners=None):
+def measure(path, plan_cond, corners=None, bands=None):
     g = np.asarray(Image.open(path).convert('L'), float) / 255
     fc = corners or find_fids(g)
     h = homography([(x + FID / 2, y + FID / 2) for x, y in FIDS], fc)
@@ -165,15 +183,47 @@ def measure(path, plan_cond, corners=None):
     order = np.argsort(rel)
     def level_of(r):
         return float(np.interp(r, rel[order], lv[order]))
-    cells = {}
+    cells, bandv = {}, {}
     for i in range(NCOL * NROW):
         x, y = cell_xy(i)
         v = np.median(sample(g, h, x + 24, y + 24, CELL - 48, CELL - 48))
         wt = ring(g, h, x, y, CELL, CELL, 6, 18)
         r = v / max(wt, 1e-3)
         cells[label(i)] = (r, level_of(r))
+        if bands:
+            bl = []
+            for b in range(len(bands[0])):
+                s = sample(g, h, x + 24, y + b * bands[1] + 8, CELL - 48, bands[1] - 16, step=1)
+                bl.append((level_of(float(np.mean(s)) / max(wt, 1e-3)), float(np.std(s)) / max(float(np.mean(s)), 1e-3)))
+            bandv[label(i)] = bl
     mono = np.all(np.diff(rel) <= 0.02)
+    cells['bands'] = bandv
     return cells, (lv, rel, mono)
+
+
+def report_bands(plan_cond, cells, bands, cells2=None):
+    """per condition: each band's mean level (cells' mean), the error to its target, the texture"""
+    bv, bv2 = cells['bands'], (cells2 or {}).get('bands')
+    by = {}
+    for l, c in plan_cond.items():
+        if c != '-':
+            by.setdefault(c, []).append(l)
+    tg = bands[0]
+    print()
+    print('bands (GC16 levels 0..30, top of the view first); targets: ' + ' '.join(str(t) for t in tg))
+    print('%-5s %-5s %-34s %-22s %-18s %s' % ('cond', 'cells', 'level per band', 'error to target', 'texture (spread)', 'drift to photo 2' if bv2 else ''))
+    for c in sorted(by):
+        ls = by[c]
+        lev = [np.mean([bv[l][b][0] for l in ls]) for b in range(len(tg))]
+        err = [lev[b] - tg[b] for b in range(len(tg))]
+        tex = [np.mean([bv[l][b][1] for l in ls]) for b in range(len(tg))]
+        line = '%-5s %-5d %-34s %-22s %-18s' % (c, len(ls), ' '.join('%5.1f' % v for v in lev), ' '.join('%+5.1f' % v for v in err),
+                                                ' '.join('%.3f' % v for v in tex))
+        if bv2:
+            line += ' ' + ' '.join('%+5.1f' % np.mean([bv2[l][b][0] - bv[l][b][0] for l in ls]) for b in range(len(tg)))
+        print(line)
+        print('      mean abs error %.2f levels; worst cell band error %.1f' %
+              (np.mean(np.abs(err)), max(abs(bv[l][b][0] - tg[b]) for l in ls for b in range(len(tg)))))
 
 
 def report(plan_cond, cells, strip, cells2=None):
@@ -204,7 +254,7 @@ def refl(level):
     return 0.08 + (0.82 - 0.08) * (level / 30.0) ** 1.4      # (a made-up panel curve)
 
 
-def synth(plan_cond, out):
+def synth(plan_cond, out, bands=None):
     view = np.full((VH, VW), refl(30))
     for x, y in FIDS:
         view[y:y + FID, x:x + FID] = refl(0)
@@ -213,6 +263,9 @@ def synth(plan_cond, out):
     for i in range(NCOL * NROW):
         x, y = cell_xy(i)
         view[y:y + CELL, x:x + CELL] = refl(TRUE.get(plan_cond[label(i)], 30))
+        if bands and plan_cond[label(i)] != '-':
+            for b, lvl in enumerate(bands[0]):                              # (the melt suite: a smooth band per target level)
+                view[y + b * bands[1]:y + (b + 1) * bands[1], x:x + CELL] = refl(lvl)
         view[y + CELL + 24:y + CELL + 45, x + 62:x + 98:3] = refl(0)        # (a label's strokes)
     W, H = 1500, 2000
     dst = [(170, 140), (1370, 190), (120, 1830), (1390, 1790)]            # perspective + a tilt
@@ -245,25 +298,37 @@ def main(a):
     corners = opt_corners('--corners')
     if len(a) == 3 and a[0] == '--synth':
         _, cond = read_plan(a[2])
-        synth(cond, a[1])
+        bands = read_bands(a[2])
+        synth(cond, a[1], bands if bands[0] else None)
         return 0
     if len(a) == 2 and a[0] == '--selftest':
         _, cond = read_plan(a[1])
+        bands = read_bands(a[1])
+        bands = bands if bands[0] else None
         out = 'epdlab-synth.png'
-        synth(cond, out)
-        cells, strip = measure(out, cond)
+        synth(cond, out, bands)
+        cells, strip = measure(out, cond, None, bands)
         report(cond, cells, strip)
-        bad = [(l, c, cells[l][1]) for l, c in cond.items() if abs(cells[l][1] - TRUE.get(c, 30)) > 1.0]
+        if bands:
+            report_bands(cond, cells, bands)
+            bad = [(l, b, v[0]) for l, c in cond.items() if c != '-' for b, v in enumerate(cells['bands'][l])
+                   if abs(v[0] - bands[0][b]) > 1.0]
+        else:
+            bad = [(l, c, cells[l][1]) for l, c in cond.items() if abs(cells[l][1] - TRUE.get(c, 30)) > 1.0]
         print('selftest: %s' % ('ok' if not bad else 'FAILED %s' % bad))
         return 1 if bad else 0
     if len(a) not in (2, 3):
         print(__doc__)
         return 2
     suite, cond = read_plan(a[0])
-    cells, strip = measure(a[1], cond, corners)
-    cells2 = measure(a[2], cond, corners2)[0] if len(a) == 3 else None
+    bands = read_bands(a[0])
+    bands = bands if bands[0] else None
+    cells, strip = measure(a[1], cond, corners, bands)
+    cells2 = measure(a[2], cond, corners2, bands)[0] if len(a) == 3 else None
     print('suite %s, %s%s' % (suite, a[1], ' -> ' + a[2] if cells2 else ''))
     report(cond, cells, strip, cells2)
+    if bands:
+        report_bands(cond, cells, bands, cells2)
     return 0
 
 
