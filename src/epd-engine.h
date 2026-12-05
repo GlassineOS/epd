@@ -204,6 +204,8 @@ typedef struct {
     int nowed, nstrip;
     epd_rect fowed[EPD_OWED_Q];             /* flash boxes with stale pixels still in flight (no lanes), flashed again once idle */
     int nfowed;
+    int fowed_row[EPD_OWED_Q];              /* per box: the row (offset) where a stale pixel was last found in flight */
+    uint64_t flash_owed_rows;               /* rows scanned by flash_owed_release (a held box: about one a frame) */
     uint64_t flash_owed_boxes;
     uint64_t owed_boxes, owed_px;           /* (stats: boxes queued, pixels in them found unfit and owed) */
     /* banded claims and the job (epd_set_band_ops, epd_set_overlap) */

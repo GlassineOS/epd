@@ -91,6 +91,13 @@ if real epd-matched; then  # the matched-cut model's settling and DC figures
 fi
 c -I.. -o $B/epd-flash-test ../epd-engine.c epd-flash-test.c
 GLASSINE_CLAIM_STATE=arrays $B/epd-flash-test "$WBF" >/dev/null && echo "epd-flash: ok"   # (reads the arrays)
+# the flash's owed boxes: a held box costs about one row a frame (the row hint), then it is flashed
+c -I.. -o $B/epd-flash-owed-test epd-flash-owed-test.c -lpthread -lm
+for m in arrays packed; do
+    GLASSINE_CLAIM_STATE=$m $B/epd-flash-owed-test "$WBF" > "$V/fowed.log" 2>&1 || { cat "$V/fowed.log"; echo "epd-flash-owed ($m): FAIL"; false; }
+done
+grep 'flash_o' "$V/fowed.log" | cut -c1-150
+echo "epd-flash-owed: ok"
 # DC payback in a GC16's black phase: convergence, per pixel structure, caps, off == the engine before it
 c -I.. -o $B/epd-pay-test ../epd-engine.c epd-pay-test.c -lpthread -lm
 TMPDIR=$V $B/epd-pay-test "$WBF" > "$V/pay.log" && grep -c '^ok' "$V/pay.log" | sed 's/$/ epd-pay checks ok/' || { grep FAIL "$V/pay.log"; false; }

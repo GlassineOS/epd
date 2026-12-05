@@ -3772,7 +3772,9 @@ static void flash_owe_left(epd_engine *e, const epd_pend *p, epd_rect r)
         }
     if (x1 < 0) return;
     e->flash_owed_boxes++;
+    int n0 = e->nfowed;
     box_put(e->fowed, &e->nfowed, (epd_rect){ x0, y0, x1 - x0 + 1, y1 - y0 + 1 });
+    if (e->nfowed > n0) e->fowed_row[n0] = 0;
 }
 
 /* the owed flash boxes whose stale pixels are all idle now: flashed (the queue full: wait);
@@ -3782,16 +3784,24 @@ static void flash_owed_release(epd_engine *e)
 {
     for (int k = 0; k < e->nfowed;) {
         epd_rect r = e->fowed[k];
-        int fl = 0, st = 0;
-        for (int y = r.y; y < r.y + r.h && !fl; y++)
+        int fl = 0, st = 0, h = e->fowed_row[k];
+        if (h < 0 || h >= r.h) h = 0;
+        /* the row where a busy stale pixel was found last time first, then round (a held box
+         * costs about one row a frame); only a pass that finds none is the box's full scan */
+        for (int n = 0; n < r.h && !fl; n++) {
+            int y = r.y + (h + n) % r.h;
+            e->flash_owed_rows++;
             for (int x = r.x; x < r.x + r.w; x++) {
                 size_t i = (size_t)y * EPD_W + x;
                 if (!epd_px_stale(e, i)) continue;
-                if (epd_px_busy(e, i)) { fl = 1; break; }
+                if (epd_px_busy(e, i)) { fl = 1; e->fowed_row[k] = (h + n) % r.h; break; }
                 st = 1;
             }
+        }
         if (fl || (st && e->npend >= EPD_MAX_PENDING)) { k++; continue; }
-        memmove(e->fowed + k, e->fowed + k + 1, (size_t)(--e->nfowed - k) * sizeof e->fowed[0]);
+        memmove(e->fowed + k, e->fowed + k + 1, (size_t)(e->nfowed - k - 1) * sizeof e->fowed[0]);
+        memmove(e->fowed_row + k, e->fowed_row + k + 1, (size_t)(e->nfowed - k - 1) * sizeof e->fowed_row[0]);
+        e->nfowed--;
         if (st) submit(e, r, EPD_GC16, 2);
     }
 }
