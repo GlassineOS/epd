@@ -91,6 +91,24 @@ if real epd-matched; then  # the matched-cut model's settling and DC figures
 fi
 c -I.. -o $B/epd-flash-test ../epd-engine.c epd-flash-test.c
 GLASSINE_CLAIM_STATE=arrays $B/epd-flash-test "$WBF" >/dev/null && echo "epd-flash: ok"   # (reads the arrays)
+# DC payback in a GC16's black phase: convergence, per pixel structure, caps, off == the engine before it
+c -I.. -o $B/epd-pay-test ../epd-engine.c epd-pay-test.c -lpthread -lm
+TMPDIR=$V $B/epd-pay-test "$WBF" > "$V/pay.log" && grep -c '^ok' "$V/pay.log" | sed 's/$/ epd-pay checks ok/' || { grep FAIL "$V/pay.log"; false; }
+# (incl. the DC record's file: save, load into a fresh engine, equal bit for bit; the packed state's cold words and the bp4 planes too)
+GLASSINE_CLAIM_STATE=packed TMPDIR=$V $B/epd-pay-test "$WBF" > "$V/pay-packed.log" && grep -c '^ok' "$V/pay-packed.log" | sed 's/$/ epd-pay checks ok (packed state)/' || { grep FAIL "$V/pay-packed.log"; false; }
+# grey targets: paid where the GC16 has the black stretch, counted and left where it has none (the same level, no drive)
+${PYTHON:-python3} gen-test-wbf.py "$V/shake.wbf" shake
+${PYTHON:-python3} gen-test-wbf.py "$V/nosame.wbf" shake-nosame
+$B/epd-pay-test "$WBF" grey "$V/shake.wbf" "$V/nosame.wbf" > "$V/pay-grey.log" && grep -c '^ok' "$V/pay-grey.log" | sed 's/$/ epd-pay grey checks ok/' || { grep FAIL "$V/pay-grey.log"; false; }
+$B/epd-pay-test "$WBF" off | tail -1      # (exit 1 if the frames differ from the frozen hash of the engine without payback)
+# the arrays' state, the packed one and the checking one drive the same frames with payback on
+ph=""
+for st in arrays packed check; do
+    h=$(GLASSINE_CLAIM_STATE=$st $B/epd-pay-test "$WBF" hash) || { echo "epd-pay hash: FAIL ($st)"; false; }
+    [ -z "$ph" ] && ph=$h
+    [ "$h" = "$ph" ] || { echo "epd-pay hash: FAIL: $st differs: $h vs $ph"; false; }
+done
+echo "epd-pay: arrays, packed and check states drive identical frames ($ph)"
 # the fold (submit): overlapping not started updates collapse into one; drained, the panel = the content plane
 c -I.. -o $B/epd-fold-test ../epd-engine.c epd-fold-test.c
 for pb in - payback; do
@@ -187,6 +205,8 @@ GLASSINE_UPD_STEPS=12 $B/epd-stream-test-scan "$WBF" 1 host > "$V/stream-scan.lo
 # The runs in parallel (deterministic: no timing in them), then compared line by line; the
 # ctl 4 lines need the device configuration on a GPU (dma-buf D/T/W, lanes, ctl 4; else skipped, with why). UNIFIED_REF_WRITE=1 run.sh: writes the file.
 RW=$B/ref.wbf; ${PYTHON:-python3} gen-test-wbf.py "$RW"
+# (recorded with the DC payback off: these frames are the stagger's and the scheduler's; the payback's own are epd-pay-test's)
+export GLASSINE_DC_PAY_RUN=0 GLASSINE_DC_PAY_FULL=0
 RF=ref/unified-ref.txt; RD=$V/ref; mkdir -p "$RD"; rt0=$(date +%s)
 echo "ref wbf/cksum $(cksum < "$RW" | tr ' ' '-')" > "$RD/00-wbf"
 CLAIM_HASH=1 S8=1 $B/epd-claim-bench "$RW" -t 3 -n 300 > "$RD/01-claim" 2>&1 &
@@ -249,6 +269,7 @@ awk -v gpu=$rgpu '
         printf "unified-ref: %s (%d equal, %d differ%s)\n", bad ? "FAIL" : "ok", ok, bad, skip ? ", " skip " skipped: no device configuration" : ""
         exit bad != 0 }' "$RF" "$V/ref-now"
 echo "unified-ref: $(( $(date +%s) - rt0 )) s"
+unset GLASSINE_DC_PAY_RUN GLASSINE_DC_PAY_FULL
 
 # on the GPU (77 = no render node: skipped)
 if [ $have_gl = 0 ]; then echo "GPU tests: skipped (no EGL/gbm)"; exit 0; fi

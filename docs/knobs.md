@@ -72,3 +72,27 @@ not rows of the table: see `src/epd-adapter.h` and `src/epd-group.h`.
   this page.
 - Which knobs have a measured effect on a panel isn't recorded here. The help comment
   quotes some measurements; this page didn't verify them.
+
+## DC payback
+
+`dc_pay_run` (default 12) and `dc_pay_full` (default 48), both `0..48`, live. A GC16 pays a pixel's
+white-ward surplus in the DC record by driving it extra black frames at the end of its black
+phase, where it already sits at black; the pixel then goes on to the same level as without. The
+cap is per pixel and per refresh: `dc_pay_full` for a full-panel GC16 (`update_mode=1`, the top
+bar's refresh), `dc_pay_run` for every other GC16 (partial, or an area flash such as a run
+end's). The refresh gets as many frames longer as the largest class used. A pixel pays the
+largest of 1, 2, 4, ... cap within min(surplus, cap); the rest follows in later refreshes. `0`
+turns it off (the frames are then those of an engine without payback). Black-ward surplus is
+not paid.
+
+The record survives a reexec or a restart of the daemon within one boot: `/run/glassine-epdd-desktop.levels.dc`
+is saved and loaded beside the levels file (same writer, same reader, same lifetime). It does not survive
+a reboot (`/run` is empty then): the film's charge relaxes over the hours the panel is off, and a record
+from before would pay too much toward black.
+
+A pixel is paid only where its GC16 transition has a black stretch (a run of 12 or more black frames
+that a white frame follows, or the last stretch of a black target): that is where it sits at black and
+the extra frames change nothing. Where the waveform has none (a grey that stays the same grey may have
+no drive at all) the pixel keeps its surplus until it changes. `dcmap` prints, besides the |dc| summary,
+how many surplus pixels were left unpaid for that reason (black/white targets, grey targets) and how
+many transitions of the waveform have a stretch, by target class and for the same level.

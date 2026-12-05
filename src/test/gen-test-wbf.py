@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright GlassineOS contributors
-"""gen-test-wbf.py OUT: a synthetic waveform file for the host tests.
+"""gen-test-wbf.py OUT [shake|shake-nosame]: a synthetic waveform file for the host tests.
 
 It has the layout epd_wbf_load / epd_wbf_frames read (epd-engine.c) and
 nothing else: 8 modes, 4 temperature ranges, RLE frame data. Each frame is a
@@ -29,6 +29,27 @@ def frame(f, n):
     return bytes(sum(vals[b + k] << (2 * k) for k in range(4)) for b in range(0, 1024, 4))
 
 
+SHAKE = 14                                 # black frames at the start of a shaking GC16 transition
+
+
+def frame_shake(f, n, same):
+    """a GC16 that drives every transition into black first (SHAKE frames, where the pixel
+    sits at black) and then up to white for a number of frames by the new level, as a panel's
+    GC16 may. same: the transition to the same level shakes too (0: it holds, no drive)"""
+    vals = []
+    for i in range(1024):
+        new, old = i >> 5, i & 31
+        w = min(max(1, new * 10 // 30), n - SHAKE)
+        if new == old and not same:
+            v = 0
+        elif new == 0:
+            v = 1 if f < SHAKE else 0
+        else:
+            v = 1 if f < SHAKE else 2 if f < SHAKE + w else 0
+        vals.append(v)
+    return bytes(sum(vals[b + k] << (2 * k) for k in range(4)) for b in range(0, 1024, 4))
+
+
 def rle(data):
     """the RLE form decode() reads: byte, count-1 (RLE on from the start)"""
     out, i = bytearray(), 0
@@ -42,6 +63,7 @@ def rle(data):
 
 
 def main():
+    variant = sys.argv[2] if len(sys.argv) > 2 else ''   # '': the plain one; 'shake' / 'shake-nosame': see frame_shake
     temps = len(TEMPS) - 1
     head = bytearray(0x100)
     head[0x17] = FRAME_RATE
@@ -61,7 +83,10 @@ def main():
     for mi, n in enumerate(MODES):
         for t in range(temps):
             data_off[mi, t] = base + len(body)
-            body += rle(b''.join(frame(f, n + 2 * t) for f in range(n + 2 * t)))
+            if mi == 2 and variant:           # (GC16 only; the others as ever)
+                body += rle(b''.join(frame_shake(f, n + 2 * t, variant == 'shake') for f in range(n + 2 * t)))
+            else:
+                body += rle(b''.join(frame(f, n + 2 * t) for f in range(n + 2 * t)))
 
     def put24(off, v):
         body[off - base:off - base + 3] = struct.pack('<I', v)[:3]

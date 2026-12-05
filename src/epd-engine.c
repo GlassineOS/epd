@@ -22,6 +22,9 @@
 #define F_ADD_SEALS 1033
 #define F_SEAL_SHRINK 0x0002
 #endif
+ssize_t read(int fd, void *b, size_t n);
+ssize_t write(int fd, const void *b, size_t n);
+int unlink(const char *p);
 int close(int fd);                              /* (not unistd.h: epd-claim-bench includes this file) */
 int ftruncate(int fd, off_t n);
 int memfd_create(const char *name, unsigned flags);
@@ -544,6 +547,50 @@ void epd_state_fill(epd_engine *e, unsigned what, int v)
     for (size_t i = 0; i < EPD_NPX; i++) pk_put(e->pk, i, what, v, v, v, v, v, v);
 }
 
+/* The DC record's file. It lives next to the levels file (/run, tmpfs) and so has the
+ * levels' lifetime: a reexec or a restart of the daemon within one boot, never a reboot.
+ * The charge a pixel holds relaxes over the hours the panel is off; a record kept
+ * across a boot would be stale and pay too much toward black. */
+#define DC_MAGIC 0x31434445u            /* "EDC1" */
+#ifdef __linux__
+int epd_dc_save(const epd_engine *e, const char *path)
+{
+    int16_t *d = malloc(EPD_NPX * sizeof *d);
+    char tmp[512];
+    if (!d || snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp) { free(d); return -1; }
+    epd_state_get(e, NULL, NULL, NULL, NULL, d, NULL);
+    uint32_t hdr[2] = { DC_MAGIC, EPD_NPX };
+    int f = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600), r = -1;
+    if (f >= 0) {
+        r = write(f, hdr, sizeof hdr) == (ssize_t)sizeof hdr && write(f, d, EPD_NPX * sizeof *d) == (ssize_t)(EPD_NPX * sizeof *d) ? 0 : -1;
+        if (close(f)) r = -1;
+        if (!r) r = rename(tmp, path);
+        if (r) unlink(tmp);
+    }
+    if (r) unlink(path);                /* (not an older record beside newer levels) */
+    free(d);
+    return r;
+}
+
+int epd_dc_load(epd_engine *e, const char *path)
+{
+    int16_t *d = malloc(EPD_NPX * sizeof *d);
+    int f = d ? open(path, O_RDONLY | O_CLOEXEC) : -1, r = -1;
+    uint32_t hdr[2];
+    if (f >= 0) {
+        r = read(f, hdr, sizeof hdr) == (ssize_t)sizeof hdr && hdr[0] == DC_MAGIC && hdr[1] == EPD_NPX &&
+            read(f, d, EPD_NPX * sizeof *d) == (ssize_t)(EPD_NPX * sizeof *d) && read(f, hdr, 1) == 0 ? 0 : -1;
+        close(f);
+    }
+    if (!r) epd_state_set(e, NULL, NULL, NULL, NULL, d, NULL);
+    free(d);
+    return r;
+}
+#else
+int epd_dc_save(const epd_engine *e, const char *path) { (void)e; (void)path; return -1; }
+int epd_dc_load(epd_engine *e, const char *path) { (void)e; (void)path; return -1; }
+#endif
+
 void epd_state_reset(epd_engine *e)
 {
     epd_state_fill(e, EPD_F_BUSY | EPD_F_DC, 0);
@@ -580,6 +627,7 @@ int epd_init(epd_engine *e, const uint8_t *wbf, size_t n, int celsius)
 }
 
 static void matched_free(epd_engine *e);
+static void pay_free(epd_engine *e);
 static void job_free(epd_engine *e);
 
 void epd_free(epd_engine *e)
@@ -590,6 +638,7 @@ void epd_free(epd_engine *e)
                 for (int c = 0; c < EPD_LUT_CUTS; c++) free(e->lutcache[f][m][t][c]);
     for (int k = 0; k < 9; k++) free(e->heallut[k]);
     matched_free(e);
+    pay_free(e);
     job_free(e);
     state_free(e);
 }
@@ -3522,6 +3571,183 @@ static epd_rect ext_rect(const epd_claim_plan *pl, const epd_claim_out *o, int k
     return (epd_rect){ pl->r.x + o->x0[k], pl->r.y + o->y0[k], o->x1[k] - o->x0[k] + 1, o->y1[k] - o->y0[k] + 1 };
 }
 
+/* ---- DC payback in a GC16's black phase (dc_pay_run, dc_pay_full) ----
+ * The DC record counts a pixel's net drive frames (white-ward positive). The
+ * stagger's hammer and the scroll leave a white-ward surplus that no waveform
+ * pays back. A GC16 drives a pixel into black for a stretch of frames (its
+ * longest run of black frames, followed by the white ones to the target, or the
+ * last stretch when the target is black). A pixel with a surplus gets k extra
+ * black frames at the END of that stretch, where it already sits at black, so
+ * nothing shows; then the waveform goes on as it was: the same final level, k
+ * frames longer. The transition's table is the base one with k black frames
+ * inserted at paytab.ins (variant k); a pixel is moved to a run slot that
+ * holds variant k, as the matched cuts move a pixel to a cut's run. All the
+ * update's runs are padded with zero frames to the longest variant, so they end
+ * together. Done in claim_start, on the state as the claim left it, whichever
+ * claim pass and state form made it: one place for the arrays, the packed words
+ * and the GPU (which draws the runs' tables as they are). The classes are a
+ * ladder (1, 2, 4, ... cap): a pixel pays the largest class within
+ * min(its surplus, cap); the rest is paid by later refreshes. Only white-ward
+ * surplus (dc > 0) and never more than dc: the record stays >= 0. */
+#define PAY_KMAX 48
+#define PAY_RUNMIN 12                   /* black frames in a row that count as the black phase */
+typedef struct {
+    int n0;                             /* the base GC16's frames */
+    uint8_t ins[1024];                  /* per transition: the frame the extra black frames go before (0: none) */
+    uint8_t *tab[PAY_KMAX + 1][PAY_KMAX + 1];   /* [k][J]: k extra frames, zero frames after up to n0 + J */
+} paytab;
+
+static paytab *pay_tab(epd_engine *e, int full)
+{
+    int t = epd_wbf_temp_index(&e->wbf, e->celsius), n0;
+    const uint8_t *l;
+    if (t < 0 || t >= 64 || !(l = lut(e, full, EPD_GC16, 0, &n0)) || n0 > 200) return NULL;
+    if (e->paytab[full][t]) return e->paytab[full][t];
+    paytab *m = calloc(1, sizeof *m);
+    if (!m) return NULL;
+    m->n0 = n0;
+    for (int i = 0; i < 1024; i++) {
+        int lastw = -1, run = 0, bl = 0, best = 0;
+        for (int k = 0; k < n0; k++) if ((l[k * 1024 + i] & 3) == 2) lastw = k;
+        for (int k = 0; k <= n0; k++) {
+            if (k < n0 && (l[k * 1024 + i] & 3) == 1) { run++; continue; }
+            /* a black stretch that is followed by a white frame, or the last one of a black target */
+            if (run >= PAY_RUNMIN && run > bl && (lastw >= k || (i >> 5) == 0)) { bl = run; best = k; }
+            run = 0;
+        }
+        m->ins[i] = (uint8_t)best;
+    }
+    e->paytab[full][t] = m;
+    return m;
+}
+
+int epd_pay_table(epd_engine *e, int full, epd_pay_stat *o)
+{
+    memset(o, 0, sizeof *o);
+    paytab *m = pay_tab(e, full);
+    if (!m) return -1;
+    for (int t = 0; t < 31; t++)
+        for (int l = 0; l < 31; l++) {
+            int c = t == 0 ? 0 : t == 30 ? 1 : 2, p = m->ins[t << 5 | l] != 0;
+            if (t == l) { o->same_all[c]++; o->same_pay[c] += p; }
+            else { o->all[c]++; o->pay[c] += p; }
+        }
+    return 0;
+}
+
+static const uint8_t *pay_lut(epd_engine *e, paytab *m, int full, int k, int J)
+{
+    if (!m->tab[k][J]) {
+        int n0, L = m->n0 + J;
+        const uint8_t *l = lut(e, full, EPD_GC16, 0, &n0);
+        uint8_t *p = l ? calloc((size_t)L, 1024) : NULL;
+        if (!p) return NULL;
+        for (int i = 0; i < 1024; i++) {
+            int g = k ? m->ins[i] : 0;
+            for (int f = 0; f < n0; f++) p[(size_t)(g && f >= g ? f + k : f) * 1024 + i] = l[f * 1024 + i];
+            for (int f = g; g && f < g + k; f++) p[(size_t)f * 1024 + i] = 1;
+        }
+        m->tab[k][J] = p;
+    }
+    return m->tab[k][J];
+}
+
+static void pay_free(epd_engine *e)
+{
+    for (int f = 0; f < 2; f++)
+        for (int t = 0; t < 64; t++) {
+            paytab *m = e->paytab[f][t];
+            for (int k = 0; m && k <= PAY_KMAX; k++)
+                for (int j = 0; j <= PAY_KMAX; j++) free(m->tab[k][j]);
+            free(m);
+        }
+}
+
+typedef struct {
+    int J;                              /* the longest class used (the update's runs get n0 + J frames) */
+    paytab *m;
+    int slot[PAY_KMAX + 1];             /* per class: its run slot, -1 none */
+    epd_rect r[PAY_KMAX + 1];           /* and the rect of its pixels */
+    uint64_t px[PAY_KMAX + 1];
+    int64_t frames;                     /* the record paid, in pixel frames */
+} paypass;
+
+static uint8_t pay_kq[EPD_NPX];         /* (the drive thread only) a pixel's class */
+
+static inline void pay_put(epd_engine *e, size_t i, int busy, int dc)
+{
+    if (e->level) { e->busy[i] = (uint8_t)busy; e->dc[i] = (int16_t)dc; }
+    if (e->pk) pk_put(e->pk, i, EPD_F_BUSY | EPD_F_DC, 0, 0, busy, 0, dc, 0);
+}
+
+/* 1 if some pixels were moved to payback slots (pp: what to start) */
+static int pay_pass(epd_engine *e, const epd_pend *p, const epd_claim_plan *pl, const claim_runs *cr, const epd_claim_out *out, paypass *pp)
+{
+    int *cp = p->full && !p->flash ? &epd_dc_pay_full : &epd_dc_pay_run;
+    int cap = __atomic_load_n(cp, __ATOMIC_RELAXED);
+    if (cap < 0) cap = p->full && !p->flash ? KNOB_DEF(epd_dc_pay_full) : KNOB_DEF(epd_dc_pay_run);   /* (not set: the env's or the first value) */
+    if (cap <= 0 || EPD_MODE_BASE(cr->ma) != EPD_GC16 || cr->sd >= 0 || cr->sa < 0 || out->x1[EPD_CL_A] < 0) return 0;
+    if (cap > PAY_KMAX) cap = PAY_KMAX;
+    paytab *m = pay_tab(e, p->full);
+    if (!m) return 0;
+    int lad[8], nl = 0;                 /* the classes: 1, 2, 4, ... < cap, cap */
+    for (int k = 1; k < cap && nl < 7; k *= 2) lad[nl++] = k;
+    lad[nl++] = cap;
+    const epd_rect r = (epd_rect){ pl->r.x + out->x0[EPD_CL_A], pl->r.y + out->y0[EPD_CL_A],
+                                   out->x1[EPD_CL_A] - out->x0[EPD_CL_A] + 1, out->y1[EPD_CL_A] - out->y0[EPD_CL_A] + 1 };
+    uint64_t cnt[PAY_KMAX + 1] = { 0 };
+    for (int y = r.y; y < r.y + r.h; y++)
+        for (int x = r.x; x < r.x + r.w; x++) {
+            size_t i = (size_t)y * EPD_W + x;
+            uint8_t k = 0;
+            int d = epd_px_dc(e, i);
+            if (d > 0) {                /* (a surplus: paid, or counted why not) */
+                int t = epd_px_target(e, i);
+                if (epd_px_busy(e, i) != pl->oa) e->pay_other++;
+                else if (!m->ins[(t << 5 | epd_px_level(e, i)) & 1023]) { if (t == 0 || t == 30) e->pay_none_rail++; else e->pay_none_grey++; }
+                else {
+                    int want = d < cap ? d : cap;
+                    for (int c = 0; c < nl; c++) if (lad[c] <= want) k = (uint8_t)lad[c];
+                    cnt[k]++;
+                }
+            }
+            pay_kq[i] = k;
+        }
+    int taken[PAY_KMAX + 1], nt = 0;
+    pp->m = m; pp->J = 0; pp->frames = 0;
+    for (int k = 0; k <= PAY_KMAX; k++) { pp->slot[k] = -1; pp->px[k] = 0; pp->r[k] = (epd_rect){ INT32_MAX, INT32_MAX, 0, 0 }; }
+    for (int c = 0; c < nl; c++) {
+        int k = lad[c];
+        if (!cnt[k]) continue;
+        int s = slot_free(e, cr->sa, cr->sd, taken, nt, NULL, 0);
+        if (s < 0) continue;            /* (no slot: those pixels pay later) */
+        taken[nt++] = s; pp->slot[k] = s;
+        if (k > pp->J) pp->J = k;
+    }
+    if (!pp->J) return 0;
+    EPD_WIN(e->pk);
+    if (e->pk && e->cst == 1) epd_pk_w_rows(e, r.y, r.y + r.h);
+    int x1[PAY_KMAX + 1], y1[PAY_KMAX + 1];
+    for (int k = 0; k <= PAY_KMAX; k++) x1[k] = y1[k] = -1;
+    for (int y = r.y; y < r.y + r.h; y++)
+        for (int x = r.x; x < r.x + r.w; x++) {
+            size_t i = (size_t)y * EPD_W + x;
+            int k = pay_kq[i];
+            if (!k || pp->slot[k] < 0) continue;
+            pay_put(e, i, pp->slot[k] + 1, epd_px_dc(e, i) - k);
+            epd_rect *q = &pp->r[k];
+            if (x < q->x) q->x = x;
+            if (y < q->y) q->y = y;
+            if (x > x1[k]) x1[k] = x;
+            if (y > y1[k]) y1[k] = y;
+            pp->px[k]++;
+            pp->frames += k;
+        }
+    for (int k = 0; k <= PAY_KMAX; k++)
+        if (pp->px[k]) { pp->r[k].w = x1[k] - pp->r[k].x + 1; pp->r[k].h = y1[k] - pp->r[k].y + 1; }
+    return 1;
+}
+
 static void claim_start(epd_engine *e, epd_pend *p, const epd_claim_plan *pl, const claim_runs *cr, const epd_claim_out *out)
 {
     mtab *mt = cr->mt;
@@ -3542,6 +3768,9 @@ static void claim_start(epd_engine *e, epd_pend *p, const epd_claim_plan *pl, co
     }
     if (e->nonblock) mlen = 0;                  /* the payback runs end on their own */
     if (mlen > nfa) la = matched_lut(e, mt, p->full, pl->cs, mlen, &nfa);
+    paypass pay = { 0 };                        /* DC payback: the GC16's black-phase classes */
+    int paid = pay_pass(e, p, pl, cr, out, &pay);
+    if (paid) { la = pay_lut(e, pay.m, p->full, 0, pay.J); nfa = pay.m->n0 + pay.J; if (!la) abort(); }
     for (int k = 0; k < 2; k++) {
         int slot = k ? cr->sd : cr->sa, o = k ? EPD_CL_D : EPD_CL_A;
         if (out->x1[o] < 0 || slot < 0) continue;
@@ -3564,6 +3793,15 @@ static void claim_start(epd_engine *e, epd_pend *p, const epd_claim_plan *pl, co
                                 .nframes = nf, .lut = l, .id = p->id, .payback = e->nonblock && c < pl->cs };
         e->nrun++;
     }
+    for (int k = 1; paid && k <= PAY_KMAX; k++) {    /* the payback classes' runs: their k extra black frames */
+        if (!pay.px[k]) continue;
+        e->run[pay.slot[k]] = (epd_run){ .r = pay.r[k], .mode = cr->ma, .full = p->full, .frame = 0,
+                                         .nframes = pay.m->n0 + pay.J, .lut = pay_lut(e, pay.m, p->full, k, pay.J), .id = p->id };
+        if (!e->run[pay.slot[k]].lut) abort();
+        e->nrun++;
+        e->pay_px += pay.px[k];
+    }
+    e->pay_frames += (uint64_t)pay.frames * !!paid;
     if (cr->hs >= 0 && out->x1[EPD_CL_H] >= 0) {     /* the heal run */
         e->run[cr->hs] = (epd_run){ .r = ext_rect(pl, out, EPD_CL_H), .mode = EPD_A2, .full = 0, .frame = 0,
                                     .nframes = cr->hnf, .lut = cr->hlut, .id = p->id, .payback = 1 };

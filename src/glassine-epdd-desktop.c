@@ -5668,6 +5668,20 @@ int main(int argc, char **argv)
                         "%ld beyond %d (%ld positive, %ld now grey) in x %d..%d y %d..%d\n",
                         EPD_PROF_DIR, hist[0], hist[1], hist[2], hist[3], hist[4], hist[5], hist[6], hist[7], n, DC_WARN, pos, grey, x0, x1, y0, y1);
             }
+            if (strstr(cmd, "dcmap") && eng) {  /* the payback's side: what it paid, what had no black stretch to pay in */
+                epd_pay_stats ps;
+                epd_stream_pay_stats(eng, &ps);
+                fprintf(stderr, "glassine-epdd-desktop: dcmap: payback %llu px %llu frames; a surplus left unpaid: %llu at black/white targets "
+                        "and %llu at grey targets with no black stretch, %llu not taken by the GC16\n",
+                        (unsigned long long)ps.px, (unsigned long long)ps.frames, (unsigned long long)ps.none_rail,
+                        (unsigned long long)ps.none_grey, (unsigned long long)ps.other);
+                const epd_pay_stat *t[2] = { &ps.run, &ps.full };
+                for (int k = 0; k < 2; k++)
+                    fprintf(stderr, "glassine-epdd-desktop: dcmap: %s GC16 has a black stretch in: black target %d/%d (same level %d/%d), "
+                            "white %d/%d (%d/%d), grey %d/%d (%d/%d) transitions\n", k ? "full" : "partial",
+                            t[k]->pay[0], t[k]->all[0], t[k]->same_pay[0], t[k]->same_all[0], t[k]->pay[1], t[k]->all[1],
+                            t[k]->same_pay[1], t[k]->same_all[1], t[k]->pay[2], t[k]->all[2], t[k]->same_pay[2], t[k]->same_all[2]);
+            }
             if (strstr(cmd, "srccheck") && dpy) src_check(dpy, root, W, H);
             if (strstr(cmd, "shot")) {           /* panel-order PGMs: the panel buffer + a fresh full read */
                 FILE *o = prof_out("glassine-shot-panel.pgm");
