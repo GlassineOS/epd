@@ -3749,8 +3749,66 @@ static int pay_pass(epd_engine *e, const epd_pend *p, const epd_claim_plan *pl, 
     return 1;
 }
 
+/* A flash takes the stale pixels that are idle; one still in flight (a window's last A2
+ * steps, the policy's cleanup despite motion) is left to its run, which does not clear
+ * stale. Nothing else waits for it (the lanes' lines_busy only holds the lanes' own
+ * pixels): its box is owed here and flashed again once none of its stale pixels is in
+ * flight (flash_owed_release). Only a flash with another run over its rect scans. */
+static void flash_owe_left(epd_engine *e, const epd_pend *p, epd_rect r)
+{
+    int other = 0;
+    for (int s = 0; s < EPD_MAX_UPD && !other; s++)
+        other = e->run[s].nframes && e->run[s].id != p->id && overlap(e->run[s].r, r);
+    if (!other) return;
+    int x0 = INT32_MAX, y0 = INT32_MAX, x1 = -1, y1 = -1;
+    for (int y = r.y; y < r.y + r.h; y++)
+        for (int x = r.x; x < r.x + r.w; x++) {
+            size_t i = (size_t)y * EPD_W + x;
+            if (!epd_px_stale(e, i) || !epd_px_busy(e, i)) continue;
+            if (x < x0) x0 = x;
+            if (x > x1) x1 = x;
+            if (y < y0) y0 = y;
+            y1 = y;
+        }
+    if (x1 < 0) return;
+    e->flash_owed_boxes++;
+    int n0 = e->nfowed;
+    box_put(e->fowed, &e->nfowed, (epd_rect){ x0, y0, x1 - x0 + 1, y1 - y0 + 1 });
+    if (e->nfowed > n0) e->fowed_row[n0] = 0;
+}
+
+/* the owed flash boxes whose stale pixels are all idle now: flashed (the queue full: wait);
+ * one with no stale pixel left (a later update reached them) is dropped. A box that still has
+ * a stale pixel in flight waits: new motion on the same pixels keeps it, it never spins. */
+static void flash_owed_release(epd_engine *e)
+{
+    for (int k = 0; k < e->nfowed;) {
+        epd_rect r = e->fowed[k];
+        int fl = 0, st = 0, h = e->fowed_row[k];
+        if (h < 0 || h >= r.h) h = 0;
+        /* the row where a busy stale pixel was found last time first, then round (a held box
+         * costs about one row a frame); only a pass that finds none is the box's full scan */
+        for (int n = 0; n < r.h && !fl; n++) {
+            int y = r.y + (h + n) % r.h;
+            e->flash_owed_rows++;
+            for (int x = r.x; x < r.x + r.w; x++) {
+                size_t i = (size_t)y * EPD_W + x;
+                if (!epd_px_stale(e, i)) continue;
+                if (epd_px_busy(e, i)) { fl = 1; e->fowed_row[k] = (h + n) % r.h; break; }
+                st = 1;
+            }
+        }
+        if (fl || (st && e->npend >= EPD_MAX_PENDING)) { k++; continue; }
+        memmove(e->fowed + k, e->fowed + k + 1, (size_t)(e->nfowed - k - 1) * sizeof e->fowed[0]);
+        memmove(e->fowed_row + k, e->fowed_row + k + 1, (size_t)(e->nfowed - k - 1) * sizeof e->fowed_row[0]);
+        e->nfowed--;
+        if (st) submit(e, r, EPD_GC16, 2);
+    }
+}
+
 static void claim_start(epd_engine *e, epd_pend *p, const epd_claim_plan *pl, const claim_runs *cr, const epd_claim_out *out)
 {
+    if (pl->fm == 2) flash_owe_left(e, p, pl->r);
     mtab *mt = cr->mt;
     const uint8_t *la = cr->la;
     int nfa = cr->nfa;
@@ -4225,6 +4283,7 @@ int epd_schedule(epd_engine *e)
         if (!owed_dup(e, r)) submit(e, r, EPD_GC16, 0);
     }
     if (no) { memmove(e->owed, e->owed + no, (size_t)(e->nowed - no) * sizeof e->owed[0]); e->nowed -= no; }
+    if (e->nfowed) flash_owed_release(e);
     for (int i = 0; i < e->nstrip;) {           /* the cut claims' rects: once every line of one is quiet (never asked for) */
         epd_rect r = e->strip[i];
         if ((e->lines_busy && e->lines_busy(e->lines_busy_ctx, r, 2, NULL)) || e->npend >= EPD_MAX_PENDING) { i++; continue; }
@@ -4512,7 +4571,7 @@ void epd_pend_drop(epd_engine *e, int i)
 
 int epd_idle(const epd_engine *e)
 {
-    return !e->nrun && !e->npend && !e->nowed && !e->nstrip;
+    return !e->nrun && !e->npend && !e->nowed && !e->nstrip && !e->nfowed;
 }
 
 /* a pending update's length once it starts: the cached table, else the

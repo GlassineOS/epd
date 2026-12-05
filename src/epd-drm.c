@@ -4085,7 +4085,7 @@ static void *thread(void *arg)
         /* nothing on the wire, nothing to send */
         /* parked (a suspend follows): busy until the link is fully down, so
          * glassine-powerd's wakeup_count handshake waits for it */
-        int owed = s->e.npend + s->e.nowed + s->e.nstrip;   /* (exact updates that wait for their lines to be quiet) */
+        int owed = s->e.npend + s->e.nowed + s->e.nstrip + s->e.nfowed;   /* (exact updates that wait for their lines to be quiet) */
 #ifdef EPD_GPU
         owed += lane_want(s);
 #endif

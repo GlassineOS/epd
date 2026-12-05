@@ -91,6 +91,13 @@ if real epd-matched; then  # the matched-cut model's settling and DC figures
 fi
 c -I.. -o $B/epd-flash-test ../epd-engine.c epd-flash-test.c
 GLASSINE_CLAIM_STATE=arrays $B/epd-flash-test "$WBF" >/dev/null && echo "epd-flash: ok"   # (reads the arrays)
+# the flash's owed boxes: a held box costs about one row a frame (the row hint), then it is flashed
+c -I.. -o $B/epd-flash-owed-test epd-flash-owed-test.c -lpthread -lm
+for m in arrays packed; do
+    GLASSINE_CLAIM_STATE=$m $B/epd-flash-owed-test "$WBF" > "$V/fowed.log" 2>&1 || { cat "$V/fowed.log"; echo "epd-flash-owed ($m): FAIL"; false; }
+done
+grep 'flash_o' "$V/fowed.log" | cut -c1-150
+echo "epd-flash-owed: ok"
 # DC payback in a GC16's black phase: convergence, per pixel structure, caps, off == the engine before it
 c -I.. -o $B/epd-pay-test ../epd-engine.c epd-pay-test.c -lpthread -lm
 TMPDIR=$V $B/epd-pay-test "$WBF" > "$V/pay.log" && grep -c '^ok' "$V/pay.log" | sed 's/$/ epd-pay checks ok/' || { grep FAIL "$V/pay.log"; false; }
@@ -335,5 +342,10 @@ r=0; RESID_STRICT=1 $B/epd-resid-test "$WBF" > "$V/resid.log" 2>&1 || r=$?
 if [ $r = 77 ]; then echo "epd-resid: skipped ($(sed -n 's/^skip: //p' "$V/resid.log" | head -1))"
 elif [ $r = 0 ]; then grep '^epd-resid' "$V/resid.log" | cut -c1-110
 else grep '^epd-resid' "$V/resid.log" | tail -30; echo "epd-resid: FAIL"; false; fi
+# the same on the plain CPU engine (no lanes; needs no GPU): the policy's cleanup flash over windows
+# whose last steps still drive must not leave their pixels stale (the flash's leftovers stay owed)
+RESID_NOGPU=1 RESID_FORCE=1 RESID_STRICT=1 $B/epd-resid-test "$WBF" > "$V/resid-cpu.log" 2>&1 ||
+    { grep '^epd-resid' "$V/resid-cpu.log" | tail -30; echo "epd-resid (CPU engine): FAIL"; false; }
+grep '^epd-resid' "$V/resid-cpu.log" | tail -1 | cut -c1-110
 c -o $B/epd-ingest-test ../epd-ingest.c epd-ingest-test.c -lEGL -lgbm -lm
 $B/epd-ingest-test || [ $? = 77 ]
