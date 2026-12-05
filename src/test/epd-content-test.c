@@ -604,6 +604,48 @@ int main(int argc, char **argv)
             CHECK(hfull && hnone, "fast first (payback %d): armed lines, queue full %d, none claimed %d", pb, hfull, hnone);
         }
 
+        /* the lines before the pixel scan: an exact update the lanes hold off
+         * does not run pend_blocked (its scan of the rect is the dearest check
+         * of the pass) however many frames it waits; a partial black/white one
+         * still scans, and the held one starts once the lines are quiet */
+        {
+            e = fresh(pb);
+            begin();
+            epd_rect g = { 320, 400, 400, 200 }, du = { 1200, 400, 200, 100 };
+            fill(g, 1);
+            ff_rect = (epd_rect){ g.x + 160, g.y + 50, 16, 4 };
+            ff_on = 1;
+            e->lines_busy = ff_busy;
+            e->lines_busy_ctx = NULL;
+            uint64_t w0 = e->wait_lines;
+            sub(e, g, EPD_GC16, 0);
+            memset(&epd_sched_t, 0, sizeof epd_sched_t);
+            epd_sched_prof = 1;
+            for (int k = 0; k < 6; k++) frame(e);
+            epd_sched_prof = 0;
+            double held_scan = epd_sched_t.blocked;
+            int held = e->npend == 1 && !running(e, EPD_GC16);
+            uint64_t waits = e->wait_lines - w0;
+            fill(du, 0);
+            sub(e, du, EPD_DU, 0);
+            memset(&epd_sched_t, 0, sizeof epd_sched_t);
+            epd_sched_prof = 1;
+            sched(e);
+            epd_sched_prof = 0;
+            double du_scan = epd_sched_t.blocked;
+            ff_on = 0;
+            frame(e);
+            int started = running(e, EPD_GC16);
+            finish(e, "lines first");
+            e->lines_busy = NULL;
+            printf("epd-content: lines first (payback %d): held %d over %llu waits, pixel scan while held %g s, a DU's scan %g s, started once quiet %d\n",
+                   pb, held, (unsigned long long)waits, held_scan, du_scan, started);
+            CHECK(held && waits >= 6, "lines first (payback %d): held %d, %llu waits", pb, held, (unsigned long long)waits);
+            CHECK(held_scan == 0, "lines first (payback %d): the pixel scan ran %g s for an update held for its lines", pb, held_scan);
+            CHECK(du_scan > 0, "lines first (payback %d): a partial black/white update skipped its pixel scan (%g s)", pb, du_scan);
+            CHECK(started, "lines first (payback %d): the update did not start once its lines were quiet", pb);
+        }
+
         /* random */
         e = fresh(pb);
         begin();

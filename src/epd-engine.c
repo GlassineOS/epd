@@ -4240,6 +4240,23 @@ int epd_schedule(epd_engine *e)
         /* a pixel still in flight only blocks if it heads somewhere else: one
          * already on its way to this update's level is left to its update (the
          * joints of a pen stroke's pieces; else the pieces run one by one) */
+        /* the lines first for an exact one: a pending the stream's lanes hold
+         * off sits here the whole scroll, and the pixel scan of its rect is
+         * the dearest check of the pass (4.9 ms a frame on the device) for an
+         * answer the lines settle anyway. Skipped when they reject: the same
+         * outcome, no pixel scan (a pending both pixel-blocked and line-blocked
+         * counts as a lines wait; no ink_around, no bmask cached) */
+        epd_rect lc = p->r;
+        int lbdone = 0;
+        if (e->lines_busy && !bw && ok) {
+            int lb = e->lines_busy(e->lines_busy_ctx, p->r, 1, &lc);
+            lbdone = 1;
+            p->lw = lb;
+            if (lb > 1 || (lb && e->npend < EPD_MAX_PENDING)) {
+                ok = 0;                 /* fast first: the lanes' lines before an exact claim (I5) */
+                e->wait_lines++;
+            }
+        }
         int blocked = ok && pend_blocked(e, p);
         /* non-blocking payback: blocked only by payback pixels (no other run
          * over its rect) -> start around them */
@@ -4254,8 +4271,7 @@ int epd_schedule(epd_engine *e)
             e->ink_around++;
         }
         if (ok && blocked && !split) { ok = 0; e->wait_pixel++; }
-        epd_rect lc = p->r;
-        if (e->lines_busy && (ok || !bw)) {
+        if (e->lines_busy && !lbdone && (ok || !bw)) {
             int lb = e->lines_busy(e->lines_busy_ctx, p->r, !bw, &lc);
             p->lw = !bw && lb;
             if (ok && (lb > 1 || (lb && e->npend < EPD_MAX_PENDING))) {
