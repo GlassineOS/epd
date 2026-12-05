@@ -27,6 +27,16 @@
  *
  * Suites (every cell 160 x 160 px, labels A1..E7 below the cells, portrait; a "-" cell
  * is empty and has no label):
+ *   melt     does a dithered (A2) picture melt into greys with a one-way partial drive from
+ *            the rails, no flash? Every cell: four bands of target levels (26, 22, 18, 14),
+ *            the daemon's ordered dither shown by A2 and shifted by a few px per step (a
+ *            scroll's history), then a precondition (H: ~3 s of isolated single pulses into
+ *            each pixel's own rail, 1:7, the rail hammer; N: idle), 1 s rest, then the arm:
+ *            MH/MN the own curves (n frames from the rail toward the target), RH/RN the
+ *            waveform's own grey mode rail -> level, F full GC16 (flashing reference, after
+ *            H), D nothing (the dither stays). MH 5, MN 5, RH 3, RN 3, F 4, D 3 cells.
+ *            Judge: the labels with visible dither texture or a clearly different tone.
+ *   melttest the melt suite, seconds long (a pipeline check)
  *   dc       (the new one) from the calibrated white. C: nothing (4). Dn: a white-ward
  *            imbalance of n frames on a white pixel, as isolated single white pulses
  *            (one white frame, DC_GAP idle: the hammer's shape), n = 1000, 5000, 20000,
@@ -59,6 +69,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -71,6 +82,7 @@
 #include "epd-engine.h"
 #include "epd-drm.h"
 #include "epd-adapter.h"
+#include "epd-dither.h"
 
 #define PW EPD_W                /* panel, landscape */
 #define PH EPD_H
@@ -126,11 +138,22 @@ static const cond suite_dc[] = {
 static const cond suite_dctest[] = {
     { "C", 4 }, { "D30", 3 }, { "D60", 3 }, { "D30P", 3 }, { "D60P", 3 }, { NULL, 0 } };
 
+static const cond suite_melt[] = {
+    { "MH", 5 }, { "MN", 5 }, { "RH", 3 }, { "RN", 3 }, { "F", 4 }, { "D", 3 }, { NULL, 0 } };
+static const cond suite_melttest[] = {
+    { "MH", 2 }, { "MN", 2 }, { "RH", 2 }, { "RN", 2 }, { "F", 2 }, { "D", 2 }, { NULL, 0 } };
+
 static const cond *suite_of(const char *s)
 {
-    return !strcmp(s, "dc") ? suite_dc : !strcmp(s, "dctest") ? suite_dctest : !strcmp(s, "static") ? suite_static : !strcmp(s, "arrival") ? suite_arrival : !strcmp(s, "grey") ? suite_grey :
+    return !strcmp(s, "melt") ? suite_melt : !strcmp(s, "melttest") ? suite_melttest :
+           !strcmp(s, "dc") ? suite_dc : !strcmp(s, "dctest") ? suite_dctest : !strcmp(s, "static") ? suite_static : !strcmp(s, "arrival") ? suite_arrival : !strcmp(s, "grey") ? suite_grey :
            !strcmp(s, "grey2") ? suite_grey2 : !strcmp(s, "topup") ? suite_topup : !strcmp(s, "heal") ? suite_heal : NULL;
 }
+
+#define MB 4                    /* the melt suite's bands */
+#define MELT_BAND 40            /* px per band (5 words: word-aligned) */
+static const int melt_lvl[MB] = { 26, 22, 18, 14 };     /* their GC16 levels (30 = white), band 0 = top of the view */
+static int is_melt(const char *suite) { return !strcmp(suite, "melt") || !strcmp(suite, "melttest"); }
 
 /* ---- the plan --------------------------------------------------------------- */
 
@@ -179,6 +202,11 @@ static int plan_write(const plan *p)
     if (!f) return -1;
     fchmod(fileno(f), 0600);
     fprintf(f, "suite %s\nseed %u\ndry %d\n", p->suite, p->seed, p->dry);
+    if (is_melt(p->suite)) {       /* the photo tool reads the band levels (top of the view first) and their height */
+        fprintf(f, "bands");
+        for (int b = 0; b < MB; b++) fprintf(f, " %d", melt_lvl[b]);
+        fprintf(f, "\nbandpx %d\n", MELT_BAND);
+    }
     for (int i = 0; i < NCELL; i++) { char l[3]; label(i, l); fprintf(f, "cell %s %s\n", l, p->cond[i]); }
     return fclose(f);
 }
@@ -244,6 +272,8 @@ static int pay_insert_at(const seq *g, int target_black)
     return best;
 }
 
+static int melt_load(const epd_wbf *w, int temp);
+
 static int load_a2(const char *wbf_path, int celsius)
 {
     FILE *f = fopen(wbf_path, "rb");
@@ -270,6 +300,7 @@ static int load_a2(const char *wbf_path, int celsius)
     for (int k = 0; k < nf; k++) put(&gc16_w2w, fr[k * 1024 + (30 << 5 | 30)] & 3, 1);
     free(fr);
     gc16_ins = pay_insert_at(&gc16_w2w, 0);
+    melt_load(&w, epd_wbf_temp_index(&w, celsius));
     int dw = 1, db = 1;
     for (int v = 1; v < 4; v++) { if (cw[v] > cw[dw]) dw = v; if (cb[v] > cb[db]) db = v; }
     return dw == 2 && db == 1 ? 0 : -2;         /* the phase codes this epdlab writes */
@@ -324,6 +355,253 @@ static int compile_dc(const char *c, seq *s)
         put(s, gc16_w2w.ph[k], 1);
     }
     return 0;
+}
+
+/* ---- the melt suite ---------------------------------------------------------- */
+
+/* The question: after motion the content is A2-dithered (every pixel on the black or the
+ * white rail). If the rails are surely saturated (the rail hammer), a pixel's state is
+ * known, so each pixel can go straight from its rail to its target grey with a one-way
+ * partial drive: no flash, the dither "melts" into grey.
+ *
+ * Every cell shows the same picture: MB horizontal bands (view rows, so panel-x ranges of
+ * MELT_BAND px) of target levels melt_lvl, as the daemon's ordered dither (epd-dither.h,
+ * blue noise, the daemon's default; cell-relative coordinates: the same pixels in every
+ * cell). The program of a cell, all cells frame by frame in parallel:
+ *   history  steps A2 drives, one per period (the A2's length + gap idle frames): step 0
+ *            from the calibrated white to the dither, every next step the pattern shifted
+ *            by MELT_DX px (a scroll's A2 steps), ending on the unshifted pattern;
+ *   pre      H: isolated single pulses into the pixel's own rail, every MELT_HAMMER-th
+ *            frame (one pulse, seven idle: the hammer's shape; all pixels in the same
+ *            frame); N: idle for the same time;
+ *   rest     idle;
+ *   arm      M: the own curves, n frames toward the target from the rail (one way);
+ *            R: the waveform's own transition rail -> target in the chosen grey mode;
+ *            F: the same in GC16 (the flashing reference); D: nothing (the dither stays).
+ * The arms start at the same frame in every cell. */
+#define MELT_DX 3               /* px the dither shifts per history step */
+#define MELT_HAMMER 8           /* pre: a pulse every 8th frame (1:7) */
+#define CW (CELL / 8)           /* words per cell row */
+
+typedef struct { int steps, gap, pre, rest; } melt_cfg;
+static const melt_cfg melt_cfg_full = { 11, 10, 256, 85 };      /* 2.6 s history, 3.0 s pre, 1 s rest */
+static const melt_cfg melt_cfg_test = { 3, 2, 16, 4 };
+static const melt_cfg *mcfg = &melt_cfg_full;
+
+enum { MT_M, MT_R, MT_F, MT_D };        /* arm types */
+static const struct { const char *name; int type, hammer; } melt_kinds[] = {
+    { "MH", MT_M, 1 }, { "MN", MT_M, 0 }, { "RH", MT_R, 1 }, { "RN", MT_R, 0 }, { "F", MT_F, 1 }, { "D", MT_D, 1 } };
+#define MELT_NKIND 6
+
+static int melt_kind(const char *c)
+{
+    for (int k = 0; k < MELT_NKIND; k++) if (!strcmp(c, melt_kinds[k].name)) return k;
+    return -1;
+}
+
+/* the own curves (photo-measured at 24 C, GC16 levels, 30 = white; points n frames -> level):
+ * n black frames from the calibrated white, n white frames from black. Linear between the points,
+ * the last two (8 frames) extended by a guess. They are approximate on purpose. */
+static const double cur_from_white[][2] = { { 0, 30 }, { 1, 30 }, { 2, 26 }, { 4, 17 }, { 6, 10 }, { 8, 7 } };
+static const double cur_from_black[][2] = { { 0, 0 }, { 1, 12 }, { 2, 17 }, { 4, 25 }, { 6, 28 }, { 8, 29 } };
+#define NCUR 6
+#define MELT_NMAX 8
+
+static double own_level(int rail, int n)
+{
+    const double (*c)[2] = rail ? cur_from_white : cur_from_black;
+    if (n <= 0) return c[0][1];
+    if (n >= c[NCUR - 1][0]) return c[NCUR - 1][1];
+    for (int i = 1; i < NCUR; i++)
+        if (n <= c[i][0]) return c[i - 1][1] + (c[i][1] - c[i - 1][1]) * (n - c[i - 1][0]) / (c[i][0] - c[i - 1][0]);
+    return c[NCUR - 1][1];
+}
+
+/* the frame count that lands nearest the level (ties: fewer frames) */
+static int own_n(int rail, int level)
+{
+    int best = 0;
+    for (int n = 1; n <= MELT_NMAX; n++)
+        if (fabs(own_level(rail, n) - level) < fabs(own_level(rail, best) - level) - 1e-9) best = n;
+    return best;
+}
+
+static int melt_gray(int level) { return 255 - 17 * (30 - level) / 2; }       /* (g >> 4) * 2 == level */
+
+/* the tables: [rail][band], rail 1 = white (level 30), 0 = black (level 0) */
+static seq m_own[2][MB];                /* M: n frames toward the target */
+static seq m_arm[2][2][MB];             /* [0] R, [1] F: the waveform's rail -> level frames */
+static int melt_ok, melt_rmode = -1, melt_ropp, melt_rsame;      /* the R mode, its opposite-direction frames over the 8 moves, 1 = frame-identical to GC16's */
+
+/* the frames of a mode for rail -> band level, one way if the pixel never turns back */
+static int melt_tab(const uint8_t *fr, int nf, seq tab[2][MB], int *opp)
+{
+    if (opp) *opp = 0;
+    for (int rail = 0; rail < 2; rail++)
+        for (int b = 0; b < MB; b++) {
+            tab[rail][b].n = 0;
+            for (int k = 0; k < nf; k++) {
+                int ph = fr[k * 1024 + (melt_lvl[b] << 5 | (rail ? 30 : 0))] & 3;
+                put(&tab[rail][b], ph, 1);
+                if (opp && ph && ph != (rail ? 1 : 2)) (*opp)++;      /* from white only black frames are the way, from black white */
+            }
+        }
+    return 0;
+}
+
+/* the waveform's tables: F = GC16; R = the first of GLD16, GLR16, GL16 (modes 5, 4, 3: the grey modes
+ * meant for updates without the flash; "D" = made for dithered pictures) whose rail -> level moves never
+ * turn back and differ from GC16's; none such: the first that exists (and melt_rsame / melt_ropp say so).
+ * GLASSINE_EPDLAB_RMODE=n forces a mode. 0, or -1 if the waveform lacks GC16. */
+static int melt_load(const epd_wbf *w, int temp)
+{
+    melt_ok = 0;
+    for (int rail = 0; rail < 2; rail++)
+        for (int b = 0; b < MB; b++) {
+            m_own[rail][b].n = 0;
+            int n = own_n(rail, melt_lvl[b]);
+            put(&m_own[rail][b], rail ? 1 : 2, n);
+        }
+    uint8_t *g;
+    int ng = epd_wbf_frames(w, EPD_GC16, temp, &g);
+    if (ng <= 0) return -1;
+    melt_tab(g, ng, m_arm[1], NULL);
+    const char *ev = getenv("GLASSINE_EPDLAB_RMODE");
+    int cand[3] = { 5, 4, 3 }, nc = 3, pick = -1, popp = 0, psame = 0;
+    if (ev && atoi(ev) > 0) { cand[0] = atoi(ev); nc = 1; }
+    static seq tmp[2][MB];
+    for (int i = 0; i < nc; i++) {
+        uint8_t *fr;
+        if (cand[i] >= w->modes) continue;
+        int nf = epd_wbf_frames(w, cand[i], temp, &fr);
+        if (nf <= 0) continue;
+        int opp, same = 1;
+        melt_tab(fr, nf, tmp, &opp);
+        free(fr);
+        for (int rail = 0; rail < 2 && same; rail++)
+            for (int b = 0; b < MB && same; b++)
+                if (tmp[rail][b].n != m_arm[1][rail][b].n || memcmp(tmp[rail][b].ph, m_arm[1][rail][b].ph, (size_t)tmp[rail][b].n)) same = 0;
+        int good = !opp && !same;
+        if (pick < 0 || good) {
+            pick = cand[i]; popp = opp; psame = same;
+            for (int rail = 0; rail < 2; rail++) for (int b = 0; b < MB; b++) { m_arm[0][rail][b].n = 0; cat(&m_arm[0][rail][b], &tmp[rail][b]); }
+        }
+        if (good) break;
+    }
+    free(g);
+    if (pick < 0) return -1;
+    melt_rmode = pick; melt_ropp = popp; melt_rsame = psame;
+    melt_ok = 1;
+    return 0;
+}
+
+/* the pixel maps of the cell (cell-relative, the same in every cell): the dither's rail per history step */
+static uint16_t m_hist[CELL * CELL];
+static uint8_t m_band[CELL * CELL];
+
+static void melt_maps(void)
+{
+    const int S = mcfg->steps;
+    for (int ly = 0; ly < CELL; ly++)
+        for (int lx = 0; lx < CELL; lx++) {
+            int band = (CELL - 1 - lx) / MELT_BAND, g = melt_gray(melt_lvl[band]), h = 0;
+            for (int s = 0; s < S; s++) {
+                int t = epd_dither_rank(lx + (S - 1 - s) * MELT_DX, ly, EPD_DITHER_BLUE) * 255 >> 12;
+                h |= (g > t) << s;
+            }
+            m_hist[ly * CELL + lx] = (uint16_t)h;
+            m_band[ly * CELL + lx] = (uint8_t)band;
+        }
+}
+
+/* the timeline (frames) */
+static int melt_period(void) { return a2_b2w.n + mcfg->gap; }
+static int melt_hist_end(void) { return mcfg->steps * melt_period(); }
+static int melt_pre_end(void) { return melt_hist_end() + mcfg->pre; }
+static int melt_arm0(void) { return melt_pre_end() + mcfg->rest; }
+
+static const seq *melt_armseq(int kind, int rail, int band)
+{
+    switch (melt_kinds[kind].type) {
+    case MT_M: return &m_own[rail][band];
+    case MT_R: return &m_arm[0][rail][band];
+    case MT_F: return &m_arm[1][rail][band];
+    }
+    return NULL;
+}
+
+/* after the history a pixel's phase depends only on its final rail and its band */
+static int melt_ph_rb(int kind, int rail, int band, int f)
+{
+    const int he = melt_hist_end(), pe = melt_pre_end(), a0 = melt_arm0();
+    if (f < pe) return melt_kinds[kind].hammer && (f - he) % MELT_HAMMER == 0 ? (rail ? 2 : 1) : 0;
+    if (f < a0) return 0;
+    const seq *s = melt_armseq(kind, rail, band);
+    return s && f - a0 < s->n ? s->ph[f - a0] : 0;
+}
+
+/* the phase of pixel idx (ly * CELL + lx) of a cell of this kind at frame f */
+static int melt_ph(int kind, int idx, int f)
+{
+    const int S = mcfg->steps, per = melt_period(), he = melt_hist_end();
+    const int h = m_hist[idx], rail = h >> (S - 1) & 1;
+    if (f >= he) return melt_ph_rb(kind, rail, m_band[idx], f);
+    int s = f / per, o = f % per;
+    if (o >= a2_b2w.n) return 0;
+    int prev = s ? h >> (s - 1) & 1 : 1, now = h >> s & 1;      /* (step 0 starts from the calibrated white) */
+    return prev == now ? 0 : now ? a2_b2w.ph[o] : a2_w2b.ph[o];
+}
+
+/* the cell's words (CELL rows of CW 16-bit words, pixel x at shift 14 - 2 * (x % 8)) of a frame; 0 if it drives nothing */
+static int melt_image(int kind, int f, uint16_t *img)
+{
+    int any = 0;
+    memset(img, 0, (size_t)CELL * CW * sizeof *img);
+    if (f >= melt_hist_end()) {                 /* (the 8 classes of rail and band: a table lookup per pixel) */
+        int p8[2 * MB], some = 0;
+        for (int rail = 0; rail < 2; rail++)
+            for (int b = 0; b < MB; b++) some |= p8[rail * MB + b] = melt_ph_rb(kind, rail, b, f);
+        if (!some) return 0;
+        const int top = mcfg->steps - 1;
+        for (int ly = 0; ly < CELL; ly++)
+            for (int lx = 0; lx < CELL; lx++) {
+                int idx = ly * CELL + lx, ph = p8[(m_hist[idx] >> top & 1) * MB + m_band[idx]];
+                if (ph) img[ly * CW + lx / 8] |= (uint16_t)(ph << (14 - 2 * (lx % 8)));
+            }
+        return 1;
+    }
+    for (int ly = 0; ly < CELL; ly++)
+        for (int lx = 0; lx < CELL; lx++) {
+            int ph = melt_ph(kind, ly * CELL + lx, f);
+            if (ph) { img[ly * CW + lx / 8] |= (uint16_t)(ph << (14 - 2 * (lx % 8))); any = 1; }
+        }
+    return any;
+}
+
+/* the longest arm program, the last frame + 1 of a run */
+static int melt_len(void)
+{
+    int m = 0;
+    for (int k = 0; k < MELT_NKIND; k++)
+        for (int rail = 0; rail < 2; rail++)
+            for (int b = 0; b < MB; b++) { const seq *s = melt_armseq(k, rail, b); if (s && s->n > m) m = s->n; }
+    return melt_arm0() + m;
+}
+
+static int compile_melt(const char *c, seq *s)
+{
+    s->n = 0;
+    if (!strcmp(c, "-")) return 0;
+    return melt_ok && a2_b2w.n > 0 && a2_b2w.n == a2_w2b.n && melt_kind(c) >= 0 ? 0 : -1;
+}
+
+static void melt_select(const char *suite) { mcfg = !strcmp(suite, "melttest") ? &melt_cfg_test : &melt_cfg_full; melt_maps(); }
+
+/* the judging question of a suite (the start's and the key's wording) */
+static const char *judge_ask(const char *suite)
+{
+    return is_melt(suite) ? "the labels whose cells show visible dither texture, or look clearly different in tone from the smooth cells"
+                          : "the labels that look different from the white around them, greyer or lighter";
 }
 
 static int compile(const char *c, seq *s)
@@ -394,7 +672,10 @@ static int compile(const char *c, seq *s)
 }
 
 static int is_dc(const char *suite) { return !strcmp(suite, "dc") || !strcmp(suite, "dctest"); }
-static int compile_suite(const char *suite, const char *c, seq *s) { return is_dc(suite) ? compile_dc(c, s) : compile(c, s); }
+static int compile_suite(const char *suite, const char *c, seq *s)
+{
+    return is_dc(suite) ? compile_dc(c, s) : is_melt(suite) ? compile_melt(c, s) : compile(c, s);
+}
 
 /* ---- geometry ----------------------------------------------------------------- */
 
@@ -474,13 +755,38 @@ static struct {
     epd_rect r[NCELL];
     int f, total;
     int lo, hi;                 /* the wire lines the cells span */
+    int melt;                   /* the melt suite: the cells' pixels have programs of their own (melt_ph), kind[] by cell (-1: empty) */
+    int kind[NCELL];
 } epdlab;
+
+/* the melt suite's frame images, one per (kind, frame) in use: the history is the same for every cell */
+static struct { int f; uint16_t img[CELL * CW]; int any; } mcache[MELT_NKIND + 2];
+
+static void melt_raw(uint32_t *words)
+{
+    const int line0 = EPD_DATA0 / EPD_LINE, col0 = EPD_DATA0 % EPD_LINE, f = epdlab.f;
+    const int he = melt_hist_end(), pe = melt_pre_end();
+    for (int i = 0; i < NCELL; i++) {
+        int k = epdlab.kind[i];
+        if (k < 0) continue;
+        int slot = f < he ? MELT_NKIND : f < pe ? (melt_kinds[k].hammer && (f - he) % MELT_HAMMER == 0 ? MELT_NKIND + 1 : -1) : f < melt_arm0() ? -1 : k;
+        if (slot < 0) continue;
+        if (mcache[slot].f != f || f < 0) { mcache[slot].any = melt_image(k, f, mcache[slot].img); mcache[slot].f = f; }
+        if (!mcache[slot].any) continue;
+        epd_rect r = epdlab.r[i];
+        for (int ly = 0; ly < CELL; ly++) {
+            uint32_t *w = words + (size_t)(line0 + PH - 1 - (r.y + ly)) * EPD_LINE + col0 + r.x / 8;
+            for (int q = 0; q < CW; q++) w[q] |= mcache[slot].img[ly * CW + q];
+        }
+    }
+}
 
 static int raw_frame(void *arg, uint32_t *words, int dirty[2])
 {
     (void)arg;
     const int line0 = EPD_DATA0 / EPD_LINE, col0 = EPD_DATA0 % EPD_LINE;
-    for (int i = 0; i < NCELL; i++) {
+    if (epdlab.melt) melt_raw(words);
+    for (int i = 0; i < NCELL && !epdlab.melt; i++) {
         int ph = epdlab.f < epdlab.s[i].n ? epdlab.s[i].ph[epdlab.f] : 0;
         if (!ph) continue;
         uint32_t v = ph == 1 ? 0x5555u : ph == 2 ? 0xAAAAu : 0xFFFFu;
@@ -562,14 +868,21 @@ static int lab_compile(const plan *p, const char **bad)
 {
     if (is_dc(p->suite)) dc_set_t(p->cond);
     epdlab.total = 0; epdlab.lo = EPD_LINES; epdlab.hi = 0;
+    epdlab.melt = is_melt(p->suite);
+    if (epdlab.melt) {
+        melt_select(p->suite);
+        for (int j = 0; j < MELT_NKIND + 2; j++) mcache[j].f = -1;
+    }
     for (int i = 0; i < NCELL; i++) {
         if (compile_suite(p->suite, p->cond[i], &epdlab.s[i])) { *bad = p->cond[i]; return -1; }
+        epdlab.kind[i] = epdlab.melt ? melt_kind(p->cond[i]) : 0;
         epdlab.r[i] = cell_panel(i);
         if (epdlab.s[i].n > epdlab.total) epdlab.total = epdlab.s[i].n;
         int l0 = EPD_DATA0 / EPD_LINE + PH - epdlab.r[i].y - epdlab.r[i].h, l1 = EPD_DATA0 / EPD_LINE + PH - epdlab.r[i].y;
         if (l0 < epdlab.lo) epdlab.lo = l0;
         if (l1 > epdlab.hi) epdlab.hi = l1;
     }
+    if (epdlab.melt) epdlab.total = melt_len();
     epdlab.total += 3;                             /* ending in frames that drive nothing */
     return 0;
 }
@@ -623,6 +936,14 @@ static int lab_run(const plan *p, const char *wbf, int celsius)
     return rc;
 }
 
+/* what the waveform gives the melt's R arms (the start prints it, the log keeps it) */
+static void melt_note(char *b, size_t n)
+{
+    snprintf(b, n, "melt: the R arms use waveform mode %d (%s): %d opposite-direction frames over the 8 rail -> level moves%s",
+             melt_rmode, melt_rmode == 5 ? "GLD16" : melt_rmode == 4 ? "GLR16" : melt_rmode == 3 ? "GL16" : "?", melt_ropp,
+             melt_rsame ? "; its frames are IDENTICAL to GC16's for these moves, so RH/RN repeat F's drive (after H / N)" : "");
+}
+
 static int serve(char **argv)
 {
     back_argv = argv;
@@ -641,6 +962,7 @@ static int serve(char **argv)
     if (e) { logf_(e == -2 ? "failed: the waveform's A2 codes are not 2 white / 1 black" : "failed: waveform %s", wbf); back(); }
     const char *bad = NULL;
     if (lab_compile(&p, &bad)) { logf_("failed: condition %s", bad); back(); }
+    if (is_melt(p.suite)) { char nb[300]; melt_note(nb, sizeof nb); logf_("%s", nb); }
     alarm((unsigned)(lab_drive_s() * 1.3 + 120));
     int rc = lab_run(&p, wbf, celsius);
     alarm(0);
@@ -685,7 +1007,7 @@ static void status_print(void)
 static int start(const char *suite, unsigned seed, int dry)
 {
     plan p;
-    if (plan_make(&p, suite, seed, dry)) { fprintf(stderr, "glassine-epdlab: suite: dc, dctest, static, arrival, grey, grey2, topup or heal\n"); return 2; }
+    if (plan_make(&p, suite, seed, dry)) { fprintf(stderr, "glassine-epdlab: suite: melt, melttest, dc, dctest, static, arrival, grey, grey2, topup or heal\n"); return 2; }
     if (access("/dev/ebc", F_OK) == 0) { fprintf(stderr, "glassine-epdlab: the stock kernel's /dev/ebc: mainline only\n"); return 1; }
     int bat = battery_percent();
     if (!dry && bat >= 0 && bat < MIN_BATTERY) {
@@ -701,6 +1023,7 @@ static int start(const char *suite, unsigned seed, int dry)
     double drive = lab_drive_s();
     printf("suite %s, seed %u%s: %d frames: the drive takes ~%.1f min (%.0f ms a frame), ~%.1f min with the calibration; "
            "battery %d %%\n", suite, seed, dry ? ", DRY RUN" : "", epdlab.total, drive / 60, FRAME_MS, (drive + CALIB_S) / 60, bat);
+    if (is_melt(suite)) { char nb[300]; melt_note(nb, sizeof nb); printf("%s\n", nb); }
     if (plan_write(&p)) { perror(plan_path); return 1; }
     unlink(status_path);
     unlink(judge_path);
@@ -715,8 +1038,8 @@ static int start(const char *suite, unsigned seed, int dry)
     status_print();
     if (!status_has("T0 drive done")) { fprintf(stderr, "glassine-epdlab: the run did not finish\n"); return 1; }
     printf("\nT0 = the drive's end (above). Look at the panel now and judge:  glassine-epdlab judge t0 LABEL...\n"
-           "(the labels that look different from the white around them, greyer or lighter; none: judge t0)\n"
-           "Then once more ~10 minutes later: glassine-epdlab judge t10 LABEL...; then key, then end.\n");
+           "(%s; none: judge t0)\n"
+           "Then once more ~10 minutes later: glassine-epdlab judge t10 LABEL...; then key, then end.\n", judge_ask(suite));
     return 0;
 }
 
@@ -792,7 +1115,7 @@ static int key(void)
         int mark[NCELL], have;
         judge_read(w, mark, &have);
         if (!have) continue;
-        printf("\nmarked as different from white at %s, by condition (marked / cells):\n", w ? "t10" : "t0");
+        printf("\nmarked at %s (%s), by condition (marked / cells):\n", w ? "t10" : "t0", is_melt(p.suite) ? "texture or tone" : "different from white");
         score_print(&p, w, mark);
     }
     return 0;
@@ -815,7 +1138,7 @@ int main(int argc, char **argv)
         sleep(1);
         return ctl_send("full\n") ? 1 : 0;
     }
-    fprintf(stderr, "usage: glassine-epdlab start dc|static|arrival|grey|grey2|topup|heal [SEED] [dry] | status | judge [t0|t10] LABEL... | key | end\n");
+    fprintf(stderr, "usage: glassine-epdlab start melt|dc|static|arrival|grey|grey2|topup|heal [SEED] [dry] | status | judge [t0|t10] LABEL... | key | end\n");
     return 2;
 }
 #endif

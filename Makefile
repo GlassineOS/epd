@@ -17,7 +17,7 @@ glassine-epdd: $(S)/glassine-epdd.c $(S)/epd-engine.c $(S)/epd-drm.c $(S)/epd-ad
 glassine-epd-show: $(S)/glassine-epd-show.c $(S)/epd-engine.c $(S)/epd-drm.c $(S)/epd-adapter.h
 	$(CC) -static $(CFLAGS) $(WARN) $(DRM_CFLAGS) -o $@ $(filter %.c,$^) -lm -lpthread
 
-glassine-epdlab: $(S)/glassine-epdlab.c $(S)/epd-engine.c $(S)/epd-drm.c $(S)/epd-adapter.h
+glassine-epdlab: $(S)/glassine-epdlab.c $(S)/epd-engine.c $(S)/epd-drm.c $(S)/epd-adapter.h $(S)/epd-dither.h $(S)/epd-bluenoise.h
 	$(CC) -static $(CFLAGS) $(WARN) $(DRM_CFLAGS) -o $@ $(filter %.c,$^) -lm -lpthread
 
 DESKTOP_SRC = $(S)/glassine-epdd-desktop.c $(S)/epd-wl.c $(S)/epd-ingest.c $(S)/epd-policy.c \
