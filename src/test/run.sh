@@ -296,5 +296,12 @@ r=0; $B/epd-rest-test "$WBF" > "$V/rest.log" 2>&1 || r=$?
 if [ $r = 77 ]; then echo "epd-rest: skipped ($(sed -n 's/^skip: //p' "$V/rest.log" | head -1))"
 elif [ $r = 0 ]; then grep '^epd-rest' "$V/rest.log"
 else grep '^epd-rest' "$V/rest.log" | tail -30; echo "epd-rest: FAIL"; false; fi
+# after motion every stale pixel gets an exact refresh (the policy driving the stream, per pattern, 5 s idle):
+# residue = a pixel no GC16 reached since a partial moved it (the lanes drive 16 px past a box)
+c -DEPD_HOST -DEPD_GPU -I/usr/include/libdrm -o $B/epd-resid-test ../epd-drm.c ../epd-engine.c ../epd-gpu.c ../epd-stagger.c ../epd-policy.c epd-resid-test.c -lEGL -lpthread -lm
+r=0; RESID_STRICT=1 $B/epd-resid-test "$WBF" > "$V/resid.log" 2>&1 || r=$?
+if [ $r = 77 ]; then echo "epd-resid: skipped ($(sed -n 's/^skip: //p' "$V/resid.log" | head -1))"
+elif [ $r = 0 ]; then grep '^epd-resid' "$V/resid.log" | cut -c1-110
+else grep '^epd-resid' "$V/resid.log" | tail -30; echo "epd-resid: FAIL"; false; fi
 c -o $B/epd-ingest-test ../epd-ingest.c epd-ingest-test.c -lEGL -lgbm -lm
 $B/epd-ingest-test || [ $? = 77 ]

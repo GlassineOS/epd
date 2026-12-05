@@ -13,7 +13,7 @@
  *     it 5 times for 2 s (its box 16 px wider than the card): its dithered
  *     paint as part of the step, its GC16 at once behind. Nothing waits:
  *     no evict, no row work. With the GC16: every card claimed within
- *     LATE_MS, the owed strips once, the pending queue empty between them
+ *     LATE_FRAMES panel frames, the owed strips once, the pending queue empty between them
  * (b) the same under stagger=check, two cards: 0 differ
  * (c) ink on still lines, a GC16 over them: it claims a rest time later
  * (d) a clock tick (a small black/white update elsewhere) every 300 ms: the
@@ -56,7 +56,13 @@ static void on_flip(uint32_t fb, const uint32_t *w, int lines)
 }
 static int flips(void) { return __atomic_load_n(&nflip, __ATOMIC_ACQUIRE); }
 static const epd_rect WIN = { 2, 0, 1786, 1402 }, CARD = { 682, 659, 1103, 740 };     /* (the GC16's box, as the device's) */
-#define LATE_MS 360     /* (the claim is seen per step, 3 frames: 35 ms) */
+/* a card's GC16 claims when every line of its core has rested: stagger_rest 250 ms = 6 age ticks of
+ * 4 frames, the tick's phase against the last change adds up to 1 tick (28 frames in all), the evict and the
+ * acks before the takeover 2-3 frames, and the claim is seen per step (3 frames): 35 frames at most.
+ * Counted in panel frames, not ms: the frames come from the fake device's timer and the lanes' age
+ * from the wall clock, so a loaded host moves both together (measured 24-33 frames idle and under 24 busy loops;
+ * the old 360 ms = 30.6 frames sat inside that spread: 3 of 12 cards failed under load) */
+#define LATE_FRAMES 35
 static int over = 16, move_pct = 35, slow_pct = 45, fails;
 #define CHECK(c, ...) do { if (!(c)) { fprintf(stderr, "epd-rest: FAIL " __VA_ARGS__); fprintf(stderr, "\n"); fails++; } } while (0)
 static unsigned hash(unsigned a, unsigned b) { unsigned h = a * 2654435761u ^ b * 2246822519u; h ^= h >> 15; h *= 3266489917u; return h ^ h >> 13; }
@@ -131,7 +137,7 @@ static void scene(epd_stream *s, int cards, int gc, int timed)
             if (claim < 0 && q.stag_lut_claims > c0.stag_lut_claims) claim = flips() - fc;
         }
         snprintf(cl + strlen(cl), sizeof cl - strlen(cl), " %.0f", claim < 0 ? -1.0 : claim / 0.085);
-        late += claim < 0 || (timed && claim / 0.085 > LATE_MS);
+        late += claim < 0 || (timed && claim > LATE_FRAMES);
         for (int i = 0; i < 60; i++) step(s, 0);
     }
     epd_stream_stats(s, &b);
