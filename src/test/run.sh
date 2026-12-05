@@ -177,6 +177,11 @@ PROD=1 GLASSINE_CLAIM_KERNEL=packed $B/epd-claim-bench "$WBF" -t 4 -n 300 > "$V/
 S8=1 $B/epd-claim-bench "$WBF" -t 3 -n 300 > "$V/claim-s8.log" 2>&1 && tail -1 "$V/claim-s8.log" || { tail -20 "$V/claim-s8.log"; false; }
 GLASSINE_CLAIM_SKIP=1 GLASSINE_CLAIM_PREFETCH=1 S8=1 $B/epd-claim-bench "$WBF" -t 3 -n 300 > "$V/claim-s8-skip.log" 2>&1 && tail -1 "$V/claim-s8-skip.log" || { tail -20 "$V/claim-s8-skip.log"; false; }
 
+# the DC payback pass (pay_pass, claim_start) in rows and bands == the one-pixel-at-a-time pass it replaced, in every claim state; and the
+# drive thread's cost of starting a full-window run-end cleanup (the bench's numbers: ser = plan + start)
+c -o $B/epd-claim-setup-bench epd-claim-setup-bench.c -lpthread -lm
+$B/epd-claim-setup-bench "$WBF" -r 3 > "$V/claim-setup.log" 2>&1 && tail -4 "$V/claim-setup.log" || { tail -20 "$V/claim-setup.log"; false; }
+
 # the scheduler: every variant hashes the same as the serial run
 c -o $B/epd-sched-bench ../epd-engine.c epd-sched-bench.c -lpthread
 sb() { env "$@" HASH=1 $B/epd-sched-bench "$WBF" paced payback - | grep '^hash'; }
