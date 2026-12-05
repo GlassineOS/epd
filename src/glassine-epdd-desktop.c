@@ -394,7 +394,7 @@
  * dc_pay_sep=0|1 stagger_ctl 4 (default 0): payback frames owed in their own
  * counter, not the hammer's: a new arrival does not replace
  * them (hammer frames are paid first). Next run
- * hammer_sat=M stagger_ctl 4 (0..7, default 0 = off): hammer_idle pulses
+ * hammer_sat=M stagger_ctl 4 (0..7, default 4, 0 = off): hammer_idle pulses
  * stop for a pixel after M pulses since its last arrival
  * (optical only: never gated by the DC record). Next run
  * gpu_hang_test=1 a test: the next GPU drive frame is not waited for and

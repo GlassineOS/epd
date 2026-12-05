@@ -162,7 +162,7 @@ looks only at optical certainty.
   on the rail the pixel lands on is kept (`max`); owed for the other rail it waits and is not paid on
   the wrong rail, and is replaced at the arrival's visit. Order when both are owed: the hammer's frames
   are paid first, then the payback's (frames past the need of a move, at most 2 a cycle, as before).
-- `hammer_sat=M` (default 0 = off, `1..7`): the opportunistic hammer (`hammer_idle`) stops pulsing a
+- `hammer_sat=M` (default 4, `0` = off, `1..7`; 4 since 2026-12-06: the eye test found the ghosting nearly gone and the scroll smooth): the opportunistic hammer (`hammer_idle`) stops pulsing a
   pixel after `M` pulses since its last arrival; a new arrival starts the count again. A 3-bit counter
   a pixel; only optical certainty (the pulses since the pixel last changed) decides, never the record.
   On a white page it ends the white-ward debt the pulses piled up.

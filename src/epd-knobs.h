@@ -90,7 +90,7 @@ enum { EPD_KN_LIVE, EPD_KN_OPEN };
     X(epd_stream_stag_dcwide,  0, 0, "dc_wide", EPD_KN_INT, 0, 1, "", "", EPD_KN_LIVE) \
     X(epd_stream_stag_payrest, 0, 0, "dc_pay_rest", EPD_KN_INT, 0, 3, "", "", EPD_KN_LIVE) \
     X(epd_stream_stag_paysep,  0, 0, "dc_pay_sep", EPD_KN_INT, 0, 1, "", "", EPD_KN_LIVE) \
-    X(epd_stream_stag_hsat,    0, 0, "hammer_sat", EPD_KN_INT, 0, 7, "", "", EPD_KN_LIVE) \
+    X(epd_stream_stag_hsat,    4, 4, "hammer_sat", EPD_KN_INT, 0, 7, "", "", EPD_KN_LIVE) \
     X(epd_stream_gpu_hang_test, 0, 0, "gpu_hang_test", EPD_KN_FN, 0, 0, "", "", EPD_KN_LIVE) /* (=1 only) */ \
     X(epd_stream_stag_a21,     0, 0, "stagger_a21", EPD_KN_WORD, EPD_KN_KEEP, 0, "off|on", "", EPD_KN_LIVE) \
     X(epd_stream_stag_rest,  250, 250, "stagger_rest", EPD_KN_INT, INT_MIN, INT_MAX, "", "", EPD_KN_LIVE) /* (ms) */ \
