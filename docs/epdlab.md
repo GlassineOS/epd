@@ -383,6 +383,54 @@ The reading: if the dark bands smooth out with k, the melt was too short for the
 number of trips shows whether 3 adds unevenness); if no k helps, the dither's leftover is not the
 melt's length.
 
+### Result of `meltstrength` (blind eye test, the user; T0 and T10 the same)
+
+- Best cells: all `T3x1` (3 of the 5 `T3x1` cells). Worst: `T2x2`, `T2x15`, `T3x2`, `T3x15`.
+- A stronger melt is worse, and 3 round trips beat 2 at x1. In every arm, the best included, the
+  three darkest grey tones stay "rather noisy" (the dither is still visible); the light greys are
+  perfect in `T3x1`.
+- So the dark tones' noise is not the melt being too short; `meltdark` takes `T3x1` as the base.
+
+## Suite `meltdark`: what removes the dither noise in the dark tones?
+
+The question: with `T3x1` (the best start and melt so far) the light grey is smooth and the three
+darker bands (22 / 18 / 14) are still noisy. Which change that touches only the dark bands helps?
+Every arm is `T3x1` for the light band (26; band 0): the same GC16 rails, about 10 s rest, 3 round
+trips ending at `a0`, the own-curve x1 melt at `a0`. The cells, bands, dither, plan lines, judging
+(T0 and T10, ranking) and photo tool are `meltstrength`'s. An arm differs in the dark bands only
+(bands 1..3), and only from `a0` on (everything before `a0` is `T3x1`'s, frame for frame):
+
+| Condition | Cells | Dark bands (from `a0`) |
+|---|---|---|
+| `C` | 5 | `T3x1` exactly (the control) |
+| `DX2` | 5 | the melt frames doubled (the x2 counts of `meltstrength`, clamped at 8: `T3x2`'s frames in the dark bands) |
+| `DBK` | 5 | a white pixel is driven to black first (the panel's own A2 white -> black, uncut), then up from black with the black rail's own-curve count; a black pixel is `C`'s (it is already there) |
+| `DSH` | 5 | two more round trips (`meltshake`'s `S2`: to the opposite rail with A2 and back, twice; net drive 0), straight after the 3 trips' end, then the x1 melt: 5 contiguous trips, the melt 4 A2 lengths later than in `C` |
+| `DG16` | 5 | the x1 melt, `DK_GAP` (24) idle frames after the longest dark melt, then one area GC16 of the dark pixels, each from its band's level to the same level (one common start frame; the light band stays idle) |
+| `F` | 3 | the history ending at `a0`, then the GC16 (the flashing reference) |
+| `D` | 2 | the history, then nothing (the texture control) |
+
+30 cells, 5 empty. The melt frames after `a0` per band (26 / 22 / 18 / 14), for the synthetic test
+waveform (A2 10 frames, GC16 28; the device's lengths depend on the waveform and temperature), as
+"length white pixel / black pixel":
+
+| Arm | 26 | 22 | 18 | 14 |
+|---|---|---|---|---|
+| `C` | 2 / 5 | 3 / 3 | 4 / 2 | 5 / 1 |
+| `DX2` | 2 / 5 | 6 / 6 | 8 / 4 | 8 / 2 |
+| `DBK` | 2 / 5 | 13 / 3 | 12 / 2 | 11 / 1 |
+| `DSH` | 2 / 5 | 43 / 43 | 44 / 42 | 45 / 41 |
+| `DG16` | 2 / 5 | 57 / 57 | 57 / 57 | 57 / 57 |
+
+The full suite is `a0` 938 frames (as `meltstrength`) plus the longest arm, 57: about 995 frames, about
+11.7 s of drive (plus about 12 s calibration). `meltdarktest` is the same with a 3-step history, a
+rest of 20 frames, 2 cells per condition (a pipeline check).
+
+Judging: as `meltstrength` (rank the cells, say how the dark bands look). The reading: an arm that
+beats `C` in the dark bands without costing the light band shows what the dark tones need (more
+drive per pixel, a start from black, a longer shake, or a final repaint); if none does, the
+leftover is not a drive-shape problem the lab can reach.
+
 ## Run sheet
 
 On the device, as root, with the session running on the mainline kernel, charged to
@@ -406,6 +454,7 @@ glassine-epdlab start melt 7                        # the melt suite: ~7 s of dr
 glassine-epdlab start melthist 7                    # the melt history suite: ~10.5 s of drive
 glassine-epdlab start meltshake 7                   # the shake suite: ~12.8 s of drive
 glassine-epdlab start meltstrength 7                # the melt strength suite: ~11.4 s of drive (judge: rank, dark bands)
+glassine-epdlab start meltdark 7                    # the dark-band suite: ~11.7 s of drive (judge: rank, dark bands)
 
 # 4. T0: look at once, judge. Write down the labels that look greyer OR lighter than white
 #    (melt: the labels with visible dither texture or a clearly different tone)

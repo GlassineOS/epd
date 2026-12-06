@@ -133,6 +133,7 @@ static long melt_engine_run(epd_engine *E, epd_rect r, int mode, int kind, int b
 static void melthist_tests(const uint8_t *wbf, size_t wn);
 static void meltshake_tests(const uint8_t *wbf, size_t wn);
 static void meltstrength_tests(const uint8_t *wbf, size_t wn);
+static void meltdark_tests(const uint8_t *wbf, size_t wn);
 static void melt_tests(const uint8_t *wbf, size_t wn)
 {
     /* the own curves: the table the suite derives (documented in docs/epdlab.md) */
@@ -234,6 +235,7 @@ static void melt_tests(const uint8_t *wbf, size_t wn)
     melthist_tests(wbf, wn);
     meltshake_tests(wbf, wn);
     meltstrength_tests(wbf, wn);
+    meltdark_tests(wbf, wn);
     /* the engine: the history's first A2 step, and the GC16 from the dithered state to the band levels, frame for frame over a cell */
     melt_select("melttest");
     static epd_engine E;
@@ -522,6 +524,119 @@ static void meltstrength_tests(const uint8_t *wbf, size_t wn)
     }
     free(g16); free(a2);
 }
+/* the meltdark suite: every pixel's program decoded independently from the waveform. C is meltstrength's T3x1 (same
+ * frames, same a0); every arm's light band (band 0) is C's; the dark bands (1..3) per arm: DX2 = x2 melt (== T3x2's),
+ * DBK = a white pixel A2 to black then the black rail's count of white frames, DSH = two more round trips (DC-balanced)
+ * then the x1 melt, DG16 = the x1 melt, idle, then one GC16 level -> level at one common frame for every dark pixel */
+static void meltdark_tests(const uint8_t *wbf, size_t wn)
+{
+    const char *sn[] = { "meltdarktest", "meltdark" }, *kn[] = { "meltstrengthtest", "meltstrength" };
+    static const int n1[2][MB] = { { 5, 3, 2, 1 }, { 2, 3, 4, 5 } };      /* the x1 melt frames [rail: 0 black, 1 white][band] */
+    epd_wbf w;
+    uint8_t *g16, *a2;
+    if (epd_wbf_load(&w, wbf, wn)) { FAIL("wbf"); return; }
+    const int ti = epd_wbf_temp_index(&w, 24);
+    const int nf = epd_wbf_frames(&w, EPD_GC16, ti, &g16), na = epd_wbf_frames(&w, EPD_A2, ti, &a2);
+    if (nf <= 0 || na <= 0 || na > 64) { FAIL("wbf frames"); return; }
+    int pw[64], pb[64];
+    for (int k = 0; k < na; k++) { pw[k] = a2[k * 1024 + (30 << 5 | 0)] & 3; pb[k] = a2[k * 1024 + (0 << 5 | 30)] & 3; }
+    for (int cfg = 0; cfg < 2; cfg++) {
+        static uint8_t R[2][CELL * CELL / 37 + 2][1400];       /* meltstrength's T3x1, T3x2 */
+        int nref = 0;
+        melt_select(kn[cfg]);
+        const int ka0 = melt_arm0(), t31 = 3, t32 = 5;
+        if (ka0 + 60 > 1400 || strcmp(melt_kinds[t31].name, "T3x1") || strcmp(melt_kinds[t32].name, "T3x2")) { FAIL("meltdark: the meltstrength reference"); return; }
+        for (int idx = 0; idx < CELL * CELL; idx += 37, nref++)
+            for (int f = 0; f < ka0 + 60; f++) { R[0][nref][f] = (uint8_t)melt_ph(t31, idx, f); R[1][nref][f] = (uint8_t)melt_ph(t32, idx, f); }
+        melt_select(sn[cfg]);
+        const int a0 = melt_arm0(), A = a2_b2w.n;
+        if (MELT_NKIND != 7 || a0 != ka0 || A != na || nf != melt_g || mcfg->trips[1] != 3) FAIL("%s: kinds %d, a0 %d, meltstrength's %d", sn[cfg], MELT_NKIND, a0, ka0);
+        /* the common GC16 start: after the longest dark x1 melt + DK_GAP */
+        int g0 = 0;
+        for (int rail = 0; rail < 2; rail++) for (int b = DARK_B0; b < MB; b++) if (n1[rail][b] > g0) g0 = n1[rail][b];
+        g0 += DK_GAP;
+        if (g0 != dk_g0) FAIL("%s: DG16 starts %d frames after a0, want %d", sn[cfg], dk_g0, g0);
+        int nzg = 0;
+        for (int b = DARK_B0; b < MB; b++) for (int k = 0; k < nf; k++) nzg += (g16[k * 1024 + (melt_lvl[b] << 5 | melt_lvl[b])] & 3) != 0;
+        if (!nzg) FAIL("%s: the GC16 level -> level drives nothing in the dark bands", sn[cfg]);
+        long checked = 0;
+        int dsh_check = 0;
+        for (int kind = 0; kind < MELT_NKIND; kind++) {
+            const mkind k = melt_kinds[kind];
+            const int s0 = a0 - 6 * A;
+            for (int ci = 0, idx = 0; idx < CELL * CELL; idx += 37, ci++) {
+                const int rail = m_hist[idx] >> (mcfg->steps - 1) & 1, band = m_band[idx], dark = band >= DARK_B0, lvl = melt_lvl[band];
+                const int mph = rail ? 1 : 2, nb = n1[rail][band];
+                int drive = 0;
+                for (int f = 0; f < melt_len() + 4; f++) {
+                    int got = melt_ph(kind, idx, f), want = 0;
+                    if (k.rset) {
+                        if (f < nf) want = g16[f * 1024 + ((rail ? 30 : 0) << 5 | 30)] & 3;
+                        else if (f >= s0 && f < a0) { const int j = (f - s0) % (2 * A); want = rail ? (j < A ? pb[j] : pw[j - A]) : (j < A ? pw[j] : pb[j - A]); }
+                    } else if (f >= a0 - mcfg->steps * melt_period() && f < a0) {      /* F, D: the history (melthist's H0) */
+                        int hs = a0 - mcfg->steps * melt_period(), o = (f - hs) % melt_period(), s = (f - hs) / melt_period();
+                        int prev = s ? m_hist[idx] >> (s - 1) & 1 : 1, now = m_hist[idx] >> s & 1;
+                        if (o < A && prev != now) want = now ? pw[o] : pb[o];
+                    }
+                    if (f >= a0) {
+                        const int o = f - a0;
+                        if (k.type == MT_F) want = o < nf ? g16[o * 1024 + (lvl << 5 | (rail ? 30 : 0))] & 3 : 0;
+                        else if (k.type == MT_M && (!dark || !k.dk)) want = o < nb ? mph : 0;
+                        else if (k.type == MT_M && k.dk == DK_X2) { int e = nb * 2 > 8 ? 8 : nb * 2; want = o < e ? mph : 0; }
+                        else if (k.type == MT_M && k.dk == DK_BK) {
+                            const int nk = n1[0][band];
+                            if (rail) want = o < A ? pb[o] : o < A + nk ? 2 : 0;
+                            else want = o < nk ? 2 : 0;
+                        } else if (k.type == MT_M && k.dk == DK_SH) {
+                            if (o < 4 * A) { const int j = o % (2 * A); want = rail ? (j < A ? pb[j] : pw[j - A]) : (j < A ? pw[j] : pb[j - A]); drive += (want == 2) - (want == 1); }
+                            else want = o - 4 * A < nb ? mph : 0;
+                        } else if (k.type == MT_M && k.dk == DK_G16) {
+                            if (o < nb) want = mph;
+                            else if (o >= g0 && o - g0 < nf) want = g16[(o - g0) * 1024 + (lvl << 5 | lvl)] & 3;
+                        }
+                    }
+                    if (got != want) { FAIL("%s kind %s pixel %d frame %d: phase %d, want %d", sn[cfg], k.name, idx, f, got, want); break; }
+                    if (k.type == MT_M) {      /* C == meltstrength's T3x1; the light band of every arm == C; DX2's dark bands == T3x2 */
+                        if (f < ka0 + 60 && (!k.dk || !dark) && got != R[0][ci][f]) { FAIL("%s pixel %d != T3x1 at %d", k.name, idx, f); break; }
+                        if (f < ka0 + 60 && k.dk == DK_X2 && dark && got != R[1][ci][f]) { FAIL("DX2 pixel %d != T3x2 at %d", idx, f); break; }
+                        if (f < a0 && got != R[0][ci][f]) { FAIL("%s pixel %d: before a0 != T3x1 at %d", k.name, idx, f); break; }
+                    }
+                }
+                if (k.dk == DK_SH && dark) { if (drive != 0) FAIL("DSH pixel %d: the extra shake's net drive %d", idx, drive); dsh_check++; }
+                checked++;
+            }
+        }
+        if (!dsh_check) FAIL("%s: no DSH dark pixel checked", sn[cfg]);
+        /* one common start of the GC16: every dark pixel of DG16 is idle (after its melt) until g0, light pixels all the way */
+        for (int k = 0; k < MELT_NKIND; k++) if (melt_kinds[k].dk == DK_G16) {
+            for (int rail = 0; rail < 2; rail++)
+                for (int b = 0; b < MB; b++) {
+                    const seq *q = melt_armseq(k, rail, b);
+                    int first = -1;
+                    for (int i = n1[rail][b]; i < q->n && first < 0; i++) if (q->ph[i]) first = i;
+                    if (b >= DARK_B0 ? first < g0 || q->n != g0 + nf : q->n != n1[rail][b]) FAIL("DG16 rail %d band %d: first GC16 frame %d, length %d", rail, b, first, q->n);
+                }
+        }
+        printf("meltdark %s: a0 %d (meltstrength's), run %d frames (%.1f s); %ld sampled pixel programs ok\n", sn[cfg], a0, melt_len(), melt_len() * FRAME_MS / 1e3, checked);
+        if (cfg) {
+            printf("meltdark arm lengths after a0 in frames (white / black pixel), bands 26 / 22 / 18 / 14 (A2 %d, GC16 %d):\n", A, nf);
+            for (int k = 0; k < MELT_NKIND; k++) {
+                if (melt_kinds[k].type != MT_M) continue;
+                printf("  %-5s", melt_kinds[k].name);
+                for (int b = 0; b < MB; b++) {
+                    const seq *qw = melt_armseq(k, 1, b), *qb = melt_armseq(k, 0, b);
+                    int cw = 0, cb = 0;
+                    for (int i = 0; i < qw->n; i++) cw += qw->ph[i] != 0;
+                    for (int i = 0; i < qb->n; i++) cb += qb->ph[i] != 0;
+                    printf("  %d/%d (driven %d/%d)", qw->n, qb->n, cw, cb);
+                }
+                printf("\n");
+            }
+        }
+    }
+    free(g16); free(a2);
+}
+
 /* the pipeline: a dctest run on the fake DRM device (-DEPD_HOST, 85 Hz timer), dry; every flipped
  * frame's words in every cell's rect are what the cell's program says, in order */
 #define FMAX 4096
@@ -816,8 +931,8 @@ int main(int argc, char **argv)
     melt_tests(wbf, n);
 
     /* 4: the plans: every suite fills all cells, by its counts, shuffled by the seed */
-    const char *su[] = { "static", "arrival", "grey", "grey2", "topup", "heal", "dc", "dctest", "melt", "melttest", "melthist", "melthisttest", "meltshake", "meltshaketest", "meltstrength", "meltstrengthtest" };
-    for (int k = 0; k < 16; k++) {
+    const char *su[] = { "static", "arrival", "grey", "grey2", "topup", "heal", "dc", "dctest", "melt", "melttest", "melthist", "melthisttest", "meltshake", "meltshaketest", "meltstrength", "meltstrengthtest", "meltdark", "meltdarktest" };
+    for (int k = 0; k < 18; k++) {
         plan p1, p2, p3;
         plan_make(&p1, su[k], 7, 0); plan_make(&p2, su[k], 7, 0); plan_make(&p3, su[k], 8, 0);
         if (memcmp(&p1, &p2, sizeof p1)) FAIL("%s: a seed is not deterministic", su[k]);
@@ -847,6 +962,7 @@ int main(int argc, char **argv)
     pipeline("melthisttest");
     pipeline("meltshaketest");
     pipeline("meltstrengthtest");
+    pipeline("meltdarktest");
     printf(bad ? "epdlab: FAILED\n" : "epdlab: ok\n");
     return bad != 0;
 }
