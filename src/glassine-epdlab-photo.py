@@ -14,7 +14,7 @@ calibrated levels, 30 = white at its left .. 0 = black at its right), so
 "B3 = level 22" means: three black frames from white look like GC16 level 22.
 A second photo (later) gives the drift per condition.
 
-The melt suite's plan also lists the cells' four horizontal bands ("bands" and
+The melt and melthist suites' plan also lists the cells' four horizontal bands ("bands" and
 "bandpx" lines): each band is then measured on its own (its mean grey, so a
 dithered band reads as the grey it averages to) and compared with its target level,
 with its texture (the spread of the band's pixels in the photo, relative to its

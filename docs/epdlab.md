@@ -25,7 +25,7 @@ Mainline kernel only (the userspace engine). The epdlab refuses on the stock ker
 | `glassine-epdlab key` | the plan (which cell is which) and the score per condition and per judgment time |
 | `glassine-epdlab end` | rails on (`dry=off`) and a full refresh |
 
-Suites: `melt`, `melttest`, `dc`, `dctest` (below), `static`, `arrival`, `grey`, `grey2`, `topup`, `heal`
+Suites: `melt`, `melttest`, `melthist`, `melthisttest`, `dc`, `dctest` (below), `static`, `arrival`, `grey`, `grey2`, `topup`, `heal`
 (the header comment of `src/glassine-epdlab.c` describes the older ones).
 `src/glassine-epdlab-photo.py` measures a run from a photo against the GC16 grey
 strip under the grid.
@@ -168,6 +168,28 @@ panel's own grey mode; the suite compares the own-curve melt with GC16 only.
 - The 4 bands' dither is sampled by the photo as a mean, so a dithered band reads as the
   grey it averages to; the residue shows in the texture column instead.
 
+### Results
+
+The first run on the device (2026-12-06 00:15, seed 7, 602 frames, 0 late), judged by eye at T0 and
+T10 (marked = visible dither texture or a clearly different tone):
+
+| Condition | Cells | Marked at T0 | Marked at T10 | Said |
+|---|---|---|---|---|
+| `F` (GC16) | 4 | 0 / 4 | 0 / 4 | "pretty perfect" |
+| `D` (dither kept) | 3 | 3 / 3 | 3 / 3 | "gritty, the sharp dithering is still very visible" |
+| `MH` (melt after the hammer) | 8 | 8 / 8 | 8 / 8 | "cloudy: mostly about the greys being off" |
+| `MN` (melt, no hammer) | 8 | 8 / 8 | 8 / 8 | the same |
+
+- The dither texture is gone in the melt cells; the grey is mottled and uneven instead.
+- The cloudiness is the same in all four bands (26 / 22 / 18 / 14). So it is not the
+  whole-frame quantisation: the own-curve table predicts band 18 exact and band 14 the worst.
+- No change between T0 and T10.
+- The hammer made no difference that was seen (both 8 / 8; no finer judgment than marked or not).
+- Hypothesis, not tested yet: per-pixel history. After the 11 A2 history steps each pixel has its own
+  recent past (the time since its last arrival, and from which rail), and the same frames land up to
+  about 4 levels darker after a recent arrival (the DC lab, the earlier curves). GC16's flash erases
+  the history, hence `F` is clean. The `melthist` suite below isolates it.
+
 ### Expected duration
 
 `start` prints it: 602 frames at about 11.8 ms, so about 7.1 s of drive (history 2.6 s,
@@ -184,6 +206,43 @@ about as often as `F`; `D` is the texture control (marked at both times).
 For numbers: `glassine-epdlab-photo.py PLAN PHOTO [PHOTO2]` reads the plan's `bands` lines
 and prints, per condition, each band's mean level, its error to the target, and its texture
 (the spread of its pixels); the second photo gives the drift.
+
+## Suite `melthist`: is the melt's cloudiness the pixels' own history?
+
+The question (the hypothesis in the melt suite's results): does the grey of a melt depend on how the
+pixel got onto its rail and how long ago? The cells, bands, dither and melt drive are the melt
+suite's (the own curves, the same frames in every melt arm; no hammer in any arm, it showed no
+effect). The arms differ only in the pixels' history before the melt. Every melt (and the F, D
+arms) starts at the same frame `a0`; the arms' histories start at different frames so that they
+end the wanted rest before it.
+
+| Condition | Cells | Before the melt | Rest before the melt |
+|---|---|---|---|
+| `R` | 5 | the rail set by the waveform's own GC16 white -> black or white per pixel (a flashing drive through both rails: no A2 history) | about 10 s (the GC16, then idle) |
+| `H0` | 5 | the melt suite's history: 11 A2 steps shifting the pattern (= the first run's `MN` without the hammer: the link between the runs) | 0 |
+| `H1` | 5 | the same history | 85 frames (1 s) |
+| `H3` | 5 | the same history | 255 frames (3 s) |
+| `F` | 3 | the same history, ending at `a0` | the GC16 rail -> target at `a0` (the flashing reference) |
+| `D` | 2 | the same history, ending at `a0` | nothing: the dither stays (texture control) |
+
+25 cells, 10 empty. The rest means no frame driven for the pixel between the last frame of its
+rail set-up and the melt (the panel's own drift is the point). Timeline of the full suite: GC16
+38 frames + 850 idle (R's rest, 10.0 s) = `a0` 888, so `H3`'s history runs frames 413..633,
+`H1`'s 583..803, `H0`'s, `F`'s and `D`'s 668..888; the melts take at most 5 more frames. About 893
+frames: about 10.5 s of drive (plus about 12 s calibration), 5 s of the rest more than the minimum
+asked for, the 1 s / 3 s rests cost nothing extra (the histories are started later). Then about
+10 minutes of waiting for the second judgment. (The GC16 length depends on the waveform and
+temperature: 38 frames at 24 C.)
+
+Judging, the key and the photo tool are as in `melt` (texture or tone at T0 and T10; `bandpx` and
+`bands` lines in the plan: `glassine-epdlab-photo.py` reports each condition's band means and
+texture spread). The reading: if `R` is smooth and `H0` cloudy, with `H1` / `H3` in between, the
+history is the cause (and a rest, or a rail set that erases it, is the fix to find); if all melt
+arms are equally cloudy the cause is the own-curve drive itself (the same frames from a rail land
+unevenly).
+
+`melthisttest` is the same with a 3-step history, rests 0 / 4 / 12 frames, R's rest 20 frames,
+2 cells per condition: about 1 s of drive, a pipeline check.
 
 ## Run sheet
 
@@ -205,6 +264,7 @@ glassine-epdlab key                                 # (a dry plan; no need to ju
 # 3. the run (a seed fixes the shuffle; omit it for a random one)
 glassine-epdlab start dc 7                          # prints the expected time, then waits ~12 min
 glassine-epdlab start melt 7                        # the melt suite: ~7 s of drive (the dither melt; see the section)
+glassine-epdlab start melthist 7                    # the melt history suite: ~10.5 s of drive
 
 # 4. T0: look at once, judge. Write down the labels that look greyer OR lighter than white
 #    (melt: the labels with visible dither texture or a clearly different tone)
