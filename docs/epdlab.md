@@ -431,6 +431,58 @@ beats `C` in the dark bands without costing the light band shows what the dark t
 drive per pixel, a start from black, a longer shake, or a final repaint); if none does, the
 leftover is not a drive-shape problem these arms can reach.
 
+### Result of `meltdark` (blind eye test, the user: "much better")
+
+- `DG16` (the x1 melt, then one GC16 of each dark pixel from its band's level to the same level): all 5
+  cells almost free of noise and cloudiness, but the tones shifted: the two top bands look the same
+  ("the lightest grey simply isn't there"), the darkest bar is not dark enough.
+- `DBK` (white pixels to black first, then melted up): best overall (3 of 5 cells), some dark noise left.
+- `C` and `DX2`/`DSH` worst, `F` as expected.
+- The reading: a GC16 transition from a level to the same level assumes the pixel is already exactly at
+  that level; after the melt it is not, so the result lands off-level. `meltdark2` starts the GC16 from
+  a known rail instead.
+
+## Suite `meltdark2`: a final GC16 from a known rail
+
+Everything up to `a0` is `meltdark`'s (so are the cells, the bands, the dither, judging and the photo
+tool), and the light band (26) is `T3x1` in every arm. The dark bands (22 / 18 / 14) from `a0` on:
+
+| Condition | Cells | Dark bands (from `a0`) |
+|---|---|---|
+| `DBK` | 5 | `meltdark`'s `DBK`, frame for frame (the reference) |
+| `DG16` | 5 | `meltdark`'s `DG16`, frame for frame (the reference for the tone shift) |
+| `G16B` | 5 | the x1 melt, then the A2 (uncut) white -> black transition of the panel as a drive to the black rail, idle, then one area GC16 from black to the band's level |
+| `G16W` | 5 | the same via the white rail (A2 black -> white, then GC16 from white to the band's level) |
+| `BKG` | 5 | `DBK`'s approach without the melt-up: a white pixel is driven to black with the A2 (uncut), a black pixel stays, idle, then one GC16 from black to the band's level |
+| `F` | 3 | the history ending at `a0`, then the GC16 (the flashing reference) |
+| `D` | 2 | the history, then nothing (the texture control) |
+
+30 cells, 5 empty. The rail drive is the panel's own uncut A2 transition (not the GC16 waveform's
+level -> rail path: that one, too, assumes a known start level, which the melted pixel lacks; the A2
+swing is a saturating drive). The idle: every GC16 pass starts at one common frame after `a0`, the
+same as `meltdark`'s `DG16` (the longest dark melt plus 24 frames, 29 for the synthetic test waveform);
+a pixel is on its rail for at least `DK_RGAP` (6) idle frames before it (at least 14 for the synthetic
+waveform: the longest melt plus an A2 transition is 15 frames; `BKG`'s black pixels wait the whole 29). Should an A2 transition be long enough
+to need more, the common start moves later for the whole suite (the test checks it equals `meltdark`'s
+for the test waveform).
+
+Frames after `a0` per band (26 / 22 / 18 / 14), synthetic test waveform (A2 10 frames, GC16 28), as
+"length white pixel / black pixel":
+
+| Arm | 26 | 22 | 18 | 14 |
+|---|---|---|---|---|
+| `DBK` | 2 / 5 | 13 / 3 | 12 / 2 | 11 / 1 |
+| `DG16`, `G16B`, `G16W`, `BKG` | 2 / 5 | 57 / 57 | 57 / 57 | 57 / 57 |
+
+The suite is `a0` 938 frames plus 57: about 995 frames, about 11.7 s of drive (plus about 12 s
+calibration), the same as `meltdark`. `meltdark2test` is the same with a 3-step history, a rest of 20
+frames, 2 cells per condition (a pipeline check).
+
+Judging: as `meltdark` (rank the cells, say how the dark bands look and whether the top two grey bands
+differ and the darkest bar is dark enough). The reading: if `G16B` or `G16W` keep `DG16`'s smoothness
+and the tones come back, the shift was the unknown start level; if `BKG` is as good, the melt is not
+needed in the dark bands.
+
 ## Run sheet
 
 On the device, as root, with the session running on the mainline kernel, charged to
@@ -455,6 +507,7 @@ glassine-epdlab start melthist 7                    # the melt history suite: ~1
 glassine-epdlab start meltshake 7                   # the shake suite: ~12.8 s of drive
 glassine-epdlab start meltstrength 7                # the melt strength suite: ~11.4 s of drive (judge: rank, dark bands)
 glassine-epdlab start meltdark 7                    # the dark-band suite: ~11.7 s of drive (judge: rank, dark bands)
+glassine-epdlab start meltdark2 7                   # the dark-band suite, GC16 from a rail: ~11.7 s of drive (judge: rank, dark bands, tones)
 
 # 4. T0: look at once, judge. Write down the labels that look greyer OR lighter than white
 #    (melt: the labels with visible dither texture or a clearly different tone)

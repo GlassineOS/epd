@@ -60,6 +60,11 @@
  *            round trips before the dark melt), DG16 (then one area GC16 of the dark pixels to their own
  *            level). C/DX2/DBK/DSH/DG16 5 cells each, F 3, D 2 (as meltstrength).
  *   meltdarktest  the meltdark suite, seconds long (a pipeline check)
+ *   meltdark2 the meltdark follow-up (meltdark's DG16 gave smooth dark bands but shifted tones: a GC16 level -> same
+ *            level assumes the pixel sits at the level). Light band T3x1 in every arm; dark bands: DBK and DG16 as in
+ *            meltdark, G16B (x1 melt, A2 to the black rail, idle, one GC16 black -> level), G16W (the same via the
+ *            white rail), BKG (A2 to black without the melt-up, idle, GC16 black -> level). 5 cells each, F 3, D 2.
+ *   meltdark2test  the meltdark2 suite, seconds long (a pipeline check)
  *   dc       (the new one) from the calibrated white. C: nothing (4). Dn: a white-ward
  *            imbalance of n frames on a white pixel, as isolated single white pulses
  *            (one white frame, DC_GAP idle: the hammer's shape), n = 1000, 5000, 20000,
@@ -185,9 +190,15 @@ static const cond suite_meltdark[] = {
 static const cond suite_meltdarktest[] = {
     { "C", 2 }, { "DX2", 2 }, { "DBK", 2 }, { "DSH", 2 }, { "DG16", 2 }, { "F", 2 }, { "D", 2 }, { NULL, 0 } };
 
+static const cond suite_meltdark2[] = {
+    { "DBK", 5 }, { "DG16", 5 }, { "G16B", 5 }, { "G16W", 5 }, { "BKG", 5 }, { "F", 3 }, { "D", 2 }, { NULL, 0 } };
+static const cond suite_meltdark2test[] = {
+    { "DBK", 2 }, { "DG16", 2 }, { "G16B", 2 }, { "G16W", 2 }, { "BKG", 2 }, { "F", 2 }, { "D", 2 }, { NULL, 0 } };
+
 static const cond *suite_of(const char *s)
 {
-    return !strcmp(s, "meltdark") ? suite_meltdark : !strcmp(s, "meltdarktest") ? suite_meltdarktest :
+    return !strcmp(s, "meltdark2") ? suite_meltdark2 : !strcmp(s, "meltdark2test") ? suite_meltdark2test :
+           !strcmp(s, "meltdark") ? suite_meltdark : !strcmp(s, "meltdarktest") ? suite_meltdarktest :
            !strcmp(s, "meltstrength") ? suite_meltstrength : !strcmp(s, "meltstrengthtest") ? suite_meltstrengthtest :
            !strcmp(s, "melt") ? suite_melt : !strcmp(s, "melttest") ? suite_melttest :
            !strcmp(s, "meltshake") ? suite_meltshake : !strcmp(s, "meltshaketest") ? suite_meltshaketest :
@@ -204,7 +215,8 @@ static int is_melt(const char *suite)
     return !strcmp(suite, "melt") || !strcmp(suite, "melttest") || !strcmp(suite, "melthist") || !strcmp(suite, "melthisttest") ||
            !strcmp(suite, "meltshake") || !strcmp(suite, "meltshaketest") ||
            !strcmp(suite, "meltstrength") || !strcmp(suite, "meltstrengthtest") ||
-           !strcmp(suite, "meltdark") || !strcmp(suite, "meltdarktest");
+           !strcmp(suite, "meltdark") || !strcmp(suite, "meltdarktest") ||
+           !strcmp(suite, "meltdark2") || !strcmp(suite, "meltdark2test");
 }
 
 /* ---- the plan --------------------------------------------------------------- */
@@ -474,12 +486,17 @@ static const mkind kinds_strength[] = {
     { "F", MT_F, 0, 0, 0, -1, 0, 0 }, { "D", MT_D, 0, 0, 0, -1, 0, 0 } };
 /* meltdark: every arm is T3x1 (3 round trips of the GC16 rails' shake, ending at a0; own-curve melt x1 at a0) for the
  * light band (band 0) and differs in the dark bands (DARK_B0 and up) as the dk code says (tables m_dk) */
-enum { DK_X2 = 1, DK_BK, DK_SH, DK_G16, DK_N = 4 };
+enum { DK_X2 = 1, DK_BK, DK_SH, DK_G16, DK_G16P, DK_G16B, DK_G16W, DK_BKG, DK_N = 8 };     /* (meltdark2: DK_BK, DK_G16P = DG16 at its own common start, G16B, G16W, BKG) */
 #define DARK_B0 1               /* the first dark band (levels 22, 18, 14; band 0 = 26 is light) */
+#define DK_RGAP 6               /* meltdark2: the least idle frames of a pixel on its rail before the common GC16 start */
 #define DK_GAP 24               /* DG16: idle frames between the longest dark melt and the common GC16 start */
 static const mkind kinds_dark[] = {
     { "C", MT_M, 0, 1, 0, 1, 2, 0 }, { "DX2", MT_M, 0, 1, 0, 1, 2, DK_X2 }, { "DBK", MT_M, 0, 1, 0, 1, 2, DK_BK },
     { "DSH", MT_M, 0, 1, 0, 1, 2, DK_SH }, { "DG16", MT_M, 0, 1, 0, 1, 2, DK_G16 },
+    { "F", MT_F, 0, 0, 0, -1, 0, 0 }, { "D", MT_D, 0, 0, 0, -1, 0, 0 } };
+static const mkind kinds_dark2[] = {
+    { "DBK", MT_M, 0, 1, 0, 1, 2, DK_BK }, { "DG16", MT_M, 0, 1, 0, 1, 2, DK_G16P }, { "G16B", MT_M, 0, 1, 0, 1, 2, DK_G16B },
+    { "G16W", MT_M, 0, 1, 0, 1, 2, DK_G16W }, { "BKG", MT_M, 0, 1, 0, 1, 2, DK_BKG },
     { "F", MT_F, 0, 0, 0, -1, 0, 0 }, { "D", MT_D, 0, 0, 0, -1, 0, 0 } };
 #define MELT_KMAX 8
 static const mkind *melt_kinds = kinds_melt;
@@ -492,11 +509,11 @@ static void melt_use(const char *suite)
     const int hist = !strncmp(suite, "melthist", 8);
     int test = !strcmp(suite, "melttest") || !strcmp(suite, "melthisttest");
     const int strength = !strncmp(suite, "meltstrength", 12), shake = strength || !strncmp(suite, "meltshake", 9);
-    const int dark = !strncmp(suite, "meltdark", 8);
+    const int dark = !strncmp(suite, "meltdark", 8), dark2 = !strncmp(suite, "meltdark2", 9);
     if (shake) test = !strcmp(suite, "meltshaketest") || !strcmp(suite, "meltstrengthtest");
-    if (dark) test = !strcmp(suite, "meltdarktest");
+    if (dark) test = !strcmp(suite, "meltdarktest") || !strcmp(suite, "meltdark2test");
     mcfg = strength || dark ? (test ? &melt_cfg_ttest : &melt_cfg_tfull) : shake ? (test ? &melt_cfg_stest : &melt_cfg_sfull) : hist ? (test ? &melt_cfg_htest : &melt_cfg_hfull) : (test ? &melt_cfg_test : &melt_cfg_full);
-    melt_kinds = dark ? kinds_dark : strength ? kinds_strength : shake ? kinds_shake : hist ? kinds_hist : kinds_melt;
+    melt_kinds = dark2 ? kinds_dark2 : dark ? kinds_dark : strength ? kinds_strength : shake ? kinds_shake : hist ? kinds_hist : kinds_melt;
     melt_nkind = dark ? 7 : strength ? 8 : shake ? 7 : hist ? 6 : 4;
 }
 
@@ -549,6 +566,7 @@ static seq m_own[3][2][MB];             /* M: n frames toward the target, x1 / x
 static seq m_arm[2][MB];                /* F: the waveform's GC16 rail -> level frames */
 static seq m_dk[DK_N][2][MB];           /* meltdark: the arm of a dark-band pixel by dk - 1 (light bands: m_own x1) */
 static int dk_g0;                       /* DG16: the common start of the GC16 (frames after a0) */
+static int dk2_g0;                      /* meltdark2: the same for every GC16 arm there (>= dk_g0, so DG16 stays meltdark's unless a long A2 forces more) */
 static seq m_rset[2];                   /* R: the GC16 white -> the rail (0 black, 1 white) */
 static int melt_g;                      /* the GC16's length in frames */
 static int melt_ok;
@@ -615,6 +633,32 @@ static int melt_load(const epd_wbf *w, int temp)
             seq *q = &m_dk[DK_G16 - 1][rail][b];
             put(q, 0, dk_g0 - q->n);
             for (int k = 0; k < ng; k++) put(q, g[k * 1024 + (melt_lvl[b] << 5 | melt_lvl[b])] & 3, 1);
+        }
+    /* meltdark2: the GC16 arms, all starting at one frame dk2_g0 */
+    {
+        int pre = 0;
+        for (int rail = 0; rail < 2; rail++)
+            for (int b = DARK_B0; b < MB; b++) {
+                const int n1 = own_n(rail, melt_lvl[b]);
+                if (n1 + a2_w2b.n > pre) pre = n1 + a2_w2b.n;
+                if (n1 + a2_b2w.n > pre) pre = n1 + a2_b2w.n;
+            }
+        dk2_g0 = dk_g0 > pre + DK_RGAP ? dk_g0 : pre + DK_RGAP;
+    }
+    for (int rail = 0; rail < 2; rail++)
+        for (int b = 0; b < MB; b++) {
+            const int n1 = own_n(rail, melt_lvl[b]), dark = b >= DARK_B0;
+            for (int k = DK_G16P; k <= DK_BKG; k++) {
+                seq *q = &m_dk[k - 1][rail][b];
+                q->n = 0;
+                if (!dark) { cat(q, &m_own[0][rail][b]); continue; }
+                const int from = k == DK_G16W ? 30 : k == DK_G16P ? melt_lvl[b] : 0;      /* the GC16's start level: the rail, or DG16's own level */
+                if (k != DK_BKG) put(q, rail ? 1 : 2, n1);
+                if (k == DK_G16B || (k == DK_BKG && rail)) cat(q, &a2_w2b);            /* A2 (uncut) to the black rail */
+                if (k == DK_G16W) cat(q, &a2_b2w);                                     /* ... or the white rail */
+                put(q, 0, dk2_g0 - q->n);
+                for (int j = 0; j < ng; j++) put(q, g[j * 1024 + (melt_lvl[b] << 5 | from)] & 3, 1);
+            }
         }
     free(g);
     melt_ok = 1;
@@ -746,11 +790,13 @@ static int compile_melt(const char *suite, const char *c, seq *s)
     s->n = 0;
     if (!strcmp(c, "-")) return 0;
     melt_use(suite);
-    if (melt_ok && melt_kind(c) >= 0 && melt_kinds[melt_kind(c)].dk == DK_G16) {     /* (a GC16 level -> same level that drove nothing would make DG16 = C) */
+    const int dk = melt_ok && melt_kind(c) >= 0 ? melt_kinds[melt_kind(c)].dk : 0;
+    if (dk == DK_G16 || (dk >= DK_G16P && dk <= DK_BKG)) {     /* (a GC16 pass that drove nothing would make the arm = C, or the rail arms = their rail drive) */
+        const int g0 = dk == DK_G16 ? dk_g0 : dk2_g0;
         int any = 0;
         for (int rail = 0; rail < 2; rail++)
             for (int b = DARK_B0; b < MB; b++)
-                for (int k = dk_g0; k < m_dk[DK_G16 - 1][rail][b].n; k++) any |= m_dk[DK_G16 - 1][rail][b].ph[k] != 0;
+                for (int k = g0; k < m_dk[dk - 1][rail][b].n; k++) any |= m_dk[dk - 1][rail][b].ph[k] != 0;
         if (!any) return -1;
     }
     return melt_ok && a2_b2w.n > 0 && a2_b2w.n == a2_w2b.n && melt_kind(c) >= 0 ? 0 : -1;
@@ -1179,7 +1225,7 @@ static void status_print(void)
 static int start(const char *suite, unsigned seed, int dry)
 {
     plan p;
-    if (plan_make(&p, suite, seed, dry)) { fprintf(stderr, "glassine-epdlab: suite: melt, melttest, melthist, melthisttest, meltshake, meltshaketest, meltstrength, meltstrengthtest, meltdark, meltdarktest, dc, dctest, static, arrival, grey, grey2, topup or heal\n"); return 2; }
+    if (plan_make(&p, suite, seed, dry)) { fprintf(stderr, "glassine-epdlab: suite: melt, melttest, melthist, melthisttest, meltshake, meltshaketest, meltstrength, meltstrengthtest, meltdark, meltdarktest, meltdark2, meltdark2test, dc, dctest, static, arrival, grey, grey2, topup or heal\n"); return 2; }
     if (access("/dev/ebc", F_OK) == 0) { fprintf(stderr, "glassine-epdlab: the stock kernel's /dev/ebc: mainline only\n"); return 1; }
     int bat = battery_percent();
     if (!dry && bat >= 0 && bat < MIN_BATTERY) {
@@ -1309,7 +1355,7 @@ int main(int argc, char **argv)
         sleep(1);
         return ctl_send("full\n") ? 1 : 0;
     }
-    fprintf(stderr, "usage: glassine-epdlab start melt|melthist|meltshake|meltstrength|meltdark|dc|static|arrival|grey|grey2|topup|heal [SEED] [dry] | status | judge [t0|t10] LABEL... | key | end\n");
+    fprintf(stderr, "usage: glassine-epdlab start melt|melthist|meltshake|meltstrength|meltdark|meltdark2|dc|static|arrival|grey|grey2|topup|heal [SEED] [dry] | status | judge [t0|t10] LABEL... | key | end\n");
     return 2;
 }
 #endif
