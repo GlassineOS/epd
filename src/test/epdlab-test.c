@@ -132,6 +132,7 @@ static long melt_engine_run(epd_engine *E, epd_rect r, int mode, int kind, int b
 
 static void melthist_tests(const uint8_t *wbf, size_t wn);
 static void meltshake_tests(const uint8_t *wbf, size_t wn);
+static void meltstrength_tests(const uint8_t *wbf, size_t wn);
 static void melt_tests(const uint8_t *wbf, size_t wn)
 {
     /* the own curves: the table the suite derives (documented in docs/epdlab.md) */
@@ -232,6 +233,7 @@ static void melt_tests(const uint8_t *wbf, size_t wn)
     }
     melthist_tests(wbf, wn);
     meltshake_tests(wbf, wn);
+    meltstrength_tests(wbf, wn);
     /* the engine: the history's first A2 step, and the GC16 from the dithered state to the band levels, frame for frame over a cell */
     melt_select("melttest");
     static epd_engine E;
@@ -414,6 +416,112 @@ static void meltshake_tests(const uint8_t *wbf, size_t wn)
     free(g16); free(a2);
 }
 
+/* the meltstrength suite: every pixel's program decoded independently from the waveform (shake, melt count per band and
+ * scale); T2x1 is meltshake's S2 (the same frames, a0 aside); T3x1's shake is 3 trips of the same frames; the shakes are
+ * DC-balanced; the melts scale as specified (x1, x1.5, x2 of the own-curve count, at least x1, at most the curves' 8) */
+static void meltstrength_tests(const uint8_t *wbf, size_t wn)
+{
+    const char *sn[] = { "meltstrengthtest", "meltstrength" }, *kn[] = { "meltshaketest", "meltshake" };
+    /* the specified melt frames [scale][rail: 0 black, 1 white][band]: the own-curve counts x1, x1.5 (halves up), x2, capped at 8 */
+    static const int want_n[3][2][MB] = {
+        { { 5, 3, 2, 1 }, { 2, 3, 4, 5 } }, { { 8, 5, 3, 2 }, { 3, 5, 6, 8 } }, { { 8, 6, 4, 2 }, { 4, 6, 8, 8 } } };
+    epd_wbf w;
+    uint8_t *g16, *a2;
+    if (epd_wbf_load(&w, wbf, wn)) { FAIL("wbf"); return; }
+    const int ti = epd_wbf_temp_index(&w, 24);
+    const int nf = epd_wbf_frames(&w, EPD_GC16, ti, &g16), na = epd_wbf_frames(&w, EPD_A2, ti, &a2);
+    if (nf <= 0 || na <= 0 || na > 64) { FAIL("wbf frames"); return; }
+    int pw[64], pb[64];
+    for (int k = 0; k < na; k++) { pw[k] = a2[k * 1024 + (30 << 5 | 0)] & 3; pb[k] = a2[k * 1024 + (0 << 5 | 30)] & 3; }
+    for (int cfg = 0; cfg < 2; cfg++) {
+        static uint8_t R[CELL * CELL / 37 + 2][1400];
+        int nref = 0;
+        melt_select(kn[cfg]);
+        const int ka0 = melt_arm0();
+        if (ka0 + 60 > 1400 || strcmp(melt_kinds[2].name, "S2") || mcfg->trips[2] != 2) { FAIL("meltstrength: the meltshake reference"); return; }
+        for (int idx = 0; idx < CELL * CELL; idx += 37, nref++)
+            for (int f = 0; f < ka0 + 60; f++) R[nref][f] = (uint8_t)melt_ph(2, idx, f);
+        melt_select(sn[cfg]);
+        const int a0 = melt_arm0(), A = a2_b2w.n, d = ka0 - a0;
+        if (MELT_NKIND != 8 || !mcfg->shake || A != na || a2_w2b.n != na) FAIL("%s: kinds %d, A2 %d", sn[cfg], MELT_NKIND, A);
+        if (nf != melt_g || mcfg->trips[0] != 2 || mcfg->trips[1] != 3 || a0 != nf + mcfg->rrest + 2 * A * 3) FAIL("%s: trips %d/%d, a0 %d", sn[cfg], mcfg->trips[0], mcfg->trips[1], a0);
+        if (mcfg->rrest != (cfg ? 850 : 20)) FAIL("%s: rest %d", sn[cfg], mcfg->rrest);
+        if (d != 2 * A * ((cfg ? 8 : 4) - 3)) FAIL("%s: a0 %d, meltshake's %d", sn[cfg], a0, ka0);      /* (meltshake's longest shake: 8 trips, its test config 4) */
+        /* the scaled tables: per band and scale, white and black pixels */
+        for (int sc = 0; sc < 3; sc++)
+            for (int rail = 0; rail < 2; rail++)
+                for (int b = 0; b < MB; b++) {
+                    const seq *q = &m_own[sc][rail][b];
+                    const int n1 = own_n(rail, melt_lvl[b]);
+                    double x = n1 * (sc + 2) / 2.0;
+                    int e = (int)(x + 0.5);
+                    if (e > 8) e = 8;
+                    if (q->n != want_n[sc][rail][b] || q->n != e || q->n < n1) FAIL("melt x%d rail %d band %d: %d frames, want %d", sc + 2, rail, b, q->n, want_n[sc][rail][b]);
+                    for (int i = 0; i < q->n; i++) if (q->ph[i] != (rail ? 1 : 2)) { FAIL("melt x%d rail %d band %d: frame %d is %d", sc + 2, rail, b, i, q->ph[i]); break; }
+                }
+        long checked = 0;
+        int t2kind = -1;
+        for (int kind = 0; kind < MELT_NKIND; kind++) if (!strcmp(melt_kinds[kind].name, "T2x1")) t2kind = kind;
+        for (int kind = 0; kind < MELT_NKIND; kind++) {
+            const mkind k = melt_kinds[kind];
+            const int tr = k.st >= 0 ? mcfg->trips[k.st] : 0, s0 = a0 - 2 * A * tr, sc = k.sc ? k.sc : 2;
+            if (k.hammer) FAIL("meltstrength: kind %s has a hammer", k.name);
+            for (int ci = 0, idx = 0; idx < CELL * CELL; idx += 37, ci++) {
+                const int rail = m_hist[idx] >> (mcfg->steps - 1) & 1, band = m_band[idx];
+                int drive = 0, shaken = 0;
+                for (int f = 0; f < a0 + 60; f++) {
+                    int got = melt_ph(kind, idx, f), want = 0;
+                    if (k.rset) {
+                        if (f < nf) want = g16[f * 1024 + ((rail ? 30 : 0) << 5 | 30)] & 3;
+                        else if (f >= s0 && f < a0) {
+                            const int j = (f - s0) % (2 * A);
+                            want = rail ? (j < A ? pb[j] : pw[j - A]) : (j < A ? pw[j] : pb[j - A]);
+                            drive += (want == 2) - (want == 1);
+                            shaken += want != 0;
+                        }
+                    } else if (f >= a0 - mcfg->steps * melt_period() && f < a0) {      /* F, D: the history (melthist's H0) */
+                        int hs = a0 - mcfg->steps * melt_period(), o = (f - hs) % melt_period(), s = (f - hs) / melt_period();
+                        int prev = s ? m_hist[idx] >> (s - 1) & 1 : 1, now = m_hist[idx] >> s & 1;
+                        if (o < A && prev != now) want = now ? pw[o] : pb[o];
+                    }
+                    if (f >= a0) {
+                        int o = f - a0;
+                        if (k.type == MT_M) {
+                            int n1 = own_n(rail, melt_lvl[band]), e = (int)(n1 * sc / 2.0 + 0.5);
+                            if (e > 8) e = 8;
+                            want = o < e ? (rail ? 1 : 2) : 0;
+                        } else if (k.type == MT_F) want = o < nf ? g16[o * 1024 + (melt_lvl[band] << 5 | (rail ? 30 : 0))] & 3 : 0;
+                    }
+                    if (got != want) { FAIL("%s kind %s pixel %d frame %d: phase %d, want %d", sn[cfg], k.name, idx, f, got, want); break; }
+                    if (kind == t2kind) {      /* T2x1 == meltshake's S2: the GC16 at the same frames, the shake and melt a0 apart */
+                        if (f < nf && got != R[ci][f]) { FAIL("T2x1 != S2 at %d", f); break; }
+                        if (f >= s0 && got != R[ci][f + d]) { FAIL("T2x1 != S2 at %d", f); break; }
+                    }
+                    if (k.st == 1 && f >= s0 && f < a0 - 2 * A && got != melt_ph(kind, idx, f + 2 * A)) { FAIL("%s: trip not periodic at %d", k.name, f); break; }
+                    if (k.st == 1 && f >= a0 - 4 * A && f < a0 && got != melt_ph(t2kind, idx, f)) { FAIL("%s: last 2 trips != T2x1's shake at %d", k.name, f); break; }
+                }
+                if (k.rset) {
+                    const int per = count(&a2_b2w, 1) + count(&a2_b2w, 2) + count(&a2_w2b, 1) + count(&a2_w2b, 2);
+                    if (drive != 0 && cfg) FAIL("%s pixel %d: the shake's net drive %d", k.name, idx, drive);
+                    if (shaken != tr * per) FAIL("%s pixel %d: %d shake frames driven, want %d", k.name, idx, shaken, tr * per);
+                }
+                checked++;
+            }
+        }
+        printf("meltstrength %s: GC16 %d + rest %d, shakes of 2 / 3 round trips (%d frames each) end at a0 %d (meltshake's %d), melt run %d frames (%.1f s); %ld sampled pixel programs ok\n",
+               sn[cfg], nf, a0 - nf - 2 * A * 3, 2 * A, a0, ka0, melt_len(), melt_len() * FRAME_MS / 1e3, checked);
+        if (cfg) {
+            printf("meltstrength melt frames (white / black pixel), bands 26 / 22 / 18 / 14:");
+            for (int sc = 0; sc < 3; sc++) {
+                printf(" x%s", sc == 0 ? "1" : sc == 1 ? "1.5" : "2");
+                for (int b = 0; b < MB; b++) printf(" %d/%d", m_own[sc][1][b].n, m_own[sc][0][b].n);
+                printf(";");
+            }
+            printf("\n");
+        }
+    }
+    free(g16); free(a2);
+}
 /* the pipeline: a dctest run on the fake DRM device (-DEPD_HOST, 85 Hz timer), dry; every flipped
  * frame's words in every cell's rect are what the cell's program says, in order */
 #define FMAX 4096
@@ -708,8 +816,8 @@ int main(int argc, char **argv)
     melt_tests(wbf, n);
 
     /* 4: the plans: every suite fills all cells, by its counts, shuffled by the seed */
-    const char *su[] = { "static", "arrival", "grey", "grey2", "topup", "heal", "dc", "dctest", "melt", "melttest", "melthist", "melthisttest", "meltshake", "meltshaketest" };
-    for (int k = 0; k < 14; k++) {
+    const char *su[] = { "static", "arrival", "grey", "grey2", "topup", "heal", "dc", "dctest", "melt", "melttest", "melthist", "melthisttest", "meltshake", "meltshaketest", "meltstrength", "meltstrengthtest" };
+    for (int k = 0; k < 16; k++) {
         plan p1, p2, p3;
         plan_make(&p1, su[k], 7, 0); plan_make(&p2, su[k], 7, 0); plan_make(&p3, su[k], 8, 0);
         if (memcmp(&p1, &p2, sizeof p1)) FAIL("%s: a seed is not deterministic", su[k]);
@@ -738,6 +846,7 @@ int main(int argc, char **argv)
     pipeline("melttest");
     pipeline("melthisttest");
     pipeline("meltshaketest");
+    pipeline("meltstrengthtest");
     printf(bad ? "epdlab: FAILED\n" : "epdlab: ok\n");
     return bad != 0;
 }
