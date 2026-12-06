@@ -43,6 +43,12 @@
  *            the history, rest 10 s), H0/H1/H3 (the melt suite's A2 history, rest 0 / 1 / 3 s),
  *            F (GC16 after H0's history), D (the dither stays). R/H0/H1/H3 5 cells, F 3, D 2.
  *   melthisttest  the melthist suite, seconds long (a pipeline check)
+ *   meltshake does an equal recent history before the melt give a smooth grey? Every arm but F and D
+ *            starts like melthist's R (the pattern on the rails by the waveform's GC16, ~10 s rest:
+ *            no history), then a uniform DC-balanced shake (S1/S2/S4/S8: that many round trips of
+ *            every pixel to the opposite rail and back with A2, S0: none), then the same melt at
+ *            once. S0..S8 5 cells each, F 3, D 2 (as melthist).
+ *   meltshaketest  the meltshake suite, seconds long (a pipeline check)
  *   dc       (the new one) from the calibrated white. C: nothing (4). Dn: a white-ward
  *            imbalance of n frames on a white pixel, as isolated single white pulses
  *            (one white frame, DC_GAP idle: the hammer's shape), n = 1000, 5000, 20000,
@@ -153,9 +159,15 @@ static const cond suite_melthist[] = {
 static const cond suite_melthisttest[] = {
     { "R", 2 }, { "H0", 2 }, { "H1", 2 }, { "H3", 2 }, { "F", 2 }, { "D", 2 }, { NULL, 0 } };
 
+static const cond suite_meltshake[] = {
+    { "S0", 5 }, { "S1", 5 }, { "S2", 5 }, { "S4", 5 }, { "S8", 5 }, { "F", 3 }, { "D", 2 }, { NULL, 0 } };
+static const cond suite_meltshaketest[] = {
+    { "S0", 2 }, { "S1", 2 }, { "S2", 2 }, { "S4", 2 }, { "S8", 2 }, { "F", 2 }, { "D", 2 }, { NULL, 0 } };
+
 static const cond *suite_of(const char *s)
 {
     return !strcmp(s, "melt") ? suite_melt : !strcmp(s, "melttest") ? suite_melttest :
+           !strcmp(s, "meltshake") ? suite_meltshake : !strcmp(s, "meltshaketest") ? suite_meltshaketest :
            !strcmp(s, "melthist") ? suite_melthist : !strcmp(s, "melthisttest") ? suite_melthisttest :
            !strcmp(s, "dc") ? suite_dc : !strcmp(s, "dctest") ? suite_dctest : !strcmp(s, "static") ? suite_static : !strcmp(s, "arrival") ? suite_arrival : !strcmp(s, "grey") ? suite_grey :
            !strcmp(s, "grey2") ? suite_grey2 : !strcmp(s, "topup") ? suite_topup : !strcmp(s, "heal") ? suite_heal : NULL;
@@ -166,7 +178,8 @@ static const cond *suite_of(const char *s)
 static const int melt_lvl[MB] = { 26, 22, 18, 14 };     /* their GC16 levels (30 = white), band 0 = top of the view */
 static int is_melt(const char *suite)
 {
-    return !strcmp(suite, "melt") || !strcmp(suite, "melttest") || !strcmp(suite, "melthist") || !strcmp(suite, "melthisttest");
+    return !strcmp(suite, "melt") || !strcmp(suite, "melttest") || !strcmp(suite, "melthist") || !strcmp(suite, "melthisttest") ||
+           !strcmp(suite, "meltshake") || !strcmp(suite, "meltshaketest");
 }
 
 /* ---- the plan --------------------------------------------------------------- */
@@ -405,21 +418,29 @@ static int compile_dc(const char *c, seq *s)
  *   H0, H1, H3   the melt suite's history (steps A2 drives shifting the pattern), ending hrest[0/1/2]
  *       frames before a0 (0, ~1 s, ~3 s of rest): the history starts later the shorter the rest;
  *   F, D   as H0 (the history ends at a0), then the GC16 / nothing. */
-typedef struct { int steps, gap, pre, rest; int hist; int hrest[3]; int rrest; } melt_cfg;
-static const melt_cfg melt_cfg_full = { 11, 10, 256, 85, 0, { 0, 0, 0 }, 0 };    /* 2.6 s history, 3.0 s pre, 1 s rest */
-static const melt_cfg melt_cfg_test = { 3, 2, 16, 4, 0, { 0, 0, 0 }, 0 };
-static const melt_cfg melt_cfg_hfull = { 11, 10, 0, 0, 1, { 0, 85, 255 }, 850 };  /* rests 0 / 1 s / 3 s, R rests 10 s */
-static const melt_cfg melt_cfg_htest = { 3, 2, 0, 0, 1, { 0, 4, 12 }, 20 };
+typedef struct { int steps, gap, pre, rest; int hist; int hrest[3]; int rrest; int shake; int trips[5]; } melt_cfg;
+static const melt_cfg melt_cfg_full = { 11, 10, 256, 85, 0, { 0, 0, 0 }, 0, 0, { 0 } };    /* 2.6 s history, 3.0 s pre, 1 s rest */
+static const melt_cfg melt_cfg_test = { 3, 2, 16, 4, 0, { 0, 0, 0 }, 0, 0, { 0 } };
+static const melt_cfg melt_cfg_hfull = { 11, 10, 0, 0, 1, { 0, 85, 255 }, 850, 0, { 0 } };  /* rests 0 / 1 s / 3 s, R rests 10 s */
+static const melt_cfg melt_cfg_htest = { 3, 2, 0, 0, 1, { 0, 4, 12 }, 20, 0, { 0 } };
+/* meltshake: R's rail set-up and rest, then the shake (trips[st] round trips of 2 * A2 frames each), then the melt at a0;
+ * F and D keep the melthist H0 history ending at a0 */
+static const melt_cfg melt_cfg_sfull = { 11, 10, 0, 0, 1, { 0, 0, 0 }, 850, 1, { 0, 1, 2, 4, 8 } };
+static const melt_cfg melt_cfg_stest = { 3, 2, 0, 0, 1, { 0, 0, 0 }, 20, 1, { 0, 1, 2, 3, 4 } };
 static const melt_cfg *mcfg = &melt_cfg_full;
 
 enum { MT_M, MT_F, MT_D };        /* arm types */
-typedef struct { const char *name; int type, hammer, rset, rk; } mkind;     /* rset: the rail by GC16 instead of A2 steps; rk: the rest (mcfg->hrest) */
+typedef struct { const char *name; int type, hammer, rset, rk, st; } mkind;     /* rset: the rail by GC16 instead of A2 steps; rk: the rest (mcfg->hrest) */
 static const mkind kinds_melt[] = {
-    { "MH", MT_M, 1, 0, 0 }, { "MN", MT_M, 0, 0, 0 }, { "F", MT_F, 1, 0, 0 }, { "D", MT_D, 1, 0, 0 } };
+    { "MH", MT_M, 1, 0, 0, -1 }, { "MN", MT_M, 0, 0, 0, -1 }, { "F", MT_F, 1, 0, 0, -1 }, { "D", MT_D, 1, 0, 0, -1 } };
 static const mkind kinds_hist[] = {
-    { "R", MT_M, 0, 1, 0 }, { "H0", MT_M, 0, 0, 0 }, { "H1", MT_M, 0, 0, 1 }, { "H3", MT_M, 0, 0, 2 },
-    { "F", MT_F, 0, 0, 0 }, { "D", MT_D, 0, 0, 0 } };
-#define MELT_KMAX 6
+    { "R", MT_M, 0, 1, 0, -1 }, { "H0", MT_M, 0, 0, 0, -1 }, { "H1", MT_M, 0, 0, 1, -1 }, { "H3", MT_M, 0, 0, 2, -1 },
+    { "F", MT_F, 0, 0, 0, -1 }, { "D", MT_D, 0, 0, 0, -1 } };
+/* st: the index of the kind's round trips in mcfg->trips (-1: no shake) */
+static const mkind kinds_shake[] = {
+    { "S0", MT_M, 0, 1, 0, 0 }, { "S1", MT_M, 0, 1, 0, 1 }, { "S2", MT_M, 0, 1, 0, 2 }, { "S4", MT_M, 0, 1, 0, 3 },
+    { "S8", MT_M, 0, 1, 0, 4 }, { "F", MT_F, 0, 0, 0, -1 }, { "D", MT_D, 0, 0, 0, -1 } };
+#define MELT_KMAX 8
 static const mkind *melt_kinds = kinds_melt;
 static int melt_nkind = 4;
 #define MELT_NKIND melt_nkind
@@ -427,10 +448,13 @@ static int melt_nkind = 4;
 /* the kinds and timeline of a suite (light: the pixel maps are melt_select's) */
 static void melt_use(const char *suite)
 {
-    const int hist = !strncmp(suite, "melthist", 8), test = !strcmp(suite, "melttest") || !strcmp(suite, "melthisttest");
-    mcfg = hist ? (test ? &melt_cfg_htest : &melt_cfg_hfull) : (test ? &melt_cfg_test : &melt_cfg_full);
-    melt_kinds = hist ? kinds_hist : kinds_melt;
-    melt_nkind = hist ? 6 : 4;
+    const int hist = !strncmp(suite, "melthist", 8);
+    int test = !strcmp(suite, "melttest") || !strcmp(suite, "melthisttest");
+    const int shake = !strncmp(suite, "meltshake", 9);
+    if (shake) test = !strcmp(suite, "meltshaketest");
+    mcfg = shake ? (test ? &melt_cfg_stest : &melt_cfg_sfull) : hist ? (test ? &melt_cfg_htest : &melt_cfg_hfull) : (test ? &melt_cfg_test : &melt_cfg_full);
+    melt_kinds = shake ? kinds_shake : hist ? kinds_hist : kinds_melt;
+    melt_nkind = shake ? 7 : hist ? 6 : 4;
 }
 
 static int melt_kind(const char *c)
@@ -536,6 +560,7 @@ static int melt_arm0(void)
 {
     if (!mcfg->hist) return melt_pre_end() + mcfg->rest;
     int a = melt_g + mcfg->rrest, b = melt_hist_end() + mcfg->hrest[2];      /* (R's rest, or the longest history + rest) */
+    if (mcfg->shake) a += 2 * a2_b2w.n * mcfg->trips[4];        /* (R's rest, then the longest shake) */
     return a > b ? a : b;
 }
 /* the history's first frame, and the frame its rail is set (the history's end; R: the GC16's end) */
@@ -551,10 +576,20 @@ static const seq *melt_armseq(int kind, int rail, int band)
     return NULL;
 }
 
+/* the round trips of a kind's shake (0: none) */
+static int melt_trips(int kind) { return mcfg->shake && melt_kinds[kind].st >= 0 ? mcfg->trips[melt_kinds[kind].st] : 0; }
+/* the first frame of its shake (a0 for none): the shakes of all arms end at a0 */
+static int melt_shake0(int kind) { return melt_arm0() - 2 * a2_b2w.n * melt_trips(kind); }
+
 /* after the rail is set a pixel's phase depends only on its final rail and its band */
 static int melt_ph_rb(int kind, int rail, int band, int f)
 {
     const int he = melt_he(kind), a0 = melt_arm0();
+    if (f < a0 && f >= melt_shake0(kind)) {     /* the shake: to the opposite rail (A2) and back, per trip: net drive 0 */
+        const int n = a2_b2w.n, j = (f - melt_shake0(kind)) % (2 * n);
+        const seq *there = rail ? &a2_w2b : &a2_b2w, *back = rail ? &a2_b2w : &a2_w2b;
+        return j < n ? there->ph[j] : back->ph[j - n];
+    }
     if (f < a0) return melt_kinds[kind].hammer && f >= he && f - he < mcfg->pre && (f - he) % MELT_HAMMER == 0 ? (rail ? 2 : 1) : 0;
     const seq *s = melt_armseq(kind, rail, band);
     return s && f - a0 < s->n ? s->ph[f - a0] : 0;
@@ -793,6 +828,7 @@ static int melt_slot(int k, int f)
 {
     const int he = melt_he(k);
     if (f >= melt_arm0()) return k;
+    if (f >= he && f >= melt_shake0(k)) return MELT_KMAX + k;
     if (f >= he) return melt_kinds[k].hammer && f - he < mcfg->pre && (f - he) % MELT_HAMMER == 0 ? 2 * MELT_KMAX : -1;
     if (melt_kinds[k].rset) return MELT_KMAX + k;
     if (f < melt_hs(k)) return -1;
@@ -936,6 +972,11 @@ static int lab_run(const plan *p, const char *wbf, int celsius)
     if (lab_compile(p, &bad)) { logf_("failed: condition %s", bad); return -1; }
     logf_("suite %s seed %u%s: %d cells, %d frames (~%.1f min), %d C; A2 %d frames", p->suite, p->seed, p->dry ? " DRY (rails off)" : "",
           NCELL, epdlab.total, lab_drive_s() / 60, celsius, a2_b2w.n);
+    if (epdlab.melt && mcfg->shake) {
+        int net = 0;
+        for (int k = 0; k < a2_b2w.n; k++) net += (a2_b2w.ph[k] == 2) - (a2_b2w.ph[k] == 1) + (a2_w2b.ph[k] == 2) - (a2_w2b.ph[k] == 1);
+        logf_("shake: a round trip is %d + %d A2 frames, net drive %d (0 = DC-balanced)", a2_b2w.n, a2_w2b.n, net);
+    }
     epd_stream_gpu = 0;
     epd_stream *s = epd_stream_open(wbf, celsius, !p->dry);
     if (!s) { logf_("failed: the panel would not open"); return -1; }
@@ -1035,7 +1076,7 @@ static void status_print(void)
 static int start(const char *suite, unsigned seed, int dry)
 {
     plan p;
-    if (plan_make(&p, suite, seed, dry)) { fprintf(stderr, "glassine-epdlab: suite: melt, melttest, melthist, melthisttest, dc, dctest, static, arrival, grey, grey2, topup or heal\n"); return 2; }
+    if (plan_make(&p, suite, seed, dry)) { fprintf(stderr, "glassine-epdlab: suite: melt, melttest, melthist, melthisttest, meltshake, meltshaketest, dc, dctest, static, arrival, grey, grey2, topup or heal\n"); return 2; }
     if (access("/dev/ebc", F_OK) == 0) { fprintf(stderr, "glassine-epdlab: the stock kernel's /dev/ebc: mainline only\n"); return 1; }
     int bat = battery_percent();
     if (!dry && bat >= 0 && bat < MIN_BATTERY) {
@@ -1165,7 +1206,7 @@ int main(int argc, char **argv)
         sleep(1);
         return ctl_send("full\n") ? 1 : 0;
     }
-    fprintf(stderr, "usage: glassine-epdlab start melt|melthist|dc|static|arrival|grey|grey2|topup|heal [SEED] [dry] | status | judge [t0|t10] LABEL... | key | end\n");
+    fprintf(stderr, "usage: glassine-epdlab start melt|melthist|meltshake|dc|static|arrival|grey|grey2|topup|heal [SEED] [dry] | status | judge [t0|t10] LABEL... | key | end\n");
     return 2;
 }
 #endif

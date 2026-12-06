@@ -25,7 +25,7 @@ Mainline kernel only (the userspace engine). The epdlab refuses on the stock ker
 | `glassine-epdlab key` | the plan (which cell is which) and the score per condition and per judgment time |
 | `glassine-epdlab end` | rails on (`dry=off`) and a full refresh |
 
-Suites: `melt`, `melttest`, `melthist`, `melthisttest`, `dc`, `dctest` (below), `static`, `arrival`, `grey`, `grey2`, `topup`, `heal`
+Suites: `melt`, `melttest`, `melthist`, `melthisttest`, `meltshake`, `meltshaketest`, `dc`, `dctest` (below), `static`, `arrival`, `grey`, `grey2`, `topup`, `heal`
 (the header comment of `src/glassine-epdlab.c` describes the older ones).
 `src/glassine-epdlab-photo.py` measures a run from a photo against the GC16 grey
 strip under the grid.
@@ -244,6 +244,68 @@ unevenly).
 `melthisttest` is the same with a 3-step history, rests 0 / 4 / 12 frames, R's rest 20 frames,
 2 cells per condition: about 1 s of drive, a pipeline check.
 
+### Results
+
+Run on the device 2026-12-06 (seed 7, 945 frames, 0 late, valid), judged blind at T0 and T10
+(the two judgments were identical):
+
+| Condition | Cells | Marked | Said |
+|---|---|---|---|
+| `R` (rail by GC16, 10 s rest) | 5 | 5 / 5 | all gritty: the dither is still visible (cell D1 "could almost be both") |
+| `H0` | 5 | 5 / 5 | all cloudy: dither gone, greys mottled |
+| `H1` | 5 | 5 / 5 | all cloudy |
+| `H3` | 5 | 5 / 5 | all cloudy |
+| `F` (GC16) | 3 | 0 / 3 | "pretty perfect" |
+| `D` (dither kept) | 2 | 2 / 2 | gritty (E6 "clearly still sharply dithered") |
+
+- Nothing changed over the 10 minutes. The label bar at the bottom also looked cloudy.
+- The rest (0 / 1 / 3 s) made no difference between `H0`, `H1` and `H3`.
+- Hypothesis, not tested: from clean rails (`R`, no history) the melt is too weak to blend the
+  dither; with the A2 history it blends, but every pixel's different history gives a different
+  response, hence the mottling. The `meltshake` suite below tests whether an equal, recent,
+  DC-balanced history gives a smooth grey.
+
+## Suite `meltshake`: does an equal recent history before the melt give a smooth grey?
+
+The question: in `melthist`, a clean rail (`R`) left the dither visible and the mixed A2 history
+(`H0`..`H3`) blended it but mottled it. If the blending needs a recent history and the mottling
+comes from each pixel's different one, then a history that is the same for every pixel should
+blend without mottling. Cells, bands, dither, the own-curve melt (no hammer) and the way every
+melt starts together at `a0` are `melthist`'s.
+
+Every arm except `F` and `D` starts like `R`: the pattern set on the rails with the waveform's
+own GC16, then the same rest of about 10 s, so every pixel starts with no history. Then the
+**shake**: N round trips in which every pixel of the cell, black or white, goes to the opposite
+rail and back to its own rail with the waveform's real A2 transitions (a black pixel: black ->
+white, then white -> black; a white one the other way round). A rail-to-rail A2 transition takes
+the waveform's own frame count (the same number as the history's steps use, `A` frames, about 10),
+so a round trip is 2 A frames, with no gap between the transitions, and the net drive of a
+round trip is zero for every pixel (the log line `shake:` shows the net, which must be 0).
+The melt follows at once, with no rest. The shakes end at `a0` (the fewer round trips, the
+later they start, so the rest before the shake is 10 s plus the missing trips).
+
+| Condition | Cells | Before the melt |
+|---|---|---|
+| `S0` | 5 | no shake: the same as `melthist`'s `R` (the link to that run) |
+| `S1` | 5 | 1 round trip |
+| `S2` | 5 | 2 round trips |
+| `S4` | 5 | 4 round trips |
+| `S8` | 5 | 8 round trips |
+| `F` | 3 | `melthist`'s history ending at `a0`, then the GC16 (the flashing reference) |
+| `D` | 2 | the same history, then nothing (the dither stays; the texture control) |
+
+30 cells, 5 empty. Timeline of the full suite: GC16 38 frames + 850 idle + 8 round trips of 2 A
+frames = `a0` about 1048 (A = 10 frames at 24 C: the shakes are 20 frames per trip; the GC16 and A
+lengths depend on the waveform and temperature), then the arms: `F`'s GC16 38 frames, the own-curve
+melts at most 5. About 1086 frames: about 12.8 s of drive (plus about 12 s calibration), then
+about 10 minutes of waiting for the second judgment. `meltshaketest` is the same with a 3-step history, a rest of 20
+frames and 0 / 1 / 2 / 3 / 4 round trips, 2 cells per condition: about 1 s of drive, a pipeline check.
+
+Judging, the key and the photo tool are as in `melt`. The reading: smooth cells that grow with the
+number of round trips mean an equal history is the fix (and how many trips it takes); cloudy cells
+at every N mean the mottling is not the history's difference but the melt drive itself; `S0` marked
+as gritty again confirms the link to `melthist`.
+
 ## Run sheet
 
 On the device, as root, with the session running on the mainline kernel, charged to
@@ -265,6 +327,7 @@ glassine-epdlab key                                 # (a dry plan; no need to ju
 glassine-epdlab start dc 7                          # prints the expected time, then waits ~12 min
 glassine-epdlab start melt 7                        # the melt suite: ~7 s of drive (the dither melt; see the section)
 glassine-epdlab start melthist 7                    # the melt history suite: ~10.5 s of drive
+glassine-epdlab start meltshake 7                   # the shake suite: ~12.8 s of drive
 
 # 4. T0: look at once, judge. Write down the labels that look greyer OR lighter than white
 #    (melt: the labels with visible dither texture or a clearly different tone)
