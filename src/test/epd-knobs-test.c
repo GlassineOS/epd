@@ -72,6 +72,11 @@ static void ref_apply(const char *cmd, epd_stream *eng)
     /* DC payback (every claim): atoi clamped 0..48 */
     if ((v = strstr(cmd, "dc_pay_run="))) { int n = atoi(v + 11); __atomic_store_n(&epd_dc_pay_run, n < 0 ? 0 : n > 48 ? 48 : n, __ATOMIC_RELAXED); }
     if ((v = strstr(cmd, "dc_pay_full="))) { int n = atoi(v + 12); __atomic_store_n(&epd_dc_pay_full, n < 0 ? 0 : n > 48 ? 48 : n, __ATOMIC_RELAXED); }
+    if ((v = strstr(cmd, "dc_pay_flash="))) { int n = atoi(v + 13); __atomic_store_n(&epd_dc_pay_flash, n < 0 ? 0 : n > 48 ? 48 : n, __ATOMIC_RELAXED); }
+    if ((v = strstr(cmd, "run_end="))) {    /* melt | gc16 (the policy's flash | partial are its own) */
+        if (!strncmp(v + 8, "gc16", 4)) __atomic_store_n(&epd_run_melt, 0, __ATOMIC_RELAXED);
+        else if (!strncmp(v + 8, "melt", 4)) __atomic_store_n(&epd_run_melt, 1, __ATOMIC_RELAXED);
+    }
     if ((v = strstr(cmd, "dc_pay_sleep="))) { int n = atoi(v + 13); __atomic_store_n(&epd_dc_pay_sleep, n < 0 ? 0 : n > 96 ? 96 : n, __ATOMIC_RELAXED); }
     if (strstr(cmd, "drive_overlap=on")) __atomic_store_n(&epd_stream_drive_overlap, 1, __ATOMIC_RELAXED);
     if (strstr(cmd, "drive_overlap=off")) __atomic_store_n(&epd_stream_drive_overlap, 0, __ATOMIC_RELAXED);
@@ -163,6 +168,11 @@ static int ref_env(const char *var)
         n = v ? atoi(v) : !strcmp(var, "GLASSINE_DC_PAY_RUN") ? 4 : 48;
         return n < 0 ? 0 : n > 48 ? 48 : n;
     }
+    if (!strcmp(var, "GLASSINE_DC_PAY_FLASH")) {
+        n = v ? atoi(v) : 16;
+        return n < 0 ? 0 : n > 48 ? 48 : n;
+    }
+    if (!strcmp(var, "GLASSINE_RUN_END")) return !(v && !strcmp(v, "gc16"));
     if (!strcmp(var, "GLASSINE_DC_PAY_SLEEP")) {
         n = v ? atoi(v) : 96;
         return n < 0 ? 0 : n > 96 ? 96 : n;

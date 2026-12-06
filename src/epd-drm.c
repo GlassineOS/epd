@@ -2773,7 +2773,7 @@ static void stag_warm(epd_stream *s)
 static int stag_exact(int mode)
 {
     int b = EPD_MODE_BASE(mode);
-    return b == EPD_GC16 || b == EPD_GL16 || b == EPD_DU4;
+    return b == EPD_GC16 || b == EPD_GL16 || b == EPD_DU4 || b == EPD_MELT;
 }
 /* who drives an update (design 3.2): the lanes, where they are available, a
  * motion step and a black/white partial that touches a line they hold or
@@ -3459,7 +3459,7 @@ static int view_frames_free(const struct eng_view *v, epd_rect r, const struct i
             if (!rect_clip(&q)) continue;
             int b = EPD_MODE_BASE(m->mode), len = m->mode >> 8;
             if (b == EPD_A2_OR_DU) b = EPD_A2;
-            frames = b == EPD_A2 && len > 0 ? len : b >= 0 && b < 16 ? v->est[m->full != 0][b] : 10;
+            frames = b == EPD_A2 && len > 0 ? len : b >= 0 && b < 16 ? v->est[m->full != 0 && m->full != EPD_FULL_WIN][b] : 10;
         }
         if (!rects_overlap(q, r)) continue;
         int b = 0;
@@ -4274,7 +4274,7 @@ static uint32_t stream_submit(epd_stream *s, epd_rect r, int mode, int full, int
     if (r.x + r.w > EPD_W) r.w = EPD_W - r.x;
     if (r.y + r.h > EPD_H) r.h = EPD_H - r.y;
     if (r.w <= 0 || r.h <= 0 || !s->g) return 0;
-    if (full == 2) {
+    if (EPD_FULL_IS_FLASH(full)) {
         /* a flash of the stale pixels (a run's end): the lanes drive a word (8 px) and the lead (8 px) past
          * the update they carry, so up to 16 px around a moved box are stale too (DC up to ~100 frames,
          * epd-resid-test); only stale pixels are driven, so the wider rect costs nothing elsewhere */

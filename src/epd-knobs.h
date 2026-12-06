@@ -61,6 +61,8 @@ enum { EPD_KN_LIVE, EPD_KN_OPEN };
     X(epd_claim_tail16,   -1, 1, "", EPD_KN_WORD, EPD_KN_KEEP, 0, "0|1", "GLASSINE_CLAIM_TAIL16", EPD_KN_OPEN) \
     X(epd_finish_mask,    -1, 1, "", EPD_KN_WORD, EPD_KN_KEEP, 0, "0|1", "GLASSINE_FINISH_MASK", EPD_KN_OPEN) \
     X(epd_dc_pay_run,     -1, 4, "dc_pay_run", EPD_KN_INT, 0, 48, "", "GLASSINE_DC_PAY_RUN", EPD_KN_LIVE) /* (DC payback in a GC16's black phase: most frames per pixel in a partial GC16 or an area flash, e.g. the run end's; 0 = off) */ \
+    X(epd_dc_pay_flash,   -1, 16, "dc_pay_flash", EPD_KN_INT, 0, 48, "", "GLASSINE_DC_PAY_FLASH", EPD_KN_LIVE) /* (as dc_pay_run, for the GC16s of a window or app change: the policy's flash of the window being repainted and its big-change GC16 (epd_submit full 4 / 5); 0 = off) */ \
+    X(epd_run_melt,        1, 1, "run_end", EPD_KN_WORD, EPD_KN_KEEP, 0, "gc16|melt", "GLASSINE_RUN_END", EPD_KN_LIVE) /* (how a motion run ends: melt = DBK, the dithered picture melts into its greys with no flash (EPD_MELT); gc16 = the GC16 (partial or area flash) the policy's run_end picks. The policy's own run_end=flash|partial words are its parser's, not this row's) */ \
     X(epd_dc_pay_sleep,   -1, 96, "dc_pay_sleep", EPD_KN_INT, 0, 96, "", "GLASSINE_DC_PAY_SLEEP", EPD_KN_LIVE) /* (as dc_pay_run, for the sleep screen's full refresh (the daemon's "sleep"; nobody watches it); 0 = off) */ \
     X(epd_dc_pay_full,    -1, 48, "dc_pay_full", EPD_KN_INT, 0, 48, "", "GLASSINE_DC_PAY_FULL", EPD_KN_LIVE) /* (as dc_pay_run, for a full-panel GC16 (the top bar's refresh); 0 = off) */ \
     X(epd_dmabuf_partial, -1, -1, "", EPD_KN_FN, 0, 0, "", "GLASSINE_DMABUF_PARTIAL", EPD_KN_OPEN) /* (-1 probed at the first sync; env 0: never) */ \

@@ -128,12 +128,13 @@ static void send(policy *p, actions *o, box b, int wf, int mode, int64_t now) { 
  * G_FOREIGN ends the tail, G_OWN (the run end's, the tail's) keeps it,
  * G_NONE (a run's own GC16 step) is neither */
 enum { G_NONE, G_FOREIGN, G_OWN };
-static void send_gc16(policy *p, actions *o, box b, int mode, int who, int64_t now)
+static void send_gc16n(policy *p, actions *o, box b, int mode, int who, int n, int64_t now)
 {
-    send_n(p, o, b, WF_GC16, mode, 0, now);
+    send_n(p, o, b, WF_GC16, mode, n, now);
     if (who != G_NONE) p->last_gc16 = now;
     if (who == G_OWN) p->last_own_gc16 = now;
 }
+static void send_gc16(policy *p, actions *o, box b, int mode, int who, int64_t now) { send_gc16n(p, o, b, mode, who, 0, now); }
 static void send_n(policy *p, actions *o, box b, int wf, int mode, int n, int64_t now)
 {
     if (wf == WF_DU) p->last_du = now;
@@ -805,7 +806,7 @@ static void cleanup(policy *p, int64_t now, actions *out)
             list_drop_inside(&p->dirty, rb);
         }
         grab(out, rb);
-        send_gc16(p, out, rb, flash ? M_AREA : M_PART, who, now);
+        send_gc16n(p, out, rb, flash ? M_AREA : M_PART, who, SEND_MELT, now);   /* (the daemon: run_end=melt paints the DBK melt, gc16 this GC16) */
         list_drop_inside(&p->ptr_dirty, rb);
     }
     /* ink_clean=damage: the strokes' cleanup is a DU of the app's content (it
@@ -1383,15 +1384,15 @@ static int burst(policy *p, const burst_in *in, actions *out)
             inb = box_union(inb, box_clip(ch.b[i], in->pwin));
             if (!box_inside(ch.b[i], in->pwin)) outb = box_union(outb, ch.b[i]);
         }
-        send_gc16(p, out, box_empty(inb) ? all : inb, M_AREA, G_FOREIGN, t);
-        if (!box_empty(inb) && !box_empty(outb)) send_gc16(p, out, outb, M_PART, G_FOREIGN, t);
+        send_gc16n(p, out, box_empty(inb) ? all : inb, M_AREA, G_FOREIGN, SEND_WFLASH, t);
+        if (!box_empty(inb) && !box_empty(outb)) send_gc16n(p, out, outb, M_PART, G_FOREIGN, SEND_WFLASH, t);
         gc16_cleans(p, &ch);
         return how;
     }
     case R_CALM_LARGE:
     case R_GC16:
         if (hinted(p, t) && pm != PM_QUALITY && !single(p)) how = fast_exact(p, out, &ch, t);
-        else send_gc16(p, out, all, M_PART, G_FOREIGN, t);
+        else send_gc16n(p, out, all, M_PART, G_FOREIGN, SEND_WFLASH, t);
         gc16_cleans(p, &ch);
         return how;
     default:                                    /* R_DU */

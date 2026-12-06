@@ -111,6 +111,7 @@
 #include "epd-drm.h"
 #include "epd-adapter.h"
 #include "epd-dither.h"
+#include "epd-melt.h"
 
 #define PW EPD_W                /* panel, landscape */
 #define PH EPD_H
@@ -523,32 +524,13 @@ static int melt_kind(const char *c)
     return -1;
 }
 
-/* the own curves (photo-measured at 24 C, GC16 levels, 30 = white; points n frames -> level):
- * n black frames from the calibrated white, n white frames from black. Linear between the points,
- * the last two (8 frames) extended by a guess. They are approximate on purpose. */
-static const double cur_from_white[][2] = { { 0, 30 }, { 1, 30 }, { 2, 26 }, { 4, 17 }, { 6, 10 }, { 8, 7 } };
-static const double cur_from_black[][2] = { { 0, 0 }, { 1, 12 }, { 2, 17 }, { 4, 25 }, { 6, 28 }, { 8, 29 } };
-#define NCUR 6
-#define MELT_NMAX 8
-
-static double own_level(int rail, int n)
-{
-    const double (*c)[2] = rail ? cur_from_white : cur_from_black;
-    if (n <= 0) return c[0][1];
-    if (n >= c[NCUR - 1][0]) return c[NCUR - 1][1];
-    for (int i = 1; i < NCUR; i++)
-        if (n <= c[i][0]) return c[i - 1][1] + (c[i][1] - c[i - 1][1]) * (n - c[i - 1][0]) / (c[i][0] - c[i - 1][0]);
-    return c[NCUR - 1][1];
-}
-
-/* the frame count that lands nearest the level (ties: fewer frames) */
-static int own_n(int rail, int level)
-{
-    int best = 0;
-    for (int n = 1; n <= MELT_NMAX; n++)
-        if (fabs(own_level(rail, n) - level) < fabs(own_level(rail, best) - level) - 1e-9) best = n;
-    return best;
-}
+/* the own curves and own_n: epd-melt.h (shared with the engine's EPD_MELT) */
+#define cur_from_white epd_cur_from_white
+#define cur_from_black epd_cur_from_black
+#define NCUR EPD_NCUR
+#define MELT_NMAX EPD_MELT_NMAX
+#define own_level epd_own_level
+#define own_n epd_own_n
 
 static int melt_gray(int level) { return 255 - 17 * (30 - level) / 2; }       /* (g >> 4) * 2 == level */
 

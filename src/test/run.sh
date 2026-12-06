@@ -116,6 +116,13 @@ for st in arrays packed check; do
     [ "$h" = "$ph" ] || { echo "epd-pay hash: FAIL: $st differs: $h vs $ph"; false; }
 done
 echo "epd-pay: arrays, packed and check states drive identical frames ($ph)"
+# EPD_MELT, the run end's DBK melt: the table (== meltdark's DBK, GC16's elsewhere), the dithered picture ends on its greys,
+# the DC record counts the A2 to black and the melt, a motion step during it, on both states
+c -I.. -o $B/epd-melt-test ../epd-engine.c epd-melt-test.c -lpthread -lm
+for m in arrays packed; do
+    GLASSINE_CLAIM_STATE=$m $B/epd-melt-test "$WBF" > "$V/melt.log" 2>&1 || { grep FAIL "$V/melt.log"; echo "epd-melt ($m): FAIL"; false; }
+done
+echo "epd-melt: $(grep -c '^ok' "$V/melt.log") checks ok (arrays, packed state)"
 # the fold (submit): overlapping not started updates collapse into one; drained, the panel = the content plane
 c -I.. -o $B/epd-fold-test ../epd-engine.c epd-fold-test.c
 for pb in - payback; do

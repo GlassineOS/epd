@@ -47,7 +47,12 @@
 #define EPD_LUT_CUTS 9          /* cut tables cached per mode: 0..8 frames off */
 
 /* WBF modes (mode_version 0x19 order, spec) */
-enum { EPD_INIT = 0, EPD_DU = 1, EPD_GC16 = 2, EPD_GL16 = 3, EPD_A2 = 6, EPD_DU4 = 7 };
+enum { EPD_INIT = 0, EPD_DU = 1, EPD_GC16 = 2, EPD_GL16 = 3, EPD_A2 = 6, EPD_DU4 = 7,
+       /* pseudo-mode (a slot of the cache, not a WBF mode): the way a motion run ends (epd-melt.h): GC16's
+        * table with the cells of a grey target from a rail replaced by the DBK melt (a one-way partial
+        * drive, no flash). Exact like GC16 (its pixels show their content grey); no DC payback (that
+        * is GC16's black stretch). Frames: epd_melt_table */
+       EPD_MELT = 8 };
 /* pseudo-mode: decided when the update starts (the old levels are known then):
  * A2 (10 frames at 24 C, the WBF's real A2, not slot
  * 22) if every pixel goes black/white -> black/white, else DU. A2 leaves more
@@ -102,6 +107,7 @@ typedef struct {
     int kept;                               /* started in part, its rest waits for payback pixels */
     int flash;                              /* full == 2 at submit: only stale or changed pixels (full = 1) */
     int sleep;                              /* full == 3 at submit: the sleep screen's refresh (full = 1; dc_pay_sleep) */
+    int wflash;                             /* full == 4 / 5 at submit: a window flash or a big-change GC16 (full = 0 / 2; dc_pay_flash) */
     /* with pixel ops (epd_set_pixel_ops): the run slots whose pixels over r
      * head elsewhere than its target (it waits for them); found by the query
      * when bvalid is 0, kept up to date by claims over r (bvalid 0) and
@@ -715,6 +721,11 @@ void epd_levels(uint8_t *d, const uint8_t *s, int n);
  * full = 3: a full-panel update as 1, for the sleep screen (nobody watches it):
  * its DC payback cap is dc_pay_sleep, not dc_pay_full. Returns its id, 0 if empty or the queue is full. */
 uint32_t epd_submit(epd_engine *e, epd_rect r, int mode, int full);
+/* full = 4 / 5: as 0 / 2 (a partial update, a flash of the stale pixels) for the GC16s of a window
+ * or app change (the policy's flash of the window being repainted, a big-change GC16): their DC
+ * payback cap is dc_pay_flash, not dc_pay_run. */
+#define EPD_FULL_WIN 4
+#define EPD_FULL_IS_FLASH(f) ((f) == 2 || (f) == 5)
 /* a pen piece (ink first, design 4.6 part 1): as epd_submit, but it never
  * waits behind an earlier pending update's rect (the order rule), starts at
  * once on every pixel of its rect that is idle in W whatever runs or waits

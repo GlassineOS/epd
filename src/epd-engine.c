@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "epd-engine.h"
+#include "epd-melt.h"
 #ifdef __linux__                                /* (W as a dma-buf) */
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -818,7 +819,7 @@ static int owed_dup(epd_engine *e, epd_rect r)
     for (int i = 0; i < e->npend; i++) {
         const epd_pend *p = &e->pend[i];
         int b = EPD_MODE_BASE(p->mode);
-        if ((b == EPD_GC16 || b == EPD_GL16) && rect_within(r, p->r)) { e->owed_dup++; return 1; }
+        if ((b == EPD_GC16 || b == EPD_GL16 || b == EPD_MELT) && rect_within(r, p->r)) { e->owed_dup++; return 1; }
     }
     return 0;
 }
@@ -864,7 +865,7 @@ static int fold_rank(int mode)
 {
     switch (EPD_MODE_BASE(mode)) {
     case EPD_INIT: return 6;
-    case EPD_GC16: case EPD_GL16: return 5;
+    case EPD_GC16: case EPD_GL16: case EPD_MELT: return 5;
     case EPD_DU4: return 4;
     case EPD_DU: return 3;
     case EPD_A2_OR_DU: return 2;
@@ -955,6 +956,8 @@ static void fold(epd_engine *e, epd_rect *rp, int *modep, int *fullp, int *flash
 static uint32_t submit_x(epd_engine *e, epd_rect r, int mode, int full, int ink)
 {
     if (!clip(&r) || e->npend >= EPD_MAX_PENDING) return 0;
+    const int wflash = full == EPD_FULL_WIN || full == EPD_FULL_WIN + 1;
+    if (wflash) full = full == EPD_FULL_WIN ? 0 : 2;
     int flash = full == 2, sleep = full == 3;
     full = full != 0;
     /* non-blocking payback: a cut-A2 step takes in every update that waits for
@@ -986,7 +989,7 @@ static uint32_t submit_x(epd_engine *e, epd_rect r, int mode, int full, int ink)
         epd_pend *q = &e->pend[i];
         int same = q->mode == mode || (e->nonblock && a2_step(q->mode, q->full) && a2_step(mode, full) &&
                                        EPD_MODE_BASE(q->mode) == EPD_MODE_BASE(mode));   /* cut A2: any length */
-        if (!same || q->job || q->ink != ink || q->full != full || q->flash != flash || q->sleep != sleep || q->r.x < r.x || q->r.y < r.y ||
+        if (!same || q->job || q->ink != ink || q->full != full || q->flash != flash || q->sleep != sleep || q->wflash != wflash || q->r.x < r.x || q->r.y < r.y ||
             q->r.x + q->r.w > r.x + r.w || q->r.y + q->r.h > r.y + r.h) continue;
         int between = 0;
         for (int j = i + 1; j < e->npend && !between; j++) between = overlap(e->pend[j].r, q->r);
@@ -1003,7 +1006,7 @@ static uint32_t submit_x(epd_engine *e, epd_rect r, int mode, int full, int ink)
      * later pending update overlaps the union (ordering) or the union gets large. */
     for (int i = e->npend - 1; i >= 0; i--) {
         epd_pend *q = &e->pend[i];
-        if (q->mode != mode || q->job || q->ink != ink || q->full != full || q->flash != flash || q->sleep != sleep || passes(q, r, 0)) continue;
+        if (q->mode != mode || q->job || q->ink != ink || q->full != full || q->flash != flash || q->sleep != sleep || q->wflash != wflash || passes(q, r, 0)) continue;
         epd_rect g = { q->r.x - EPD_MERGE_GAP, q->r.y - EPD_MERGE_GAP,
                        q->r.w + 2 * EPD_MERGE_GAP, q->r.h + 2 * EPD_MERGE_GAP };
         if (!overlap(g, r)) continue;
@@ -1021,7 +1024,7 @@ static uint32_t submit_x(epd_engine *e, epd_rect r, int mode, int full, int ink)
     }
     epd_pend *p = &e->pend[e->npend++];
     p->r = r; p->mode = mode; p->full = full; p->id = e->next_id++;
-    p->kept = 0; p->flash = flash; p->sleep = sleep; p->bvalid = 0; p->job = 0; p->ink = ink;
+    p->kept = 0; p->flash = flash; p->sleep = sleep; p->wflash = wflash; p->bvalid = 0; p->job = 0; p->ink = ink;
     p->lw = e->lines_busy && !epd_bw_partial(mode, full) && e->lines_busy(e->lines_busy_ctx, r, 1, NULL);
     if (!e->next_id) e->next_id = 1;
     return p->id;
@@ -1043,6 +1046,19 @@ static const uint8_t *lut(epd_engine *e, int full, int mode, int a2len, int *nfr
     int t = epd_wbf_temp_index(&e->wbf, e->celsius);
     int c = mode == EPD_DU ? e->cut : 0;
     if (mode < 0 || mode >= 16 || t < 0 || t >= 64) return NULL;
+    if (mode == EPD_MELT) {             /* GC16's table, the rail -> grey cells melted (epd-melt.h) */
+        if (!e->lutcache[full][mode][t][0]) {
+            int ng, na, n;
+            const uint8_t *g = lut(e, full, EPD_GC16, 0, &ng), *a = lut(e, full, EPD_A2, 0, &na);
+            if (!g || !a) return NULL;
+            uint8_t *f = epd_melt_table(g, ng, a, na, &n);
+            if (!f) return NULL;
+            e->lutcache[full][mode][t][0] = f;
+            e->lutframes[full][mode][t][0] = n;
+        }
+        *nframes = e->lutframes[full][mode][t][0];
+        return e->lutcache[full][mode][t][0];
+    }
     if (mode == EPD_A2 && a2len > 0) {
         int n0;
         if (!lut(e, full, mode, 0, &n0)) return NULL;
@@ -1561,7 +1577,7 @@ static void gather_bw_apply(int16_t *restrict dc, uint8_t *restrict op, const ui
 }
 
 /* modes whose run leaves a pixel exactly at its level (no ghost, no cut) */
-static int exact_mode(int m) { m = EPD_MODE_BASE(m); return m == EPD_GC16 || m == EPD_GL16; }
+static int exact_mode(int m) { m = EPD_MODE_BASE(m); return m == EPD_GC16 || m == EPD_GL16 || m == EPD_MELT; }
 
 /* e->stale for a claimed row: the pixels runs oa / od / heal hb took now are
  * stale unless their mode is exact (va / vd: 1 = stale). Branch-free */
@@ -3816,9 +3832,10 @@ static void pay_part2(void *arg, int i)
 static int pay_pass(epd_engine *e, const epd_pend *p, const epd_claim_plan *pl, const claim_runs *cr, const epd_claim_out *out, paypass *pp)
 {
     const int sl = p->sleep && p->full && !p->flash;           /* (the sleep screen's refresh: nobody watches it) */
-    int *cp = sl ? &epd_dc_pay_sleep : p->full && !p->flash ? &epd_dc_pay_full : &epd_dc_pay_run;
+    const int wf = p->wflash && !sl && !(p->full && !p->flash);         /* (a window flash or a big-change GC16: dc_pay_flash) */
+    int *cp = sl ? &epd_dc_pay_sleep : p->full && !p->flash ? &epd_dc_pay_full : wf ? &epd_dc_pay_flash : &epd_dc_pay_run;
     int cap = __atomic_load_n(cp, __ATOMIC_RELAXED);
-    if (cap < 0) cap = sl ? KNOB_DEF(epd_dc_pay_sleep) : p->full && !p->flash ? KNOB_DEF(epd_dc_pay_full) : KNOB_DEF(epd_dc_pay_run);   /* (not set: the env's or the first value) */
+    if (cap < 0) cap = sl ? KNOB_DEF(epd_dc_pay_sleep) : p->full && !p->flash ? KNOB_DEF(epd_dc_pay_full) : wf ? KNOB_DEF(epd_dc_pay_flash) : KNOB_DEF(epd_dc_pay_run);   /* (not set: the env's or the first value) */
     if (cap <= 0 || EPD_MODE_BASE(cr->ma) != EPD_GC16 || cr->sd >= 0 || cr->sa < 0 || out->x1[EPD_CL_A] < 0) return 0;
     if (cap > PAY_KMAX) cap = PAY_KMAX;
     paytab *m = pay_tab(e, p->full);
