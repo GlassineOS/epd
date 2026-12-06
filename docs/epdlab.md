@@ -429,7 +429,7 @@ rest of 20 frames, 2 cells per condition (a pipeline check).
 Judging: as `meltstrength` (rank the cells, say how the dark bands look). The reading: an arm that
 beats `C` in the dark bands without costing the light band shows what the dark tones need (more
 drive per pixel, a start from black, a longer shake, or a final repaint); if none does, the
-leftover is not a drive-shape problem the lab can reach.
+leftover is not a drive-shape problem these arms can reach.
 
 ## Run sheet
 
