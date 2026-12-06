@@ -384,6 +384,19 @@
  * (0..32; phased per pixel by its blue-noise rank; only in a
  * slot with no real work; counted in the DC record, never
  * gated by it). Default 8; 0 = off; next run
+ * dc_wide=0|1 stagger_ctl 4: the DC record 16 bits (saturating at +-32767)
+ * instead of 8 (+-127). Default 0; next run
+ * dc_pay_rest=N stagger_ctl 4 (0..3, default 0 = off): the maintenance visit
+ * pays a pixel resting at its rail whose rail pays its debt
+ * (white rail: black-ward, black rail: white-ward) N frames
+ * into that rail, every visit while the debt is >= 3 frames.
+ * Wants dc_wide=1 for debts above 127. Next run
+ * dc_pay_sep=0|1 stagger_ctl 4 (default 0): payback frames owed in their own
+ * counter, not the hammer's: a new arrival does not replace
+ * them (hammer frames are paid first). Next run
+ * hammer_sat=M stagger_ctl 4 (0..7, default 4, 0 = off): hammer_idle pulses
+ * stop for a pixel after M pulses since its last arrival
+ * (optical only: never gated by the DC record). Next run
  * gpu_hang_test=1 a test: the next GPU drive frame is not waited for and
  * taken as hung (the abandon), the revive brings the GPU
  * back once it finished (2 s later)

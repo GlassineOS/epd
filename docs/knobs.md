@@ -127,3 +127,59 @@ cycles. A blind panel test found that extra white drive on a saturated white doe
   in words with a candidate, the accumulator planes (`src/test/epd-hammer-idle-test.c` prints
   the CPU twin's time a frame; the GPU pass was compared against the twin, not timed on a panel).
 - `hammer_idle=0` gives the frames of a build without the rule, bit for bit.
+
+## Payback in small parts (stagger_ctl 4; all default off)
+
+A blind panel test (docs/epdlab.md, "Results") found that a lasting one-way drive leaves
+retention that one balanced GC16 does not erase, and that payback given as one block inside the
+GC16 is too blunt. These four knobs pay the DC debt during the motion run instead, in small parts.
+Each is live from the next run, each alone is bit-exact off (the scroll hash in
+`src/test/epd-hammer-idle-test.c` is frozen), and each runs in the CPU twin (`src/epd-bp4.h`) and the
+GPU engine (`src/epd-gpu.c`), compared frame by frame and plane by plane
+(`epd-stagger-test.c`, `STAG_DCWIDE`, `STAG_PAYREST`, `STAG_PAYSEP`, `STAG_HSAT`).
+
+Hard rule, unchanged: the DC record never gates or suppresses the optical hammer. A rail frame has
+two reasons, optical (the pixel is not yet surely saturated) and DC (a debt this rail pays: white-ward
+debt on a black pixel, black-ward debt on a white pixel). Neither gates the other. `hammer_sat` below
+looks only at optical certainty.
+
+- `dc_wide=1` (default 0): the CPU record is 16 bits, saturating at +-32767 (the GPU's cold word
+  already held 16 bits; the planes were 8 bits, +-127). Arm clamps the cold word's record to the
+  same limit, so a record saved in `levels.dc` (int16 a pixel, format unchanged: no version bump) survives a
+  reexec at its full value. Without it a debt above 127 is forgotten. Next run.
+- `dc_pay_rest=N` (default 0 = off, `1..3`): in the maintenance visit (each row once in `M` cycles) a
+  pixel resting at its rail (frames to its rail 0, nothing owed, no arrival waiting) whose rail pays
+  its debt is owed `N` frames into that rail, every visit, while the debt is at least 3 frames (below
+  that it counts as small and is left). The cap is its own (`N`), not `hammer_top`. The frames count
+  in the record like any drive and do not mark the pixel stale (it stays where it is). A resting white
+  pixel with white-ward debt (or black with black-ward) is never touched. With `dc_wide` off the debt
+  is the 8-bit record.
+- `dc_pay_sep=1` (default 0): payback frames owed have their own 2-bit counter and a rail bit,
+  not the hammer's counter. Before, an arrival replaced the owed frames (the counter then held the
+  hammer or the payback, whichever was bigger: `max`). Now the arrival's hammer frames and the payback
+  are kept apart: at the arrival's visit the hammer keeps what it owes and the payback becomes the rest of
+  the same total budget (the sum is what the shared counter held, same cap `pcap`). A payback already owed
+  on the rail the pixel lands on is kept (`max`); owed for the other rail it waits and is not paid on
+  the wrong rail, and is replaced at the arrival's visit. Order when both are owed: the hammer's frames
+  are paid first, then the payback's (frames past the need of a move, at most 2 a cycle, as before).
+- `hammer_sat=M` (default 4, `0` = off, `1..7`; 4 since 2026-12-06: the eye test found the ghosting nearly gone and the scroll smooth): the opportunistic hammer (`hammer_idle`) stops pulsing a
+  pixel after `M` pulses since its last arrival; a new arrival starts the count again. A 3-bit counter
+  a pixel; only optical certainty (the pulses since the pixel last changed) decides, never the record.
+  On a white page it ends the white-ward debt the pulses piled up.
+
+Cost of the knobs on the GPU: the engine's programs are built per knob set (`b4_key` in
+`src/epd-gpu.c`: dc_wide, dc_pay_rest 0..3, dc_pay_sep, hammer_sat on/off; a set is built when the first
+run asks for it and kept). The knobs' code is in the source behind `XDCW`, `XPREST`, `XPSEP`, `XHSAT`; with all
+of them off the program is the text of a build without the knobs (the lead-store row apart), reading and writing
+the same 8 layers: `src/test/run.sh` freezes the hash of that text (`glsl-pp.py`). A first
+version compiled one program for every set (a 16-bit loop with a run-time width, array indexes by uniform) and
+cost the whole panel 50 % more GPU time a frame with every knob off. What each knob adds now:
+
+- `hammer_sat` alone: the pulse count SAT sits in layer 10, read and written only by the words that have a
+  pulse candidate or an arrival (one more fetch there); no other word, no visit pass changes.
+- `dc_wide`: the visit reads and writes layers 8 and 9 of words with an accumulator; the lanes at arm and evict.
+- `dc_pay_sep`, `dc_pay_rest`: the payback counter PW (layer 10 and the spare planes of layers 6 and 7) is read by
+  every word of the drive; `dc_pay_rest` also walks every word of the visit row (no early return).
+
+Eye test suggestion: `dc_wide=1 dc_pay_rest=2 dc_pay_sep=1 hammer_sat=4` with the daily
+`hammer_idle=8 hammer_top=2`.

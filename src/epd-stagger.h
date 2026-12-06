@@ -90,6 +90,8 @@
 #define EPD_STAG_NMAX 15            /* drive frames of a step */
 #define EPD_STAG_DCMAX 30000
 #define EPD_STAG_HIDLE_MAX 32       /* hammer_idle: the most cycles between pulses (the mask table: that many x 64 rows) */
+#define EPD_STAG_DCWIDE 32767       /* dc_wide: the saturation of the wide record */
+#define EPD_STAG_PAYREST_MIN 3      /* dc_pay_rest: the debt (frames) from which a resting pixel is paid */
 #define EPD_STAG_PCAP 7             /* payrule's cap: the odd levels hold b <= 7 */
 
 typedef struct {
@@ -119,6 +121,16 @@ typedef struct {
      * counts in the accumulator like any frame; the DC record never gates it.
      * <= EPD_STAG_HIDLE_MAX */
     int hidle;
+    /* ctl 4 only; all 0 = off (the frames of a build without them, bit for bit).
+     * dcwide: the DC record 16 bits, saturating at +-EPD_STAG_DCWIDE (else 8 bits, +-127).
+     * payrest 1..3: the maintenance visit pays a resting pixel (at its rail, nothing owed,
+     *   no arrival waiting) whose rail pays its debt (white rail: black-ward debt; black rail:
+     *   white-ward debt) payrest frames, every visit while the debt is >= EPD_STAG_PAYREST_MIN.
+     * paysep: the payback frames owed have their own counter (not the hammer's), so a new
+     *   arrival does not replace them; the hammer's frames are paid first.
+     * hsat 1..7: the opportunistic hammer stops for a pixel after hsat pulses since its last
+     *   arrival (optical certainty only: the DC record never decides it). */
+    int dcwide, payrest, paysep, hsat;
     /* phase groups as column stripes : 0 the blue-noise ranks
      * (epd_bn_rank, fine-grained); W > 0: stripes W pixels wide, stripe s in
      * group (epd_stag_srank(s) * G) >> 12 -- the bit-reversed stripe index, so

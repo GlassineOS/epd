@@ -306,6 +306,24 @@ $B/epd-stagger-gpu "$WBF" 120 > "$V/stagger.log" && tail -2 "$V/stagger.log" || 
 # the opportunistic hammer (hammer_idle=8, stagger_ctl 4): the GPU's frames and planes == the twin's, every scenario of the daily layouts
 STAG_GPU_ONLY=1 STAG_CTL4=1 STAG_HIDLE=8 STAG_ONLY=daily GLASSINE_CLAIM_STATE=packed $B/epd-stagger-gpu "$WBF" 120 > "$V/stagger-hidle.log" &&
     { echo "hammer_idle=8: the GPU against the twin: $(grep '^GPU vs CPU' "$V/stagger-hidle.log" | tail -1)"; } || skip77 "$V/stagger-hidle.log"
+# the payback knobs (dc_wide, dc_pay_rest, dc_pay_sep, hammer_sat), each alone and all together with hammer_idle=8: the GPU's frames and planes
+# (the 16-bit record, the owed counter, the pulse count) == the twin's, every scenario of the daily layouts
+for kn in "STAG_DCWIDE=1" "STAG_PAYREST=3 STAG_DCWIDE=1 STAG_DCSEED=30" "STAG_PAYSEP=1 STAG_DCSEED=30" "STAG_HSAT=3" "STAG_DCWIDE=1 STAG_PAYREST=2 STAG_PAYSEP=1 STAG_HSAT=2 STAG_DCSEED=30"; do
+    env $kn STAG_GPU_ONLY=1 STAG_CTL4=1 STAG_HIDLE=8 STAG_ONLY=daily GLASSINE_CLAIM_STATE=packed $B/epd-stagger-gpu "$WBF" 120 > "$V/stagger-kn.log" &&
+        { echo "$kn: the GPU against the twin: $(grep '^GPU vs CPU' "$V/stagger-kn.log" | tail -1); $(grep '^knobs:' "$V/stagger-kn.log" | tail -1)"; } || skip77 "$V/stagger-kn.log"
+done
+# the knob set changing from one run to the next (each scenario another one: the programs switch, the lanes' state carries over)
+STAG_ROTATE=1 STAG_GPU_ONLY=1 STAG_CTL4=1 STAG_HIDLE=8 STAG_DCSEED=30 STAG_ONLY=daily GLASSINE_CLAIM_STATE=packed $B/epd-stagger-gpu "$WBF" 120 > "$V/stagger-rot.log" &&
+    { echo "knob sets rotating per run: the GPU against the twin: $(grep '^GPU vs CPU' "$V/stagger-rot.log" | tail -1)"; } || skip77 "$V/stagger-rot.log"
+# the ctl 4 programs per knob set (b4_key): every one of the 32 sets builds, and the all-off programs are the text of a build
+# without the payback knobs (the preprocessed visit, lane and drive sources, 4 KIDLE / DIRECT forms: frozen hash)
+c -DEPD_GPU -I/usr/include/libdrm -o $B/epd-gpu-variants ../epd-engine.c ../epd-stagger.c epd-gpu-variants-test.c -lEGL -lpthread
+r=0; GLASSINE_CLAIM_STATE=packed $B/epd-gpu-variants "$WBF" "$V/b4-src.txt" > "$V/variants.log" 2>&1 || r=$?
+[ -s "$V/b4-src.txt" ] || { tail -20 "$V/variants.log"; false; }
+oh=$(for k in 0 1; do for d in 0 1; do ${PYTHON:-python3} glsl-pp.py "$V/b4-src.txt" $k $d XDCW=0 XPREST=0 XPSEP=0 XHSAT=0 XPW=0 XPX=0; done; done | sha256sum | cut -c1-16)
+[ "$oh" = f33145480ce87ec1 ] || { echo "epd-gpu-variants: FAIL: the all-off programs' text changed ($oh, frozen f33145480ce87ec1: the programs of a build without the payback knobs)"; false; }
+echo "epd-gpu-variants: the all-off programs are the frozen text ($oh)"
+if [ $r = 0 ] || [ $r = 77 ]; then tail -1 "$V/variants.log"; else tail -20 "$V/variants.log"; false; fi
 # the stream's stagger in the device configuration (lanes, ctl 4, the blue noise, pay=panel) on the
 # fake DRM device: its own checks (check frames 0 bad, lanes armed, no evict waited out); timed, so a
 # behaviour check, not a reference value
