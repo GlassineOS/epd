@@ -48,6 +48,8 @@ static int clipr(epd_rect *r)
     if (r->y + r->h > PH) r->h = PH - r->y;
     return r->w > 0 && r->h > 0;
 }
+/* (the run end's melt, EPD_MELT, is an exact GC16-like update) */
+static int is_gc(int mode) { return EPD_MODE_BASE(mode) == EPD_GC16 || EPD_MODE_BASE(mode) == EPD_MELT; }
 static uint32_t add(epd_rect r, int mode, int full, int owed)
 {
     if (!clipr(&r) || nu == NUPD) return 0;
@@ -66,12 +68,12 @@ static int bw(uint8_t g) { return g >> 4 == 0 || g >> 4 == 15; }
 static int dur(int i)
 {
     int b = EPD_MODE_BASE(u[i].mode);
-    return b == EPD_GC16 ? (u[i].full ? 1000 : 600) : b == EPD_DU4 ? 250 : b == EPD_DU ? 150 : 50;
+    return b == EPD_GC16 || b == EPD_MELT ? (u[i].full && u[i].full != EPD_FULL_WIN ? 1000 : 600) : b == EPD_DU4 ? 250 : b == EPD_DU ? 150 : 50;
 }
 static void claim(int i)
 {
     epd_rect r = u[i].r, o = { 0, 0, 0, 0 };
-    int exact = EPD_MODE_BASE(u[i].mode) == EPD_GC16, x0 = PW, y0 = PH, x1 = -1, y1 = -1;
+    int exact = is_gc(u[i].mode), x0 = PW, y0 = PH, x1 = -1, y1 = -1;
     for (int y = r.y; y < r.y + r.h; y++)
         for (int x = r.x; x < r.x + r.w; x++) {
             uint8_t g = shadow[(size_t)y * PW + x];
@@ -219,7 +221,7 @@ int main(void)
     int flash = -1;
     tick(120);
     for (int i = 0; i < nu; i++)
-        if (u[i].sub >= t_end && EPD_MODE_BASE(u[i].mode) == EPD_GC16 && !u[i].owed && ov(u[i].r, pr(chr))) { flash = i; break; }
+        if (u[i].sub >= t_end && is_gc(u[i].mode) && !u[i].owed && ov(u[i].r, pr(chr))) { flash = i; break; }
     CHECK(flash >= 0, "the run's end: no GC16 over the run's area within 120 ms");
 
     /* the popup, 120 ms after the run's end */
@@ -247,7 +249,7 @@ int main(void)
     /* the card's DU: out at the popup's paint, claimed as soon as its pixels came free */
     int du = -1;
     for (int i = n_pop; i < n_gone && du < 0; i++)
-        if (EPD_MODE_BASE(u[i].mode) != EPD_GC16 && ov(u[i].r, pr(card))) du = i;
+        if (!is_gc(u[i].mode) && ov(u[i].r, pr(card))) du = i;
     int64_t free_t = 0;
     for (int j = 0; du >= 0 && j < du; j++) if (ov(u[j].r, u[du].r) && u[j].end > free_t) free_t = u[j].end;
     CHECK(du >= 0 && u[du].sub == popup_paint_t, "the card's DU: #%d submitted at %lld (the popup's paint %lld)", du,
@@ -257,7 +259,7 @@ int main(void)
     /* its greys: a GC16 over the card (no owed one), after the DU ran, reading them */
     int gc = -1;
     for (int i = du + 1; du >= 0 && i < n_gone && gc < 0; i++)
-        if (EPD_MODE_BASE(u[i].mode) == EPD_GC16 && !u[i].owed && ov(u[i].r, pr(card))) gc = i;
+        if (is_gc(u[i].mode) && !u[i].owed && ov(u[i].r, pr(card))) gc = i;
     CHECK(gc >= 0 && u[gc].sub >= u[du].claim && u[gc].sub < u[du].claim + 2 * FRAME_MS && u[gc].claim >= u[du].end,
           "the card's greys: GC16 #%d submitted at %lld, claimed %lld; the DU claimed %lld, ran until %lld", gc,
           gc >= 0 ? (long long)u[gc].sub : -1LL, gc >= 0 ? (long long)u[gc].claim : -1LL, du >= 0 ? (long long)u[du].claim : -1LL,
@@ -267,9 +269,9 @@ int main(void)
      * nothing else does: the bars' grabs and GC16s in the same burst go out
      * within a frame (the deferral is per area, not per action list) */
     int bars_late = 0, ngc = 0;               /* (ngc: GC16s after the popup, each behind a grab) */
-    for (int i = n_pop; i < nu; i++) ngc += EPD_MODE_BASE(u[i].mode) == EPD_GC16 && !u[i].owed;
+    for (int i = n_pop; i < nu; i++) ngc += is_gc(u[i].mode) && !u[i].owed;
     for (int i = n_pop; i < n_gone; i++)
-        if (EPD_MODE_BASE(u[i].mode) == EPD_GC16 && !u[i].owed && (ov(u[i].r, pr(bar1)) || ov(u[i].r, pr(bar2))) && !ov(u[i].r, pr(card)))
+        if (is_gc(u[i].mode) && !u[i].owed && (ov(u[i].r, pr(bar1)) || ov(u[i].r, pr(bar2))) && !ov(u[i].r, pr(card)))
             bars_late += u[i].sub > popup_paint_t + FRAME_MS;
     int64_t card_w = du >= 0 ? u[du].claim - popup_paint_t : -1;
     CHECK(!bars_late && ngc > 0 && wsum - wmax <= (unsigned long)(FRAME_MS * (ngc - 1)) && wmax + FRAME_MS >= (unsigned long)card_w && wmax <= (unsigned long)card_w + FRAME_MS,

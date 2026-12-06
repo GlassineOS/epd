@@ -883,6 +883,31 @@ int main(int argc, char **argv)
     printf("A2 at %d C: %d frames (white -> black %d / %d pulses black / white, black -> white %d / %d)\n", C, a2_b2w.n,
            count(&a2_w2b, 1), count(&a2_w2b, 2), count(&a2_b2w, 1), count(&a2_b2w, 2));
 
+    /* 0: the engine's EPD_MELT table (epd-melt.h, the run end) is meltdark's DBK, frame for frame, in the suites' bands */
+    {
+        FILE *wf = fopen(argv[1], "rb");
+        static uint8_t wd[4 << 20];
+        size_t wn = wf ? fread(wd, 1, sizeof wd, wf) : 0;
+        if (wf) fclose(wf);
+        epd_wbf w;
+        uint8_t *gc, *a2f, *tab;
+        int ng, na, nm, bad = 0;
+        if (epd_wbf_load(&w, wd, wn) || (ng = epd_wbf_frames(&w, EPD_GC16, epd_wbf_temp_index(&w, C), &gc)) <= 0 ||
+            (na = epd_wbf_frames(&w, EPD_A2, epd_wbf_temp_index(&w, C), &a2f)) <= 0 || !(tab = epd_melt_table(gc, ng, a2f, na, &nm)))
+            FAIL("epd_melt_table: no tables");
+        else {
+            for (int rail = 0; rail < 2; rail++)
+                for (int b = 0; b < MB; b++) {
+                    const seq *q = &m_dk[DK_BK - 1][rail][b];
+                    for (int k = 0; k < nm; k++)
+                        if ((tab[k * 1024 + (melt_lvl[b] << 5 | (rail ? 30 : 0))] & 3) != (k < q->n ? q->ph[k] : 0)) { bad++; break; }
+                }
+            if (bad) FAIL("the engine's DBK table differs from meltdark's DBK in %d of 8 (rail, band) cells", bad);
+            else printf("epd_melt_table: the engine's run-end table == meltdark's DBK in all 8 (rail, band) cells (%d frames)\n", nm);
+            free(gc); free(a2f); free(tab);
+        }
+    }
+
     /* 1: the layout: in the panel, word-aligned, apart; labels clear of every cell */
     static uint8_t g[PW * PH];
     label_image(g, NULL);

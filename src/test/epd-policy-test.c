@@ -54,15 +54,16 @@ static void ghost_note(box b, int du)
             else if (*g < 255) (*g)++;
         }
 }
-static void send(box b, int wf, int mode)
+static void send_n(box b, int wf, int mode, int n)
 {
     if (wf == WF_DU) last_du = NOW;
     if (wf == WF_GC16) { gc16_box = NOW - gc16_box_t >= GC16_BUSY_MS ? b : box_union(gc16_box, b); gc16_box_t = NOW; }
     if (mode == M_SCREEN) memset(ghost, 0, sizeof ghost);
     else if (wf == WF_DU) ghost_note(b, 1);
     else if (mode == M_AREA) ghost_note(b, 0);
-    rec((action){ A_SEND, b, wf, mode, 0 });
+    rec((action){ A_SEND, b, wf, mode, n });
 }
+static void send(box b, int wf, int mode) { send_n(b, wf, mode, 0); }
 static void set_cut(int n)
 {
     if (n == cut_cur || NOW - last_du < 400) return;
@@ -163,7 +164,7 @@ static int ref_step(int inking, int pend_n, int64_t first_dmg)
             for (int i = k = 0; i < dirty.n; i++)
                 if (!box_inside(dirty.b[i], rb)) dirty.b[k++] = dirty.b[i];
             grab(rb, 0);
-            send(rb, WF_GC16, M_AREA);
+            send_n(rb, WF_GC16, M_AREA, SEND_MELT);   /* (the run end: the daemon's melt) */
             last_gc16 = t;
             dirty.n = k;
         }
@@ -237,12 +238,12 @@ static int ref_burst(boxlist ch, box pwin, int pm)
             in = box_union(in, box_clip(ch.b[i], pwin));
             if (!box_inside(ch.b[i], pwin)) out = box_union(out, ch.b[i]);
         }
-        send(box_empty(in) ? all : in, WF_GC16, M_AREA);
-        if (!box_empty(in) && !box_empty(out)) send(out, WF_GC16, M_PART);
+        send_n(box_empty(in) ? all : in, WF_GC16, M_AREA, SEND_WFLASH);
+        if (!box_empty(in) && !box_empty(out)) send_n(out, WF_GC16, M_PART, SEND_WFLASH);
         last_gc16 = t;
         ref_gc16_cleans(&ch);
     } else if (ch.n && (pm == PM_QUALITY || (burst_auto && maxr / screen > du_max))) {
-        send(all, WF_GC16, M_PART);
+        send_n(all, WF_GC16, M_PART, SEND_WFLASH);
         last_gc16 = t;
         ref_gc16_cleans(&ch);
     } else if (ch.n) {

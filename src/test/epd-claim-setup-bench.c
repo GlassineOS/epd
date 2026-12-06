@@ -29,9 +29,10 @@ static inline void ref_put(epd_engine *e, size_t i, int busy, int dc)
 static int pay_pass_ref(epd_engine *e, const epd_pend *p, const epd_claim_plan *pl, const claim_runs *cr, const epd_claim_out *out, paypass *pp)
 {
     const int sl = p->sleep && p->full && !p->flash;           /* (the sleep screen's refresh: nobody watches it) */
-    int *cp = sl ? &epd_dc_pay_sleep : p->full && !p->flash ? &epd_dc_pay_full : &epd_dc_pay_run;
+    const int wf = p->wflash && !sl && !(p->full && !p->flash);
+    int *cp = sl ? &epd_dc_pay_sleep : p->full && !p->flash ? &epd_dc_pay_full : wf ? &epd_dc_pay_flash : &epd_dc_pay_run;
     int cap = __atomic_load_n(cp, __ATOMIC_RELAXED);
-    if (cap < 0) cap = sl ? KNOB_DEF(epd_dc_pay_sleep) : p->full && !p->flash ? KNOB_DEF(epd_dc_pay_full) : KNOB_DEF(epd_dc_pay_run);   /* (not set: the env's or the first value) */
+    if (cap < 0) cap = sl ? KNOB_DEF(epd_dc_pay_sleep) : p->full && !p->flash ? KNOB_DEF(epd_dc_pay_full) : wf ? KNOB_DEF(epd_dc_pay_flash) : KNOB_DEF(epd_dc_pay_run);   /* (not set: the env's or the first value) */
     if (cap <= 0 || EPD_MODE_BASE(cr->ma) != EPD_GC16 || cr->sd >= 0 || cr->sa < 0 || out->x1[EPD_CL_A] < 0) return 0;
     if (cap > PAY_KMAX) cap = PAY_KMAX;
     paytab *m = pay_tab(e, p->full);

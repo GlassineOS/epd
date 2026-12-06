@@ -145,7 +145,7 @@ static void paint(epd_rect r)
         }
 }
 
-static const int modes[] = { EPD_DU, EPD_GC16, EPD_GL16, EPD_A2_OR_DU, EPD_A2 };
+static const int modes[] = { EPD_DU, EPD_GC16, EPD_GL16, EPD_A2_OR_DU, EPD_A2, EPD_MELT };
 
 int main(int argc, char **argv)
 {
@@ -196,7 +196,7 @@ int main(int argc, char **argv)
         for (int i = 0; i < k; i++) {
             epd_rect r = { rr(-50, EPD_W - 20), rr(-50, EPD_H - 20), rr(8, 700), rr(8, 700) };
             paint(r);
-            epd_submit(&E, r, modes[rr(0, 4)], rr(0, 3) == 0);
+            epd_submit(&E, r, modes[rr(0, 5)], rr(0, 3) == 0);
         }
         for (int i = rr(0, 25); i > 0 && step("random"); i--) ;
     }

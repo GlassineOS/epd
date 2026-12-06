@@ -185,7 +185,10 @@ enum { A_SEND, A_GRAB, A_GRAB_ALL, A_CUT, A_BANNER };
 /* A_GRAB: copy X's pixels of b into the panel buffer (changed ones);
  * A_GRAB_ALL: every pixel of b; A_SEND: SEND_UPDATE b with wf/mode;
  * A_CUT: set the frame cut to n; A_BANNER: draw the "SLEEPING" bar into the buffer */
-/* n: A_CUT the cut; A_SEND with WF_DU: an A2 cut to n frames (0 = none; engine only) */
+/* n: A_CUT the cut; A_SEND with WF_DU: an A2 cut to n frames (0 = none; engine only);
+ * A_SEND with WF_GC16: SEND_* bits (0 = none) */
+#define SEND_WFLASH 1           /* a GC16 of a window or app change (the flash of the window being repainted, the big-change GC16): its DC payback cap is dc_pay_flash */
+#define SEND_MELT 2             /* the GC16 that ends a motion run: the daemon paints the DBK melt instead (run_end=melt, the default) */
 typedef struct { int kind; box b; int wf, mode, n; } action;
 #define MAXACT 48
 typedef struct { action a[MAXACT]; int n; } actions;

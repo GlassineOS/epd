@@ -27,10 +27,12 @@
 #include <unistd.h>
 #include "../epd-bp4.h"
 
+static const unsigned long long FROZEN_ON = 0x5c83c8d235e46182ull;    /* hash of the scenario's frames with payback 12 / 48 on the engine before dc_pay_flash and EPD_MELT */
 static const unsigned long long FROZEN_OFF = 0x59a43f879e82326cull;   /* hash of the scenario's frames on the engine before the payback */
 extern int epd_dc_pay_run __attribute__((weak));
 extern int epd_dc_pay_full __attribute__((weak));
 extern int epd_dc_pay_sleep __attribute__((weak));
+extern int epd_dc_pay_flash __attribute__((weak));
 static void pay_set(int run, int full) { if (&epd_dc_pay_run) { epd_dc_pay_run = run; epd_dc_pay_full = full; } }
 
 static uint8_t img[EPD_W * EPD_H];
@@ -76,7 +78,8 @@ static int flat130(int x, int y) { (void)x; (void)y; return 130; }
 static int ramp(int x, int y) { return (x * 3 + y) % 140 - 20; }
 
 /* the fixed scenario of hash / off: a surplus ramp, white, black full, a flash of grey text, area GC16s */
-static unsigned long long scenario(epd_engine *e)
+static int wfull(int full, int win) { return win ? (full ? EPD_FULL_WIN + 1 : EPD_FULL_WIN) : full; }     /* (0 / 2 as a window flash sends them: 4 / 5) */
+static unsigned long long scenario(epd_engine *e, int win)     /* win: the partial and area GC16s as a window flash would send them (full 4 / 5) */
 {
     unsigned long long h = 0xcbf29ce484222325ull;
     uint32_t r = 12345;
@@ -91,8 +94,8 @@ static unsigned long long scenario(epd_engine *e)
         }
         epd_state_fill(e, EPD_F_STALE, 1);
         epd_rect a = { 250, 150, 1300, 800 };
-        epd_submit(e, a, EPD_GC16, k % 3 == 0 ? 2 : 0); drain(e, &h);
-        epd_submit(e, all, EPD_GC16, 2); drain(e, &h);
+        epd_submit(e, a, EPD_GC16, wfull(k % 3 == 0 ? 2 : 0, win)); drain(e, &h);
+        epd_submit(e, all, EPD_GC16, wfull(2, win)); drain(e, &h);
     }
     return h;
 }
@@ -376,6 +379,27 @@ static int sleep_run(int full, int sleepcap, int *kmax, long *paid)
     return n;
 }
 
+/* the GC16s of a window or app change (full 4 / 5): dc_pay_flash is their cap, dc_pay_run the other partials' */
+static int wflash_run(int full, int runcap, int flashcap, int *kmax)
+{
+    epd_engine *e = mk();
+    epd_rect all = { 0, 0, EPD_W, EPD_H };
+    pay_set(0, 0); epd_dc_pay_flash = 0;
+    fill(255); epd_submit(e, all, EPD_GC16, 1); drain(e, NULL);
+    set_dc(e, flat130);
+    pay_set(runcap, 48); epd_dc_pay_flash = flashcap;
+    epd_state_fill(e, EPD_F_STALE, 1);          /* (a flash drives only the stale pixels) */
+    fill(0); epd_submit(e, all, EPD_GC16, full); epd_schedule(e);
+    *kmax = 0;
+    for (size_t i = 0; i < EPD_NPX; i++) { int k = 130 - epd_px_dc(e, i); if (k > *kmax) *kmax = k; }
+    int n = drain(e, NULL);
+    long lv = 0;
+    for (size_t i = 0; i < EPD_NPX; i++) lv += epd_px_level(e, i) != 0;
+    CHECK(lv == 0, "window flash (full %d): every pixel ends black (%ld differ)", full, lv);
+    epd_free(e); free(e);
+    return n;
+}
+
 int main(int c, char **v)
 {
     if (c < 2) return 2;
@@ -385,9 +409,18 @@ int main(int c, char **v)
         int off = !strcmp(v[2], "off");
         epd_engine *e = mk();
         pay_set(off ? 0 : 12, off ? 0 : 48);
-        unsigned long long h = scenario(e);
+        unsigned long long h = scenario(e, 0);
         printf("pay-hash %016llx\n", h);
         if (off && &epd_dc_pay_run) return h != FROZEN_OFF;
+        if (!off && &epd_dc_pay_flash) {
+            /* the build before dc_pay_flash: the frames of full 0 / 2 are those, whatever dc_pay_flash is (it only
+             * reads for full 4 / 5), and dc_pay_flash = dc_pay_run gives the same frames for 4 / 5 */
+            if (h != FROZEN_ON) { printf("FAIL: the frames differ from the build before dc_pay_flash (%016llx)\n", FROZEN_ON); return 1; }
+            epd_dc_pay_flash = 12;
+            epd_engine *e2 = mk();
+            unsigned long long h2 = scenario(e2, 1);
+            if (h2 != h) { printf("FAIL: dc_pay_flash = dc_pay_run: window flashes %016llx != %016llx\n", h2, h); return 1; }
+        }
         return 0;
     }
     if (c > 4 && !strcmp(v[2], "grey")) {
@@ -400,6 +433,18 @@ int main(int c, char **v)
     dcrec(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
     converge(2, 12, "run end (flash) cap 12");
     converge(1, 48, "full refresh cap 48");
+    if (&epd_dc_pay_flash) {
+        int k0, k4, k5, kk, kf, kb, kb5;
+        wflash_run(0, 0, 0, &kb); wflash_run(EPD_FULL_WIN + 1, 0, 0, &kb5);      /* (the waveform's own net drive: nothing paid) */
+        int n0 = wflash_run(0, 4, 16, &k0), n4 = wflash_run(EPD_FULL_WIN, 4, 16, &k4), n5 = wflash_run(EPD_FULL_WIN + 1, 4, 16, &k5);
+        int n4b = wflash_run(EPD_FULL_WIN, 4, 4, &kk), n5b = wflash_run(EPD_FULL_WIN + 1, 4, 0, &kf);
+        CHECK(k0 - kb == 4, "a partial GC16 (full 0) pays dc_pay_run (4), not dc_pay_flash (16): %d", k0 - kb);
+        CHECK(k4 - kb == 16 && n4 - n0 == 12, "a window GC16 partial (full 4) pays dc_pay_flash (16): %d frames, %d more than full 0 (12)", k4 - kb, n4 - n0);
+        CHECK(k5 - kb5 == 16, "a window flash (full 5) pays dc_pay_flash (16): %d", k5 - kb5);
+        CHECK(kk - kb == 4 && n4b == n0, "dc_pay_flash 4 = dc_pay_run: the frames of full 0 (%d, %d frames vs %d)", kk - kb, n4b, n0);
+        CHECK(kf - kb5 == 0, "dc_pay_flash 0 pays nothing in a window flash: %d (%d frames)", kf - kb5, n5b);
+        (void)n5;
+    }
     if (&epd_dc_pay_sleep) {
         int k1, k3, k0; long p1, p3, p0;
         int n1 = sleep_run(1, 40, &k1, &p1), n3 = sleep_run(3, 40, &k3, &p3), n0 = sleep_run(3, 0, &k0, &p0);

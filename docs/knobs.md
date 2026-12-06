@@ -75,18 +75,37 @@ not rows of the table: see `src/epd-adapter.h` and `src/epd-group.h`.
 
 ## DC payback
 
-`dc_pay_run` (default 4), `dc_pay_full` (default 48), both `0..48`, and `dc_pay_sleep` (default 96, `0..96`), live. A GC16 pays a pixel's
+`dc_pay_run` (default 4), `dc_pay_flash` (default 16), `dc_pay_full` (default 48), all `0..48`, and `dc_pay_sleep` (default 96, `0..96`), live. A GC16 pays a pixel's
 white-ward surplus in the DC record by driving it extra black frames at the end of its black
 phase, where it already sits at black; the pixel then goes on to the same level as without. The
 cap is per pixel and per refresh: `dc_pay_full` for a full-panel GC16 (`update_mode=1`, the top
-bar's refresh), `dc_pay_run` for every other GC16 (partial, or an area flash such as a run
-end's), `dc_pay_sleep` for the full refresh of the `sleep` command (the banner or sleep pill; the daemon
+bar's refresh), `dc_pay_flash` for the GC16s of a window or app change (below), `dc_pay_run` for every other
+GC16 (an idle DU cleanup, a ghost clear, a drag's end, the ink debt, a wake: partial, or an area flash),
+`dc_pay_sleep` for the full refresh of the `sleep` command (the banner or sleep pill; the daemon
 submits it as a full update marked for the sleep screen, `epd_submit` full 3): nobody watches the panel
 then, so most of the payback goes there, at the cost of about 11 ms a frame (a cap of 96: about a second)
-before the suspend. The run end keeps a small cap so a motion's end is not held up by black frames. The refresh gets as many frames longer as the largest class used. A pixel pays the
+before the suspend. The refresh gets as many frames longer as the largest class used. A pixel pays the
 largest of 1, 2, 4, ... cap within min(surplus, cap); the rest follows in later refreshes. `0`
 turns it off (the frames are then those of an engine without payback). Black-ward surplus is
 not paid.
+
+**Window and app changes (`dc_pay_flash`).** Opening or closing an app and switching a workspace repaint a
+large part of the panel at once. The policy sends those GC16s marked (`SEND_WFLASH`, the daemon passes
+`epd_submit` `full` 4 for a partial and 5 for an area flash, which the engine reads as 0 and 2 with the
+payback class `flash`): the flash of the window being repainted (a change of at least `flash_min` of the
+panel) and the one GC16 partial of everything when a rect is larger than `du_max` (or the app is a quality
+app, or a calm large shell change). Nobody is scrolling there, so they pay more of the debt than a
+cleanup in the middle of work does: default 16 against 4. `dc_pay_flash=4` gives the frames of a build
+without the knob, bit for bit (`epd-pay-test` hash `5c83c8d235e46182`, and the window sends with
+`dc_pay_flash` equal to `dc_pay_run` give that same hash). It is read in the engine where the payback
+pass picks its cap (`pay_pass`), the one place the CPU and the GPU engines share (the GPU renders the
+run's frames from the same tables; the lanes carry no GC16).
+
+**The run end under `run_end=melt`.** The default run end is not a GC16 (see "Run end" below), so it has no
+black stretch to pay in and `dc_pay_run` is not applied to it. The A2 to black and the melt frames count in
+the DC record like any drive (the record moves by each table cell's net drive). The record keeps its
+surplus until the next GC16 with payback; the payback in small parts of a run (`dc_pay_rest` and the
+others, below) is what pays during a run. With `run_end=gc16` the run end pays `dc_pay_run` as before.
 
 The record survives a reexec or a restart of the daemon within one boot: `/run/glassine-epdd-desktop.levels.dc`
 is saved and loaded beside the levels file (same writer, same reader, same lifetime). It does not survive
@@ -183,3 +202,37 @@ cost the whole panel 50 % more GPU time a frame with every knob off. What each k
 
 Eye test suggestion: `dc_wide=1 dc_pay_rest=2 dc_pay_sep=1 hammer_sat=4` with the daily
 `hammer_idle=8 hammer_top=2`.
+
+## Run end
+
+`run_end=melt|gc16` (default `melt`, live; the environment variable is `GLASSINE_RUN_END`). The refresh
+policy's own words `run_end=partial|flash` (which area mode the run end uses) are separate and unchanged:
+a line holds one word of each pair, on separate lines.
+
+A motion run of A2 steps ends with one refresh of the area it touched. With `gc16` that is a GC16: a partial
+one, or an area flash where the area is ghosted or `run_end=flash`. With `melt` the policy sends the same
+area in the same mode, marked as the run end (`SEND_MELT`), and the daemon submits it as the engine's
+`EPD_MELT` mode instead of `EPD_GC16`. The melt (DBK, chosen by blind eye tests, `docs/epdlab.md`,
+"DBK as the run end"): the table of GC16 with the cells of a grey target on a rail replaced:
+
+- a light grey (level 24 and up; 30 is white) gets the melt only: from white the black frames, from black the
+  white frames, as many as the own curve of that level needs (`src/epd-melt.h`, the same curves as the test
+  suites' "T3x1");
+- a dark grey (level 22 and below) on the white rail first goes to black with the panel's own uncut A2
+  white -> black transition, then gets the black rail's count of white frames; a dark grey already on the
+  black rail gets that count only;
+- every other cell is GC16's, frame for frame: a black or white target, a grey from a grey, the same
+  level, and in an area flash the pixels that are only flashed.
+
+The update is as long as GC16 (the other cells need it), and its pixels stop driving when their own
+sequence ends. `gc16` gives the frames of the build before the knob, bit for bit: the daemon then submits
+`EPD_GC16` exactly as before (`src/test/unified-ref.txt` and the pay-test hash are unchanged).
+
+A new motion step over pixels still melting waits for them like for any GC16 in flight: the engine has no
+pre-emption of a table-driven run (only of the payback runs of cut A2 steps). The pixels it does not
+overlap keep melting; the step starts when the pixels it needs are free, at most the run's length
+(28 frames for the synthetic test waveform, the device's GC16 for a real one) after the run end. When it
+has run, its pixels hold the step's levels and the rest of the picture its greys
+(`src/test/epd-melt-test.c`). The GPU engine renders the run's table like any running update (the
+lanes do not carry it), so the frames are the CPU engine's by construction; `epd-melt-test` runs on
+both claim states, `epdlab-test` compares the table with the one the suites drove.

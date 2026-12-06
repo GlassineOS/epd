@@ -115,6 +115,13 @@
  * run_fold=N motion runs: DU updates per burst (default 1)
  * run_end=partial|flash end of a run: partial GC16 (~0.5 s, no flash) unless its area
  * is ghosted (then a local flash, ~1 s) / always the local flash
+ * run_end=melt|gc16 how a run's end is painted (the area the line above picks): melt (default)
+ * = DBK: each pixel of the A2 dither melts to its grey with the
+ * T3x1 melt (a one-way partial drive, no flash); the dark greys
+ * (level <= 22) on white go to black first with the uncut A2;
+ * black/white targets as before; no dc_pay_run there / the GC16
+ * (the frames of a build without the melt, bit for bit). Live
+ * (a line may hold one word of each pair: separate lines)
  * quiet_ms=N no input for quiet_after ms: at most one update per N ms (default
  * 2000, 0 = off) — clocks, htop, progress bars collect instead of
  * costing ~47 ms kernel CPU per repaint; any touch/pen/key lifts it
@@ -384,6 +391,12 @@
  * (0..32; phased per pixel by its blue-noise rank; only in a
  * slot with no real work; counted in the DC record, never
  * gated by it). Default 8; 0 = off; next run
+ * dc_pay_flash=N DC payback cap (0..48, default 16, 0 = off) of the GC16s of a
+ * window or app change: the flash of the window being repainted
+ * and the big-change GC16 (a rect > du_max, or a quality app).
+ * dc_pay_run (default 4) stays the cap of every other partial
+ * GC16 (idle DU cleanup, ghost clear, drag end, ink debt, wake);
+ * dc_pay_flash=4 = the frames of a build without it. Live
  * dc_wide=0|1 stagger_ctl 4: the DC record 16 bits (saturating at +-32767)
  * instead of 8 (+-127). Default 0; next run
  * dc_pay_rest=N stagger_ctl 4 (0..3, default 0 = off): the maintenance visit
@@ -1082,6 +1095,7 @@ static int eng_wait_box(box b)
  * as DC-loaded — a full A2 one way is 9, so 60 = several unbalanced pushes */
 #define DC_WARN 60
 static int send_a2len;          /* send: the A2 cut of the update being sent (0 = none) */
+static int send_gcf;            /* send: a GC16's SEND_* bits (epd-policy.h) */
 static int send_sleep;          /* send: the sleep screen's full refresh (epd_submit full 3: dc_pay_sleep) */
 static __thread int send_ink;   /* send: a pen piece (the engine's ink first: epd_stream_submit_ink) */
 static epd_wl *wl;                 /* (defined with the wl source below) */
@@ -1107,12 +1121,14 @@ static void eng_update(const struct onyx_epdc_update *u)
         eng_temp_ms = now_ms();
         epd_stream_set_temp(eng, temp_override > -100 ? temp_override : epd_adapter_celsius(&adapter, NULL));
     }
-    int mode = u->waveform_mode == WF_DU4 ? EPD_DU4 : u->waveform_mode != WF_DU ? EPD_GC16 :
+    int mode = u->waveform_mode == WF_DU4 ? EPD_DU4 : u->waveform_mode != WF_DU ?
+               ((send_gcf & SEND_MELT) && __atomic_load_n(&epd_run_melt, __ATOMIC_RELAXED) ? EPD_MELT : EPD_GC16) :
                eng_a2 || send_a2len ? EPD_MODE_A2LEN(EPD_A2_OR_DU, send_a2len) : EPD_DU;
     /* update_mode 2 (engine only): a flash of just the pixels that need one (epd_submit full 2) */
     epd_rect r = { u->x, u->y, u->width, u->height };
     int full = u->update_mode == 2 ? 2 : u->update_mode == 1;
     if (full == 1 && send_sleep) full = 3;
+    if ((send_gcf & SEND_WFLASH) && (full == 0 || full == 2)) full += EPD_FULL_WIN;   /* (dc_pay_flash) */
     if (send_ink) epd_stream_submit_ink(eng, r, mode, full);
     else epd_stream_submit(eng, r, mode, full);
     tm.submit += tsec() - t0;
@@ -1168,10 +1184,11 @@ static void send_u(box b, int wf, int mode);
 /* n: an A2 cut (WF_DU on the engine, motion=adaptive) */
 static void send(box b, int wf, int mode, int n)
 {
-    send_a2len = eng ? n : 0;
+    send_a2len = eng && wf != WF_GC16 ? n : 0;
+    send_gcf = wf == WF_GC16 ? n : 0;
     if (!eng && wf == WF_DU4) wf = WF_DU;       /* (adaptive is engine only) */
     send_u(b, wf, mode);
-    send_a2len = 0;
+    send_a2len = send_gcf = 0;
 }
 /* the pen thread's ink: a DU marked as a pen piece */
 static void ink_send(box b)

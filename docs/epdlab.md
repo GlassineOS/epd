@@ -483,6 +483,23 @@ differ and the darkest bar is dark enough). The reading: if `G16B` or `G16W` kee
 and the tones come back, the shift was the unknown start level; if `BKG` is as good, the melt is not
 needed in the dark bands.
 
+## DBK as the run end
+
+Blind eye tests (`meltstrength`, `meltdark`, `meltdark2`) decided: DBK, with `T3x1` for the light greys, beat
+every other arm, in `meltdark2` in all 5 cells, with better contrast than a full GC16; a GC16 from a rail, or
+from a level to the same level, landed off tone. It is the end of a motion run now (`run_end=melt`, the
+default; `docs/knobs.md`, "Run end"): the engine's `EPD_MELT` mode, whose table `src/epd-melt.h` builds and
+`epdlab-test` compares with `meltdark`'s DBK frame for frame in the four bands.
+
+The suites measured four bands, 26 (light) and 22 / 18 / 14 (dark). The engine needs a rule for every grey
+level, and takes it from the own curves. From the white rail the melt needs 2 frames for level 26 and for
+24 (the count that lands nearest: 3 frames would land on 21.5), 3 for level 22, 4 for 18, 5 for 14; the dark
+bands are the ones whose melt from white takes 3 frames or more. So dark is level 22 and below
+(`EPD_MELT_DARK_MAX`), light is 24 and above, which is the split the suites used (26 light, 22 dark) with
+the one level between them, 24, put with the light band whose frame count it shares. Levels 2 and 4 are
+dark: they go to black with the A2 and need no white frames. A black or white target is not a grey and
+keeps the GC16's cells.
+
 ## Run sheet
 
 On the device, as root, with the session running on the mainline kernel, charged to
