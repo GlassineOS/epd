@@ -187,7 +187,7 @@ T10 (marked = visible dither texture or a clearly different tone):
 - The hammer made no difference that was seen (both 8 / 8; no finer judgment than marked or not).
 - Hypothesis, not tested yet: per-pixel history. After the 11 A2 history steps each pixel has its own
   recent past (the time since its last arrival, and from which rail), and the same frames land up to
-  about 4 levels darker after a recent arrival (the DC lab, the earlier curves). GC16's flash erases
+  about 4 levels darker after a recent arrival (the dc suite, the earlier curves). GC16's flash erases
   the history, hence `F` is clean. The `melthist` suite below isolates it.
 
 ### Expected duration
