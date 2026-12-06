@@ -306,6 +306,83 @@ number of round trips mean an equal history is the fix (and how many trips it ta
 at every N mean the mottling is not the history's difference but the melt drive itself; `S0` marked
 as gritty again confirms the link to `melthist`.
 
+### Results
+
+Run on the device 2026-12-06 13:03 (seed 7, 1137 frames, 0 late, valid). The shake's round trip was
+12 + 12 A2 frames, with a logged net drive of 0 on the real waveform (23 C). Only the T10 look was
+judged (T0 was missed). Marked = visible dither texture or a clearly different tone:
+
+| Condition | Cells | Marked at T10 | Said |
+|---|---|---|---|
+| `S0` (no shake) | 5 | 5 / 5 | all gritty, as `melthist`'s `R` |
+| `S1` (1 round trip) | 5 | 5 / 5 | mixed: B2, A3, E7 cloudy; C3, D4 gritty |
+| `S2` (2) | 5 | 5 / 5 | all cloudy, none gritty |
+| `S4` (4) | 5 | 5 / 5 | all cloudy |
+| `S8` (8) | 5 | 5 / 5 | all cloudy |
+| `F` (GC16) | 3 | 0 / 3 | |
+| `D` (dither kept) | 2 | 2 / 2 | gritty (C5 "one of the grittiest", first missed in the list) |
+
+- The user: the cloudy cells "definitely improved" over `melthist`, "some look really really good".
+  Ranking: best C2, E4, A5 (all `S2`); worst B2, C3, A3 (all `S1`); `S4` and `S8` in between.
+- New, not seen in `melthist` (whose cloudiness looked the same in every band): "the darker the grey
+  bars were, the worse and noisier it got. The top-most light grey was good to a degree where the
+  differences would only matter for solid colors, whereas the darker greys seemed to keep a dither
+  pattern always."
+- Interpretation (hypothesis, not tested): one round trip is too little, two is the best so far, more
+  adds unevenness. With the history evened out, the melt's own limit shows: in the dark bands the white
+  minority of the dither is not driven far enough toward the dark grey (the melt is at most about 5
+  frames, from the own curves). The `meltstrength` suite below tests longer melts.
+
+## Suite `meltstrength`: do longer melts reach the dark bands?
+
+The question: in `meltshake` two round trips gave the smoothest greys, but the dark bands kept a
+dither pattern. Does a stronger melt (more frames than the own curves say) fix them, and does the
+number of round trips (2 or 3) still matter? The start, cells, bands, dither, plan lines, judging
+(T0 and T10) and photo tool are `meltshake`'s: the pattern on the rails by the waveform's GC16,
+about 10 s rest, then the DC-balanced shake ending at `a0`, and every melt starts together at `a0`
+(the shakes with fewer trips start later).
+
+The melt: each pixel's drive is the own curves' one-way push off its rail (a white pixel black
+frames, a black pixel white frames, per band), its frame count scaled by k. The count is the
+own-curve count times k, rounded to nearest (halves up), at least the x1 count, and **clamped at 8
+frames**: the last point of the own curves (`MELT_NMAX`, 8 frames); beyond it the curve is only a
+guess. The cap is not raised: nothing else limits the melt (the sequences grow as needed). The
+frames per band (26 / 22 / 18 / 14, top first):
+
+| k | white pixels | black pixels |
+|---|---|---|
+| x1 | 2 / 3 / 4 / 5 | 5 / 3 / 2 / 1 |
+| x1.5 | 3 / 5 / 6 / 8 | 8 / 5 / 3 / 2 |
+| x2 | 4 / 6 / 8 / 8 | 8 / 6 / 4 / 2 |
+
+Clamped: x2 white band 14 (10 -> 8), x2 black band 26 (10 -> 8). The x1.5 counts reach 8 only
+where 7.5 rounds up. At 8 frames the own curves land at level 7 (white pixel) or 29 (black pixel):
+the scaled melts deliberately drive past their band's grey, which is the point of the test.
+
+| Condition | Cells | Round trips | Melt frames |
+|---|---|---|---|
+| `T2x1` | 5 | 2 | x1 (= `meltshake`'s `S2`) |
+| `T2x15` | 5 | 2 | x1.5 |
+| `T2x2` | 5 | 2 | x2 |
+| `T3x1` | 5 | 3 | x1 |
+| `T3x15` | 5 | 3 | x1.5 |
+| `T3x2` | 5 | 3 | x2 |
+| `F` | 3 | the history ending at `a0`, then the GC16 (the flashing reference) | |
+| `D` | 2 | the history, then nothing (the texture control) | |
+
+35 cells, none empty. Timeline of the full suite: GC16 38 frames + 850 idle + 3 round trips of 20
+frames = `a0` 948 (the GC16 and A2 lengths depend on the waveform and temperature), the melts at
+most 8 more: about 959 frames, about 11.4 s of drive (plus about 12 s calibration), then about 10
+minutes of waiting for the second judgment. `meltstrengthtest` is the same with a 3-step history, a
+rest of 20 frames, 2 cells per condition: about 1.6 s of drive, a pipeline check.
+
+Judging: rank the cells from best to worst and say per cell how the dark bands look (the two
+darker bands: do they keep a dither pattern, are they noisy or smooth?). A ranking beats yes / no
+marks; `judge t0` / `judge t10` may still list the cells whose dark bands show a visible pattern.
+The reading: if the dark bands smooth out with k, the melt was too short for them (and the
+number of trips shows whether 3 adds unevenness); if no k helps, the dither's leftover is not the
+melt's length.
+
 ## Run sheet
 
 On the device, as root, with the session running on the mainline kernel, charged to
@@ -328,6 +405,7 @@ glassine-epdlab start dc 7                          # prints the expected time, 
 glassine-epdlab start melt 7                        # the melt suite: ~7 s of drive (the dither melt; see the section)
 glassine-epdlab start melthist 7                    # the melt history suite: ~10.5 s of drive
 glassine-epdlab start meltshake 7                   # the shake suite: ~12.8 s of drive
+glassine-epdlab start meltstrength 7                # the melt strength suite: ~11.4 s of drive (judge: rank, dark bands)
 
 # 4. T0: look at once, judge. Write down the labels that look greyer OR lighter than white
 #    (melt: the labels with visible dither texture or a clearly different tone)
