@@ -135,6 +135,7 @@ static void meltshake_tests(const uint8_t *wbf, size_t wn);
 static void meltstrength_tests(const uint8_t *wbf, size_t wn);
 static void meltdark_tests(const uint8_t *wbf, size_t wn);
 static void meltdark2_tests(const uint8_t *wbf, size_t wn);
+static void meltrail_tests(const uint8_t *wbf, size_t wn);
 static void melt_tests(const uint8_t *wbf, size_t wn)
 {
     /* the own curves: the table the suite derives (documented in docs/epdlab.md) */
@@ -238,6 +239,7 @@ static void melt_tests(const uint8_t *wbf, size_t wn)
     meltstrength_tests(wbf, wn);
     meltdark_tests(wbf, wn);
     meltdark2_tests(wbf, wn);
+    meltrail_tests(wbf, wn);
     /* the engine: the history's first A2 step, and the GC16 from the dithered state to the band levels, frame for frame over a cell */
     melt_select("melttest");
     static epd_engine E;
@@ -874,6 +876,164 @@ static void judge_tests(void)
     plan_path = PLAN; judge_path = JUDGE;
 }
 
+/* ---- meltrail: the picture, the arms (== the engine's EPD_MELT frames for the same pixels), the payback ---- */
+
+/* the engine runs EPD_MELT (rn rail frames) over the cell as a flash of the stale pixels from the history's end state: its frame f's words
+ * over the cell == melt_image(kind, a0 + f) (or the kind's own frame, all kinds share the pre-arm); returns the words that differ */
+static long rail_engine_run(const uint8_t *wbf, size_t wn, int kind, int rn, int cap, int *nfr)
+{
+    static epd_engine E;
+    const int line0 = EPD_DATA0 / EPD_LINE, col0 = EPD_DATA0 % EPD_LINE, S = mcfg->steps, a0 = melt_arm0();
+    epd_rect r = cell_panel(17);
+    static uint16_t img[CELL * CW];
+    if (epd_init(&E, wbf, wn, 24)) { FAIL("meltrail: engine"); return -1; }
+    epd_assume(&E, 30);
+    memset(m_cont, 255, sizeof m_cont);
+    epd_set_content(&E, m_cont, PW);
+    for (int ly = 0; ly < CELL; ly++)
+        for (int lx = 0; lx < CELL; lx++) m_cont[(size_t)(r.y + ly) * PW + r.x + lx] = (m_hist[ly * CELL + lx] >> (S - 1) & 1) ? 255 : 0;
+    int n0;
+    melt_engine_run(&E, r, EPD_A2, MELT_NKIND - 1, 0, 0, &n0);          /* (the panel on the history's last rails) */
+    int nm = 0;
+    for (int ly = 0; ly < CELL; ly++)
+        for (int lx = 0; lx < CELL; lx++) {
+            const size_t i = (size_t)(r.y + ly) * PW + r.x + lx;
+            const int idx = ly * CELL + lx, cls = m_band[idx] & 7;
+            /* the record the history leaves, and stale where the scroll touched the pixel (the engine only ran the last A2 step) */
+            epd_px_put(&E, i, EPD_F_DC, 0, 0, 0, 0, m_dc[idx], 0);
+            epd_px_put(&E, i, EPD_F_STALE, 0, 0, 0, 0, 0, cls != RC_IDLE);
+            m_cont[i] = cls == RC_BLACK ? 0 : cls == RC_WHITE || cls == RC_IDLE ? 255 : (uint8_t)melt_gray(melt_lvl[cls]);
+        }
+    epd_dc_pay_melt = cap;
+    long diff = 0;
+    int f = 0, ed[2] = { 0, 0 };
+    epd_submit(&E, r, EPD_MODE_A2LEN(EPD_MELT, rn), 2);
+    while (epd_schedule(&E) || !epd_idle(&E)) {
+        memcpy(m_wf, E.tpl, sizeof m_wf);
+        if (E.nrun > 0) { epd_render(&E, m_wf, ed); epd_advance(&E, NULL, NULL); }
+        melt_image(kind, a0 + f, img);
+        for (int ly = 0; ly < CELL; ly++)
+            for (int q = 0; q < CW; q++)
+                diff += (m_wf[(size_t)(line0 + PH - 1 - (r.y + ly)) * EPD_LINE + col0 + r.x / 8 + q] & 0xFFFFu) != img[ly * CW + q];
+        if (++f > 400) break;
+        nm++;
+    }
+    *nfr = f;
+    for (int ly = 0; ly < CELL && !diff; ly++)       /* every driven pixel ends on its content */
+        for (int lx = 0; lx < CELL; lx++) {
+            const size_t i = (size_t)(r.y + ly) * PW + r.x + lx;
+            const int cls = m_band[ly * CELL + lx] & 7, want = cls == RC_BLACK ? 0 : cls == RC_WHITE ? 30 : cls == RC_IDLE ? 30 : melt_lvl[cls];
+            if (epd_px_level(&E, (size_t)(r.y + ly) * EPD_W + r.x + lx) != want) { diff++; (void)i; break; }
+        }
+    epd_free(&E);
+    (void)nm;
+    return diff;
+}
+
+static void meltrail_tests(const uint8_t *wbf, size_t wn)
+{
+    if (!melt_ok) { FAIL("meltrail: the waveform's tables did not load"); return; }
+    const char *sn[] = { "meltrailtest", "meltrail" };
+    for (int cfg = 0; cfg < 2; cfg++) {
+        melt_select(sn[cfg]);
+        const int S = mcfg->steps, per = melt_period(), a0 = melt_arm0(), A = a2_b2w.n, PL = 2 * mdcpre;
+        if (MELT_NKIND != 6 || strcmp(melt_kinds[0].name, "G") || strcmp(melt_kinds[5].name, "RP4")) FAIL("%s: the kinds", sn[cfg]);
+        if (a0 != PL + S * per + mcfg->rest || melt_hs(0) != PL) FAIL("%s: timeline (a0 %d)", sn[cfg], a0);
+        if (cfg && melt_len() + 3 > 1000) FAIL("%s: %d frames, the suite should be short", sn[cfg], melt_len() + 3);
+        /* the classes: white / grey 26 / grey 22 areas, black text, and the white the scroll never touched */
+        long cnt[MBX] = { 0 }, ink = 0, kcn[KC_N] = { 0 };
+        for (int i = 0; i < CELL * CELL; i++) { cnt[m_band[i] & 7]++; kcn[m_band[i] >> KC_SHIFT]++; }
+        for (int c = 0; c < MBX; c++) if (c != 2 && c != 3 && c != RC_IDLE && !cnt[c]) FAIL("%s: no pixel of class %d", sn[cfg], c);
+        if (cnt[2] || cnt[3]) FAIL("%s: pixels of the bands 18 / 14", sn[cfg]);
+        ink = cnt[RC_BLACK];
+        if (ink < CELL * CELL / 8 || ink > CELL * CELL / 2) FAIL("%s: the text covers %ld of %d pixels", sn[cfg], ink, CELL * CELL);
+        for (int i = 0; i < CELL * CELL; i++) {
+            const int cls = m_band[i] & 7, h = m_hist[i];
+            if (cls == RC_IDLE && h != (1 << S) - 1) { FAIL("%s: an untouched white pixel has a history", sn[cfg]); break; }
+            if (cls == RC_BLACK && (h >> (S - 1) & 1)) { FAIL("%s: a text pixel ends on the white rail", sn[cfg]); break; }
+            if (cls == RC_WHITE && !(h >> (S - 1) & 1)) { FAIL("%s: a white pixel ends on the black rail", sn[cfg]); break; }
+        }
+        /* the programs: pulses first (every kind, every pixel), the history as the A2 steps say, idle, then the kind's cells */
+        epd_wbf w;
+        uint8_t *g, *a2;
+        if (epd_wbf_load(&w, wbf, wn)) { FAIL("wbf"); return; }
+        const int t = epd_wbf_temp_index(&w, 24), ng = epd_wbf_frames(&w, EPD_GC16, t, &g), na = epd_wbf_frames(&w, EPD_A2, t, &a2);
+        if (ng <= 0 || na <= 0 || na != A) { FAIL("meltrail: waveform frames"); return; }
+        uint8_t *tabs[4];
+        const int rns[4] = { 0, 2, 4, 8 };
+        int nms[4];
+        for (int v = 0; v < 4; v++) tabs[v] = epd_melt_table_r(g, ng, a2, na, rns[v], 1, &nms[v]);
+        long checked = 0, paid = 0, white_wh = 0;
+        for (int kind = 0; kind < MELT_NKIND; kind++) {
+            const int rl = kind_rl(kind);
+            for (int idx = 0; idx < CELL * CELL; idx += 13) {
+                const int h = m_hist[idx], rail = h >> (S - 1) & 1, cls = m_band[idx] & 7, kc = m_band[idx] >> KC_SHIFT;
+                const int lvl = cls == RC_BLACK ? 0 : cls >= RC_WHITE ? 30 : melt_lvl[cls];
+                int bad_arm = 0;
+                for (int f = 0; f < a0 + 60 && !bad_arm; f++) {
+                    int got = melt_ph(kind, idx, f), want = 0;
+                    if (f < PL) want = f % 2 == 0 ? 2 : 0;
+                    else if (f < a0 - mcfg->rest) {
+                        int hf = f - PL, s = hf / per, o = hf % per, prev = s ? h >> (s - 1) & 1 : 1, now = h >> s & 1;
+                        if (o < A && prev != now) want = now ? a2_b2w.ph[o] : a2_w2b.ph[o];
+                    } else if (f >= a0 && cls != RC_IDLE) {
+                        const int o = f - a0, cell = lvl << 5 | (rail ? 30 : 0);
+                        if (!rl) want = o < ng ? g[o * 1024 + cell] & 3 : 0;                                /* G: the GC16's */
+                        else if (rl != RL_RP4) { int v = rl - RL_M; want = o < nms[v] ? tabs[v][o * 1024 + cell] & 3 : 0; }
+                        else {                                                                            /* RP4: R4's with kc_k black frames before the cell's insertion point */
+                            int ins = 0, pay = epd_melt_pay_cell(lvl, rail ? 30 : 0, na, 4, 1, &ins), k = pay ? kc_k[kc] : 0;
+                            int src = o < ins + (k ? 0 : 0) ? o : o < ins + k ? -1 : o - k;
+                            if (!k) src = o;
+                            want = src < 0 ? 1 : src < nms[2] ? tabs[2][src * 1024 + cell] & 3 : 0;
+                        }
+                    }
+                    if (got != want) { FAIL("%s kind %s pixel %d (class %d, rail %d) frame %d: phase %d, want %d", sn[cfg], melt_kinds[kind].name, idx, cls, rail, f, got, want); bad_arm = 1; }
+                }
+                if (!bad_arm) checked++;
+                if (kind == 5 && kc) paid++;
+                if (kind == 3 && cls == RC_WHITE && rail) white_wh += count(melt_armseq(kind, rail, m_band[idx]), 2);
+            }
+        }
+        /* the unified arms drive no black frame into a white pixel on white and no white frame into a black one on black (no flash) */
+        for (int kind = 2; kind <= 5; kind++)
+            for (int idx = 0; idx < CELL * CELL; idx += 7) {
+                const int rail = m_hist[idx] >> (S - 1) & 1, cls = m_band[idx] & 7;
+                if (cls != RC_WHITE && cls != RC_BLACK) continue;
+                const seq *q = melt_armseq(kind, rail, m_band[idx]);
+                const int rn = kind == 2 ? 2 : kind == 3 || kind == 5 ? 4 : 8;
+                if (cls == RC_WHITE && (count(q, 1) || count(q, 2) != rn)) FAIL("%s %s: a white pixel on white gets %d black / %d white frames (want 0 / %d)", sn[cfg], melt_kinds[kind].name, count(q, 1), count(q, 2), rn);
+                if (cls == RC_BLACK && (count(q, 2) || count(q, 1) < rn)) FAIL("%s %s: a black pixel on black gets %d white / %d black frames (want 0 / >= %d)", sn[cfg], melt_kinds[kind].name, count(q, 2), count(q, 1), rn);
+            }
+        /* RP4 vs R4: the same frames plus the payback's black frames, so the DC differs by exactly the payback */
+        long dcdiff = 0, pxk = 0;
+        for (int idx = 0; idx < CELL * CELL; idx += 3) {
+            const int rail = m_hist[idx] >> (S - 1) & 1, band = m_band[idx];
+            const seq *a = melt_armseq(3, rail, band), *b = melt_armseq(5, rail, band);
+            if (!a || !b) continue;
+            const int k = kc_k[band >> KC_SHIFT];
+            dcdiff += net_of_seq(b) - net_of_seq(a) + k;
+            pxk += k > 0;
+            if (b->n != a->n + k) FAIL("RP4 pixel %d: %d frames, R4 %d, payback %d", idx, b->n, a->n, k);
+        }
+        if (dcdiff) FAIL("%s: RP4's net drive differs from R4's by more than the payback (%ld)", sn[cfg], dcdiff);
+        if (!pxk && cfg) FAIL("%s: no pixel pays (the preload leaves no surplus)", sn[cfg]);
+        for (int v = 0; v < 4; v++) free(tabs[v]);
+        free(g); free(a2);
+        printf("meltrail %s: classes 26 %ld, 22 %ld, black %ld, white %ld, white untouched %ld; %d steps of %d frames, %d white pulses, arm at frame %d, run %d frames; %ld sampled pixel programs ok, %ld pixels pay (kc %ld/%ld/%ld/%ld)\n",
+               sn[cfg], cnt[0], cnt[1], cnt[RC_BLACK], cnt[RC_WHITE], cnt[RC_IDLE], S, per, mdcpre, a0, melt_len(), checked, pxk, kcn[0], kcn[1], kcn[2], kcn[3]);
+        (void)paid; (void)white_wh;
+    }
+    /* the engine's own frames for the same cell: M, R2, R4, R8 (no payback), RP4 (payback 4 from the suite's record) */
+    melt_select("meltrailtest");
+    static const struct { int kind, rn, cap; } er[] = { { 1, 0, 0 }, { 2, 2, 0 }, { 3, 4, 0 }, { 4, 8, 0 }, { 5, 4, 4 }, { 3, 4, 0 } };
+    for (unsigned j = 0; j < sizeof er / sizeof *er; j++) {
+        int nfr;
+        long d = rail_engine_run(wbf, wn, er[j].kind, er[j].rn, er[j].cap, &nfr);
+        if (d) FAIL("meltrail: engine EPD_MELT (rail %d, payback %d) differs from the %s arm in %ld words", er[j].rn, er[j].cap, melt_kinds[er[j].kind].name, d);
+        else printf("meltrail: the engine's EPD_MELT (melt_rail %d, dc_pay_melt %d) == the %s arm frame by frame (%d frames)\n", er[j].rn, er[j].cap, melt_kinds[er[j].kind].name, nfr);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) { fprintf(stderr, "usage: %s <waveform.wbf (shake)>\n", argv[0]); return 2; }
@@ -1067,8 +1227,8 @@ int main(int argc, char **argv)
     melt_tests(wbf, n);
 
     /* 4: the plans: every suite fills all cells, by its counts, shuffled by the seed */
-    const char *su[] = { "static", "arrival", "grey", "grey2", "topup", "heal", "dc", "dctest", "melt", "melttest", "melthist", "melthisttest", "meltshake", "meltshaketest", "meltstrength", "meltstrengthtest", "meltdark", "meltdarktest", "meltdark2", "meltdark2test" };
-    for (int k = 0; k < 20; k++) {
+    const char *su[] = { "static", "arrival", "grey", "grey2", "topup", "heal", "dc", "dctest", "melt", "melttest", "melthist", "melthisttest", "meltshake", "meltshaketest", "meltstrength", "meltstrengthtest", "meltdark", "meltdarktest", "meltdark2", "meltdark2test", "meltrail", "meltrailtest" };
+    for (int k = 0; k < 22; k++) {
         plan p1, p2, p3;
         plan_make(&p1, su[k], 7, 0); plan_make(&p2, su[k], 7, 0); plan_make(&p3, su[k], 8, 0);
         if (memcmp(&p1, &p2, sizeof p1)) FAIL("%s: a seed is not deterministic", su[k]);
@@ -1100,6 +1260,7 @@ int main(int argc, char **argv)
     pipeline("meltstrengthtest");
     pipeline("meltdarktest");
     pipeline("meltdark2test");
+    pipeline("meltrailtest");
     printf(bad ? "epdlab: FAILED\n" : "epdlab: ok\n");
     return bad != 0;
 }

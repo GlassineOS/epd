@@ -35,7 +35,7 @@ static int pay_pass_ref(epd_engine *e, const epd_pend *p, const epd_claim_plan *
     if (cap < 0) cap = sl ? KNOB_DEF(epd_dc_pay_sleep) : p->full && !p->flash ? KNOB_DEF(epd_dc_pay_full) : wf ? KNOB_DEF(epd_dc_pay_flash) : KNOB_DEF(epd_dc_pay_run);   /* (not set: the env's or the first value) */
     if (cap <= 0 || EPD_MODE_BASE(cr->ma) != EPD_GC16 || cr->sd >= 0 || cr->sa < 0 || out->x1[EPD_CL_A] < 0) return 0;
     if (cap > PAY_KMAX) cap = PAY_KMAX;
-    paytab *m = pay_tab(e, p->full);
+    paytab *m = pay_tab(e, p->full, EPD_GC16, 0);   /* (the reference is the GC16 pass only: the melt returns above) */
     if (!m) return 0;
     int lad[8], nl = 0;                 /* the classes: 1, 2, 4, ... < cap, cap */
     for (int k = 1; k < cap && nl < 7; k *= 2) lad[nl++] = k;

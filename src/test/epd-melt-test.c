@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+extern int epd_dc_pay_melt __attribute__((weak));
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL " __VA_ARGS__); printf("\n"); } else { printf("ok   " __VA_ARGS__); printf("\n"); } } while (0)
 static uint8_t img[EPD_W * EPD_H];
@@ -83,6 +84,7 @@ int main(int argc, char **argv)
     FILE *f = fopen(argv[1], "rb"); fseek(f, 0, 2); long n = ftell(f); rewind(f);
     uint8_t *w = malloc(n); if (fread(w, 1, n, f) != (size_t)n) return 2; fclose(f);
     epd_rect all = { 0, 0, EPD_W, EPD_H }, a = { BX, BY, BW, BH };
+    if (&epd_dc_pay_melt) epd_dc_pay_melt = 0;      /* (the table's frames and the net drive, no payback: epd-meltrail-test) */
 
     /* the table: against the waveform's GC16 and A2 (the engine takes them at its temperature) */
     epd_engine *e = mk(w, n);

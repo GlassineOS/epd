@@ -50,8 +50,10 @@
 enum { EPD_INIT = 0, EPD_DU = 1, EPD_GC16 = 2, EPD_GL16 = 3, EPD_A2 = 6, EPD_DU4 = 7,
        /* pseudo-mode (a slot of the cache, not a WBF mode): the way a motion run ends (epd-melt.h): GC16's
         * table with the cells of a grey target from a rail replaced by the DBK melt (a one-way partial
-        * drive, no flash). Exact like GC16 (its pixels show their content grey); no DC payback (that
-        * is GC16's black stretch). Frames: epd_melt_table */
+        * drive, no flash). Exact like GC16 (its pixels show their content grey). The mode's length bits
+        * (EPD_MODE_A2LEN(EPD_MELT, n)) are melt_rail: 0 = the GC16's cells for black/white targets, 1..8 =
+        * n frames into their own rail. DC payback: dc_pay_melt (epd-melt.h, epd_melt_pay_cell).
+        * Frames: epd_melt_table_r */
        EPD_MELT = 8 };
 /* pseudo-mode: decided when the update starts (the old levels are known then):
  * A2 (10 frames at 24 C, the WBF's real A2, not slot
@@ -178,6 +180,7 @@ typedef struct {
     uint64_t pay_none_rail, pay_none_grey;  /* pixels with a white-ward surplus in the GC16's rect whose transition has no black stretch to pay in (target black/white, grey) */
     uint64_t pay_other;                     /* pixels with a surplus in that rect that the GC16 did not take (idle there, or busy in another run) */
     void *paytab[2][64];                    /* [full][temp]: the DC payback's GC16 variants (claim_start) */
+    void *paymelt[2][64][EPD_LUT_CUTS];     /* [full][temp][melt_rail]: the same over the melt run end's table (EPD_MELT) */
     void *mtab[2][64];                      /* [full][temp]: matched cuts' tables (claim) */
     /* the panel model (epd_set_model): per pixel where it really is, in drive
      * frames from black (0) to white (op_r = the uncut A2's net drive) */
@@ -210,6 +213,7 @@ typedef struct {
     int nowed, nstrip;
     epd_rect fowed[EPD_OWED_Q];             /* flash boxes with stale pixels still in flight (no lanes), flashed again once idle */
     int nfowed;
+    int fowed_mode[EPD_OWED_Q];             /* per box: the mode of the flash that owes it (the melt run end's again, not a GC16 that shows) */
     int fowed_row[EPD_OWED_Q];              /* per box: the row (offset) where a stale pixel was last found in flight */
     uint64_t flash_owed_rows;               /* rows scanned by flash_owed_release (a held box: about one a frame) */
     uint64_t flash_owed_boxes;

@@ -123,6 +123,14 @@ for m in arrays packed; do
     GLASSINE_CLAIM_STATE=$m $B/epd-melt-test "$WBF" > "$V/melt.log" 2>&1 || { grep FAIL "$V/melt.log"; echo "epd-melt ($m): FAIL"; false; }
 done
 echo "epd-melt: $(grep -c '^ok' "$V/melt.log") checks ok (arrays, packed state)"
+# melt_rail (N frames into the own rail for black/white targets) and dc_pay_melt (the melt's DC payback): the table, the
+# frames, the DC record, the owed flash; the frames with both knobs off are those of the engine before them (frozen hash)
+c -I.. -o $B/epd-meltrail-test ../epd-engine.c epd-meltrail-test.c -lpthread -lm
+for m in arrays packed check; do
+    GLASSINE_CLAIM_STATE=$m $B/epd-meltrail-test "$WBF" > "$V/mrail.log" 2>&1 || { grep FAIL "$V/mrail.log"; echo "epd-meltrail ($m): FAIL"; false; }
+    GLASSINE_CLAIM_STATE=$m $B/epd-meltrail-test "$WBF" hash > "$V/mhash.log" 2>&1 || { cat "$V/mhash.log"; echo "epd-meltrail hash ($m): FAIL"; false; }
+done
+echo "epd-meltrail: $(grep -c '^ok' "$V/mrail.log") checks ok (arrays, packed, check state); knobs off = the frames of run_end=melt before them ($(grep -o '[0-9a-f]\{16\}' "$V/mhash.log" | head -1))"
 # the fold (submit): overlapping not started updates collapse into one; drained, the panel = the content plane
 c -I.. -o $B/epd-fold-test ../epd-engine.c epd-fold-test.c
 for pb in - payback; do

@@ -145,7 +145,7 @@ static void paint(epd_rect r)
         }
 }
 
-static const int modes[] = { EPD_DU, EPD_GC16, EPD_GL16, EPD_A2_OR_DU, EPD_A2, EPD_MELT };
+static const int modes[] = { EPD_DU, EPD_GC16, EPD_GL16, EPD_A2_OR_DU, EPD_A2, EPD_MELT, EPD_MODE_A2LEN(EPD_MELT, 4) };
 
 int main(int argc, char **argv)
 {
@@ -189,6 +189,22 @@ int main(int argc, char **argv)
         drain("payback");
     }
 
+    /* 1c. the melt run end's payback (dc_pay_melt) and rail frames (melt_rail): a text-like pattern on the rails (the A2 to
+     * it), a white-ward surplus, then the melt of the greys with 0 / 4 rail frames: the payback runs (extra black frames
+     * before the white ones) must draw the same on the GPU */
+    for (int pass = 0; pass < 2; pass++) {
+        epd_rect all = { 0, 0, EPD_W, EPD_H }, a = { 100, 100, 1600, 1200 };
+        memset(grey, 255, sizeof grey);
+        epd_submit(&E, all, EPD_GC16, 1); drain("melt payback: white");
+        for (int y = 100; y < 1300; y++) for (int x = 100; x < 1700; x++) grey[(size_t)y * EPD_W + x] = ((x / 5 + y / 7) & 1) ? 0 : 255;
+        epd_submit(&E, a, EPD_A2, 0); drain("melt payback: rails");
+        for (int y = 0; y < EPD_H; y++) for (int x = 0; x < EPD_W; x++) epd_px_put(&E, (size_t)y * EPD_W + x, EPD_F_DC, 0, 0, 0, 0, (x * 3 + y) % 23 - 3, 0);
+        for (int y = 100; y < 1300; y++) for (int x = 100; x < 1700; x++) grey[(size_t)y * EPD_W + x] = ((x / 5 + y / 7) % 3) ? 180 + (x & 15) : 0;
+        epd_submit(&E, a, EPD_MODE_A2LEN(EPD_MELT, pass * 4), 2);
+        state(all);
+        drain("melt payback");
+    }
+
     /* 2. random updates, submitted while others run */
     for (int round = 0; round < 40; round++) {
         epd_set_cut(&E, rr(0, 5));
@@ -196,7 +212,7 @@ int main(int argc, char **argv)
         for (int i = 0; i < k; i++) {
             epd_rect r = { rr(-50, EPD_W - 20), rr(-50, EPD_H - 20), rr(8, 700), rr(8, 700) };
             paint(r);
-            epd_submit(&E, r, modes[rr(0, 5)], rr(0, 3) == 0);
+            epd_submit(&E, r, modes[rr(0, 6)], rr(0, 3) == 0);
         }
         for (int i = rr(0, 25); i > 0 && step("random"); i--) ;
     }

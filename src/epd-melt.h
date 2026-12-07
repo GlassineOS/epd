@@ -48,17 +48,28 @@ static inline int epd_own_n(int rail, int level)
  * a dark target (<= EPD_MELT_DARK_MAX) from white first goes to black with the panel's own A2 (a2,
  * na frames, its uncut white -> black transition) and then the black rail's count of white frames.
  * Every other cell is the GC16's (black/white targets, a grey from a grey, the same level). The
- * phases are the waveform's own codes (1 black, 2 white). Returns the frames (malloc'd, at least ng)
- * in *nout, NULL if out of memory. */
-static inline uint8_t *epd_melt_table(const uint8_t *gc, int ng, const uint8_t *a2, int na, int *nout)
+ * phases are the waveform's own codes (1 black, 2 white).
+ *
+ * rn > 0 (melt_rail, 1..EPD_MELT_NMAX) also replaces the black/white target cells whose old level is
+ * a rail: from the same rail (old = new, the diagonal: only when the table has it, diag, i.e. a table
+ * of a full or flash update; a partial one never drives an unchanged pixel) rn frames toward that rail
+ * (white: rn white frames, black: rn black frames), the pixel does not leave it; from the opposite rail
+ * the panel's own uncut A2 transition (a2 frames), a full swing without the GC16's flash. Cells from a
+ * grey level keep the GC16's.
+ *
+ * Returns the frames (malloc'd, at least ng) in *nout, NULL if out of memory. */
+static inline uint8_t *epd_melt_table_r(const uint8_t *gc, int ng, const uint8_t *a2, int na, int rn, int diag, int *nout)
 {
     int nf = ng;
+    if (rn < 0) rn = 0;
+    if (rn > EPD_MELT_NMAX) rn = EPD_MELT_NMAX;
     for (int lv = 2; lv <= 28; lv += 2) {
         int w = (lv <= EPD_MELT_DARK_MAX ? na : 0) + (lv <= EPD_MELT_DARK_MAX ? epd_own_n(0, lv) : epd_own_n(1, lv));
         int b = epd_own_n(0, lv);
         if (w > nf) nf = w;
         if (b > nf) nf = b;
     }
+    if (rn && na > nf) nf = na;
     uint8_t *t = calloc((size_t)nf, 1024);
     if (!t) return NULL;
     memcpy(t, gc, (size_t)ng * 1024);
@@ -74,8 +85,61 @@ static inline uint8_t *epd_melt_table(const uint8_t *gc, int ng, const uint8_t *
             } else
                 for (int i = epd_own_n(1, lv); i > 0; i--) t[(size_t)k++ * 1024 + idx] = 1;
         }
+    if (rn)
+        for (int nw = 0; nw <= 30; nw += 30)
+            for (int old = 0; old <= 30; old += 30) {
+                const int idx = nw << 5 | old;
+                if (nw == old && !diag) continue;
+                for (int k = 0; k < nf; k++) t[(size_t)k * 1024 + idx] = 0;
+                if (nw == old) { for (int k = 0; k < rn; k++) t[(size_t)k * 1024 + idx] = nw ? 2 : 1; continue; }
+                for (int k = 0; k < na; k++) t[(size_t)k * 1024 + idx] = a2[(size_t)k * 1024 + idx] & 3;
+            }
     *nout = nf;
     return t;
+}
+
+static inline uint8_t *epd_melt_table(const uint8_t *gc, int ng, const uint8_t *a2, int na, int *nout)
+{
+    return epd_melt_table_r(gc, ng, a2, na, 0, 1, nout);
+}
+
+/* Is the cell (new, old) one the melt table replaced (rn as in epd_melt_table_r, diag: the table has the
+ * diagonal)? */
+static inline int epd_melt_cell(int nw, int old, int rn, int diag)
+{
+    if ((old == 0 || old == 30) && nw >= 2 && nw <= 28 && !(nw & 1)) return 1;
+    return rn > 0 && (nw == 0 || nw == 30) && (old == 0 || old == 30) && (nw != old || diag);
+}
+
+/* The DC payback of the melt table's own cells (a pixel pays its white-ward surplus with extra black
+ * frames where it already sits at black: dc_pay_melt, epd-engine.c pay_tab). Returns 1 if the cell can
+ * pay, *ins = the frame the extra black frames go before:
+ *   a grey from black      before the first white frame (frame 0): the pixel is on the black rail;
+ *   a dark grey from white after the A2's na frames, the pixel is at black there, before the white melt;
+ *   a light grey from white never: it is white, black frames would darken it (it only drives black);
+ *   black from black (rn)  before the rn black frames: more black on black;
+ *   white from white, the cells from the opposite rail (rn): never (white drive on white cannot pay;
+ *                          the A2 swing is the panel's own and a pixel on black pays at the next GC16).
+ * Not a melt cell: the caller's GC16 rule. */
+static inline int epd_melt_pay_cell(int nw, int old, int na, int rn, int diag, int *ins)
+{
+    *ins = 0;
+    if ((old == 0 || old == 30) && nw >= 2 && nw <= 28 && !(nw & 1)) {
+        if (old == 0) return 1;
+        if (nw <= EPD_MELT_DARK_MAX) { *ins = na; return 1; }
+        return 0;
+    }
+    return rn > 0 && nw == 0 && old == 0 && diag;
+}
+
+/* The payback class a surplus pays with the cap dc_pay_melt (the engine's ladder, epd-engine.c pay_pass): the
+ * largest of 1, 2, 4, ... and the cap itself that is within min(surplus, cap); 0 for no surplus */
+static inline int epd_melt_pay_class(int surplus, int cap)
+{
+    if (surplus <= 0 || cap <= 0) return 0;
+    int w = surplus < cap ? surplus : cap, k = 0;
+    for (int c = 1; c < cap; c *= 2) if (c <= w) k = c;
+    return cap <= w ? cap : k;
 }
 
 #endif

@@ -122,6 +122,18 @@
  * black/white targets as before; no dc_pay_run there / the GC16
  * (the frames of a build without the melt, bit for bit). Live
  * (a line may hold one word of each pair: separate lines)
+ * melt_rail=N melt run end (0..8, default 0): 0 = black/white targets keep the
+ * GC16's cells (as above); N > 0 = a pixel on a rail that stays on
+ * it gets N frames into that rail (white on white white frames,
+ * black on black black ones), the other rail the A2 swing, no GC16
+ * flash; the run end is then always a flash of the stale pixels.
+ * The white-ward debt of the white frames is not paid there
+ * (docs/knobs.md). Live
+ * dc_pay_melt=N DC payback cap (0..16, default 4, 0 = off: the frames of a build
+ * without it) of the melt run end: extra black frames where a pixel
+ * is at black (a grey melted up from black, a dark grey after the
+ * A2, black on black with melt_rail), per pixel the largest of
+ * 1, 2, 4, ... N within the surplus after the cell's drive. Live
  * quiet_ms=N no input for quiet_after ms: at most one update per N ms (default
  * 2000, 0 = off) — clocks, htop, progress bars collect instead of
  * costing ~47 ms kernel CPU per repaint; any touch/pen/key lifts it
@@ -1121,12 +1133,17 @@ static void eng_update(const struct onyx_epdc_update *u)
         eng_temp_ms = now_ms();
         epd_stream_set_temp(eng, temp_override > -100 ? temp_override : epd_adapter_celsius(&adapter, NULL));
     }
+    const int melt = u->waveform_mode != WF_DU4 && u->waveform_mode != WF_DU && (send_gcf & SEND_MELT) && __atomic_load_n(&epd_run_melt, __ATOMIC_RELAXED);
+    int rail_n = melt ? __atomic_load_n(&epd_melt_rail, __ATOMIC_RELAXED) : 0;      /* melt_rail: N frames into the own rail for black/white targets (0: the GC16's cells) */
+    if (rail_n < 0) rail_n = 0;
+    if (rail_n > 8) rail_n = 8;
     int mode = u->waveform_mode == WF_DU4 ? EPD_DU4 : u->waveform_mode != WF_DU ?
-               ((send_gcf & SEND_MELT) && __atomic_load_n(&epd_run_melt, __ATOMIC_RELAXED) ? EPD_MELT : EPD_GC16) :
+               (melt ? EPD_MODE_A2LEN(EPD_MELT, rail_n) : EPD_GC16) :
                eng_a2 || send_a2len ? EPD_MODE_A2LEN(EPD_A2_OR_DU, send_a2len) : EPD_DU;
     /* update_mode 2 (engine only): a flash of just the pixels that need one (epd_submit full 2) */
     epd_rect r = { u->x, u->y, u->width, u->height };
     int full = u->update_mode == 2 ? 2 : u->update_mode == 1;
+    if (rail_n && full == 0) full = 2;      /* (melt_rail: the stale pixels' rail frames, not only the changed ones') */
     if (full == 1 && send_sleep) full = 3;
     if ((send_gcf & SEND_WFLASH) && (full == 0 || full == 2)) full += EPD_FULL_WIN;   /* (dc_pay_flash) */
     if (send_ink) epd_stream_submit_ink(eng, r, mode, full);

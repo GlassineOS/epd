@@ -75,7 +75,7 @@ not rows of the table: see `src/epd-adapter.h` and `src/epd-group.h`.
 
 ## DC payback
 
-`dc_pay_run` (default 4), `dc_pay_flash` (default 16), `dc_pay_full` (default 48), all `0..48`, and `dc_pay_sleep` (default 96, `0..96`), live. A GC16 pays a pixel's
+`dc_pay_run` (default 4), `dc_pay_flash` (default 16), `dc_pay_full` (default 48), all `0..48`, `dc_pay_sleep` (default 96, `0..96`), and `dc_pay_melt` (default 4, `0..16`: the melt run end's, see "Run end"), live. A GC16 pays a pixel's
 white-ward surplus in the DC record by driving it extra black frames at the end of its black
 phase, where it already sits at black; the pixel then goes on to the same level as without. The
 cap is per pixel and per refresh: `dc_pay_full` for a full-panel GC16 (`update_mode=1`, the top
@@ -102,10 +102,10 @@ pass picks its cap (`pay_pass`), the one place the CPU and the GPU engines share
 run's frames from the same tables; the lanes carry no GC16).
 
 **The run end under `run_end=melt`.** The default run end is not a GC16 (see "Run end" below), so it has no
-black stretch to pay in and `dc_pay_run` is not applied to it. The A2 to black and the melt frames count in
-the DC record like any drive (the record moves by each table cell's net drive). The record keeps its
-surplus until the next GC16 with payback; the payback in small parts of a run (`dc_pay_rest` and the
-others, below) is what pays during a run. With `run_end=gc16` the run end pays `dc_pay_run` as before.
+black stretch of its own and `dc_pay_run` is not applied to it. The A2 to black and the melt frames count in
+the DC record like any drive (the record moves by each table cell's net drive). Its payback is `dc_pay_melt`
+(default 4, below, "Rail frames and payback in the melt"): extra black frames where a melted pixel already sits
+at black. With `run_end=gc16` the run end pays `dc_pay_run` as before.
 
 The record survives a reexec or a restart of the daemon within one boot: `/run/glassine-epdd-desktop.levels.dc`
 is saved and loaded beside the levels file (same writer, same reader, same lifetime). It does not survive
@@ -236,3 +236,59 @@ has run, its pixels hold the step's levels and the rest of the picture its greys
 (`src/test/epd-melt-test.c`). The GPU engine renders the run's table like any running update (the
 lanes do not carry it), so the frames are the CPU engine's by construction; `epd-melt-test` runs on
 both claim states, `epdlab-test` compares the table with the one the suites drove.
+
+### Rail frames and payback in the melt (`melt_rail`, `dc_pay_melt`)
+
+Eye test of the melt in daily use: "white areas still flashing to black with ghosts of text that has scrolled by,
+greys behave differently: two systems at once". The melt replaced only the cells of a grey target, so the black and
+white targets kept the GC16's cells, and a white page flashes through black in them. Two knobs, both live:
+
+`melt_rail=N` (`0..8`, default `0`; `GLASSINE_MELT_RAIL`). `0` is the melt as above, bit for bit. With `N > 0` the
+run end replaces the cells of a black or white target too, wherever the pixel starts on a rail:
+
+- white target on white, black target on black: `N` frames into the pixel's own rail (white frames on white, black
+  frames on black), nothing else, no flash. Retained ghosts of a rail pixel are driven toward the rail they belong to;
+- the other rail (a black pixel that must be white, or the reverse): the panel's own uncut A2 transition, a full swing
+  with no GC16 flash;
+- a target from a grey level keeps the GC16's cells (a pixel not on a rail needs the full waveform).
+
+The rail frames are only for pixels the update drives. With `N > 0` the daemon always sends the run end as a flash
+of the stale pixels (`update_mode=2`, as the area flash of a ghosted area; a partial run end would drive only
+the pixels whose content changed and leave a white-on-white ghost alone): every pixel an A2 step touched since its
+last exact update gets its frames, the pixels of the area no step touched get none. The mode carries `N` in its
+length bits (`EPD_MODE_A2LEN(EPD_MELT, N)`), so the table cache, the merge of equal updates and the owed flash of
+pixels still in flight all keep `N`: such a flash is again a melt, not a GC16.
+
+`dc_pay_melt=N` (`0..16`, default `4`; `GLASSINE_DC_PAY_MELT`). The melt's DC payback, with the rule of the GC16's
+(above): a pixel pays the largest of 1, 2, 4, ... `N` within min(its surplus, `N`) as extra black frames, where it
+already sits at black, so nothing shows. The surplus is the DC record **after the cell's own drive** (the engine
+decides when the claim has added the cell's net frames): a black pixel melted up to a light grey with 5 white
+frames owes those 5, whether or not it had a surplus before. Where the extra frames go (`epd_melt_pay_cell` in
+`src/epd-melt.h`):
+
+| cell | pays | where |
+|---|---|---|
+| a grey from black | yes | before the first white frame (the pixel is on the black rail) |
+| a dark grey (22 and below) from white | yes | after the uncut A2, before the white melt frames (the pixel is at black there) |
+| a light grey from white | no | the pixel is white and only gets black frames: more of them would darken it |
+| black on black (`melt_rail > 0`) | yes | before its `N` black frames (black on black cannot show it) |
+| white on white, the A2 swings | no | white drive on white cannot pay |
+| cells that are the GC16's (`melt_rail = 0`: black/white targets, a grey from a grey) | as the GC16 | in its black stretch, with the melt's cap |
+
+`dc_pay_melt=0` gives the frames of the melt before the knob, bit for bit (`epd-meltrail-test` hash; the update is
+also not longer). With the default `4` the frames differ from that build wherever a melt leaves a surplus, which
+it does for every pixel melted up from black. The update is as many frames longer as the largest class used (at
+most 4 with the default). The cap does not apply to `dc_pay_run` and the others: they stay as they were.
+
+**White-ward debt of the rail frames.** A white pixel that gets `N` white frames on white gains `+N` in the record at
+every run end, and it cannot pay it back there: only a pixel on the black rail can absorb black frames unseen,
+and a white pixel never visits black in a run end without a flash (that is the point). The record is also per pixel,
+so black-target pixels cannot pay for white ones. What was decided: the debt is paid where a pixel does go through
+black anyway, the GC16s with payback (a window or app change, `dc_pay_flash`, the top bar's refresh, the sleep
+screen's: above), and the rail frames are not gated on the record. The DC record never gates a drive: a
+threshold that skipped the white frames of pixels with surplus would stop the ghost drive on exactly the pixels
+that scrolled, after a few run ends, and would make the optical result depend on the history. `N` is small
+(`melt_rail=2` or `4` is what the eye test `meltrail` compares) and the frames are only for pixels an A2 step
+touched; whether the record then grows too fast is something the daemon's DC statistics show over days. If it
+does, the next step is a payback-only visit of white pixels (the way `dc_pay_rest` does), not a condition on the
+rail frames.
