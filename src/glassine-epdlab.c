@@ -87,6 +87,13 @@
  *            white at the same frame (the payback cells' is n frames longer). Judge
  *            right after (t0) and ~10 minutes later (t10).
  *   dctest   the dc suite with n = 30, 60 (a pipeline check of seconds)
+ *   dcleak   how much DC residue does one-way drive leave, and how fast does it leak? Pure
+ *            DC without an optical change (white frames on a white pixel, black frames on a
+ *            black one) in chunks, then a wait W (5 s, 2 min, 15 min) since the drive's end
+ *            that ends at the same moment for every cell, then ONE neutral reveal (the
+ *            waveform's GC16 white -> a mid grey on the left half of every cell, -> a light
+ *            grey on the right half). Documented in docs/epdlab.md.
+ *   dcleaktest  the dcleak suite with small numbers (a pipeline check of seconds)
  *   static   on the calibrated white: C (nothing), W1..W32 (n white frames at once:
  *            contiguous over-drive), I8/I32 (single white pulses, 7 idle frames apart:
  *            the hammer's shape), N8/N32 (black + white pulse pairs, 6 idle apart:
@@ -116,6 +123,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 #include "epd-engine.h"
@@ -178,6 +186,17 @@ static const cond suite_dc[] = {
 static const cond suite_dctest[] = {
     { "C", 4 }, { "D30", 3 }, { "D60", 3 }, { "D30P", 3 }, { "D60P", 3 }, { NULL, 0 } };
 
+/* dcleak: D<n><w> white frames on white, B<n><w> black frames on black (after an A2 round trip), H<n><w> the same
+ * round trip and hold without the black frames, C nothing; n frames in chunks, w = the wait a (5 s), b (2 min), c (15 min) */
+static const cond suite_dcleak[] = {
+    { "C", 4 }, { "D64a", 3 }, { "D256a", 4 }, { "D1024a", 4 }, { "D256b", 3 }, { "D1024b", 4 }, { "D256c", 3 }, { "D1024c", 4 },
+    { "B256a", 3 }, { "H256a", 3 }, { NULL, 0 } };
+static const cond suite_dcleaktest[] = {
+    { "C", 3 }, { "D8a", 2 }, { "D32a", 3 }, { "D32b", 3 }, { "D32c", 3 }, { "B32a", 2 }, { "H32a", 2 }, { NULL, 0 } };
+/* dcdrain (a run per mode: dcdrainoff, dcdrainburst, dcdrainscan, and the ...test ones): the same drive, one wait (a = 2 min) */
+static const cond suite_dcdrain[] = { { "C", 7 }, { "D256a", 14 }, { "D1024a", 14 }, { NULL, 0 } };
+static const cond suite_dcdraintest[] = { { "C", 5 }, { "D8a", 5 }, { "D32a", 5 }, { NULL, 0 } };
+
 static const cond suite_melt[] = {
     { "MH", 8 }, { "MN", 8 }, { "F", 4 }, { "D", 3 }, { NULL, 0 } };
 static const cond suite_melttest[] = {
@@ -214,7 +233,8 @@ static const cond suite_meltrailtest[] = {
 
 static const cond *suite_of(const char *s)
 {
-    return !strcmp(s, "meltrail") ? suite_meltrail : !strcmp(s, "meltrailtest") ? suite_meltrailtest :
+    return !strncmp(s, "dcdrain", 7) ? (strstr(s, "test") ? suite_dcdraintest : suite_dcdrain) : !strcmp(s, "dcleak") ? suite_dcleak : !strcmp(s, "dcleaktest") ? suite_dcleaktest :
+           !strcmp(s, "meltrail") ? suite_meltrail : !strcmp(s, "meltrailtest") ? suite_meltrailtest :
            !strcmp(s, "meltdark2") ? suite_meltdark2 : !strcmp(s, "meltdark2test") ? suite_meltdark2test :
            !strcmp(s, "meltdark") ? suite_meltdark : !strcmp(s, "meltdarktest") ? suite_meltdarktest :
            !strcmp(s, "meltstrength") ? suite_meltstrength : !strcmp(s, "meltstrengthtest") ? suite_meltstrengthtest :
@@ -238,6 +258,7 @@ static int is_melt(const char *suite)
            !strcmp(suite, "meltrail") || !strcmp(suite, "meltrailtest");
 }
 static int is_rail(const char *suite) { return !strncmp(suite, "meltrail", 8); }
+static int is_dcleak(const char *suite) { return !strncmp(suite, "dcleak", 6) || !strncmp(suite, "dcdrain", 7); }     /* (dcdrain: the same cells, below) */
 
 /* ---- the plan --------------------------------------------------------------- */
 
@@ -337,6 +358,9 @@ static void cat(seq *s, const seq *t) { for (int i = 0; i < t->n; i++) put(s, t-
 
 /* the panel's A2 (uncut) of one transition, its phases as they are */
 static seq a2_w2b, a2_b2w;
+#define DCL_MID 16                      /* dcleak: the reveal's GC16 levels (30 = white): the left half of a cell, */
+#define DCL_LIGHT 24                    /* the right half */
+static seq gc16_rev[2];                 /* the waveform's GC16 white -> DCL_MID, white -> DCL_LIGHT */
 static seq gc16_w2w;                    /* GC16 white -> white (the run end's swing of a stale white; the dc suite's last step) */
 static int gc16_ins = -1;               /* the frame the dc payback's black frames go before (-1: the waveform has no black stretch) */
 #define PAY_RUNMIN 12                   /* black frames in a row that count as the black phase (epd-engine.c) */
@@ -382,6 +406,10 @@ static int load_a2(const char *wbf_path, int celsius)
     nf = epd_wbf_frames(&w, EPD_GC16, epd_wbf_temp_index(&w, celsius), &fr);
     if (nf <= 0) return -1;
     for (int k = 0; k < nf; k++) put(&gc16_w2w, fr[k * 1024 + (30 << 5 | 30)] & 3, 1);
+    for (int h = 0; h < 2; h++) {
+        gc16_rev[h].n = 0;
+        for (int k = 0; k < nf; k++) put(&gc16_rev[h], fr[k * 1024 + ((h ? DCL_LIGHT : DCL_MID) << 5 | 30)] & 3, 1);
+    }
     free(fr);
     gc16_ins = pay_insert_at(&gc16_w2w, 0);
     melt_load(&w, epd_wbf_temp_index(&w, celsius));
@@ -439,6 +467,103 @@ static int compile_dc(const char *c, seq *s)
         put(s, gc16_w2w.ph[k], 1);
     }
     return 0;
+}
+
+/* ---- the dcleak suite -------------------------------------------------------- */
+
+/* The question: how does the DC residue on the film depend on the amount of one-way drive and on the time since it?
+ * (sizes the daemon's DC record: its saturation and its leak.) The drive is DC without an optical change: white frames
+ * on a white pixel (D<n>), or, for the black-ward arm, black frames on a black pixel (B<n>: an uncut A2 to black, the
+ * n black frames, an uncut A2 back to white; H<n> is the control with the same round trip and the same hold, no black
+ * frames). The n frames come in chunks of cfg->chunk with cfg->gap idle frames between (the panel is not held long).
+ * The wait w is the idle time from the last drive frame to the reveal (w a, b, c = cfg->w[0..2]); every program is laid
+ * out from the end, so all waits end at the reveal frame dcl_tr(): the longest wait is driven first, the panel idles
+ * between. The reveal is the same for every cell: the waveform's GC16 white -> DCL_MID on the left half of the cell,
+ * white -> DCL_LIGHT on the right half; residue shows as a patch against the C (nothing driven) cells. */
+typedef struct { int chunk, gap, w[3], burst; } dcl_cfg;      /* burst: dcdrainburst's neutral frames after the drive */
+static const dcl_cfg dcl_full = { 64, 8, { 424, 10169, 76271 }, 0 };      /* 5 s, 2 min, 15 min at FRAME_MS */
+static const dcl_cfg dcl_test = { 4, 2, { 40, 80, 160 }, 0 };
+static const dcl_cfg dcl_drain = { 64, 8, { 10169, 10169, 10169 }, 256 };  /* dcdrain: every wait letter is 2 min; the burst 256 frames (~3 s) */
+static const dcl_cfg dcl_draintest = { 4, 2, { 80, 80, 80 }, 8 };
+static const dcl_cfg *dcl = &dcl_full;
+static void dcl_use(const char *suite)
+{
+    const int t = strstr(suite, "test") != NULL;
+    dcl = !strncmp(suite, "dcdrain", 7) ? (t ? &dcl_draintest : &dcl_drain) : t ? &dcl_test : &dcl_full;
+}
+/* dcdrain's wait mode of a suite: 0 powered, neutral frames the whole wait (scan; dcleak's own), 1 the rails down for the whole wait (off),
+ * 2 a burst of dcl->burst neutral frames, then the rails down (burst) */
+static int dcl_mode(const char *suite) { return strncmp(suite, "dcdrain", 7) ? 0 : strncmp(suite + 7, "off", 3) == 0 ? 1 : strncmp(suite + 7, "burst", 5) == 0 ? 2 : 0; }
+
+/* "D256b": kind D/B/H, n frames (a multiple of the chunk, 1.. for D and B, 0 allowed nowhere), the wait index 0..2; "C": nothing */
+static int dcl_parse(const char *c, char *kind, int *n, int *wi)
+{
+    if (c[0] != 'D' && c[0] != 'B' && c[0] != 'H') return -1;
+    char *e;
+    long v = strtol(c + 1, &e, 10);
+    if (e == c + 1 || v <= 0 || v > 100000 || v % dcl->chunk) return -1;
+    if (e[0] < 'a' || e[0] > 'c' || e[1]) return -1;
+    *kind = c[0]; *n = (int)v; *wi = e[0] - 'a';
+    return 0;
+}
+
+static int dcl_span(int n) { return n + (n / dcl->chunk - 1) * dcl->gap; }
+/* frames before the first chunk (the A2 to black) and the length from the program's first frame to the reveal's start */
+static int dcl_pre(char kind) { return kind == 'D' ? 0 : a2_w2b.n; }
+static int dcl_len(const char *c)
+{
+    char k; int n, wi;
+    return dcl_parse(c, &k, &n, &wi) ? 0 : dcl_pre(k) + dcl_span(n) + dcl->w[wi];
+}
+
+/* the frame the reveal starts at: the longest program of the suite ends its wait there (the same for every plan of the suite) */
+static int dcl_tr(const char *suite)
+{
+    int t = 0;
+    for (const cond *c = suite_of(suite); c && c->name; c++) if (dcl_len(c->name) > t) t = dcl_len(c->name);
+    return t;
+}
+static int dcl_t;
+static void dcl_set(const char *suite) { dcl_use(suite); dcl_t = dcl_tr(suite); }
+
+/* half 0: the reveal to DCL_MID (left), 1: to DCL_LIGHT (right) */
+static int compile_dcleak(const char *c, seq *s, int half)
+{
+    char k = 0; int n = 0, wi = 0;
+    s->n = 0;
+    if (!strcmp(c, "-")) return 0;
+    if (!gc16_rev[half].n || !dcl_t) return -1;
+    if (strcmp(c, "C")) {
+        if (dcl_parse(c, &k, &n, &wi)) return -1;
+        if (k != 'D' && dcl->w[wi] <= a2_b2w.n + 2) return -1;       /* the A2 back to white fits in the wait */
+        const int len = dcl_len(c);
+        if (len > dcl_t) return -1;
+        put(s, 0, dcl_t - len);
+        if (k != 'D') cat(s, &a2_w2b);
+        for (int j = 0; j < n / dcl->chunk; j++) {
+            if (j) put(s, 0, dcl->gap);
+            put(s, k == 'D' ? 2 : k == 'B' ? 1 : 0, dcl->chunk);
+        }
+        if (k != 'D') cat(s, &a2_b2w);
+    }
+    if (s->n > dcl_t) return -1;
+    put(s, 0, dcl_t - s->n);
+    cat(s, &gc16_rev[half]);
+    return 0;
+}
+
+/* the key's line of a cell */
+static void dcl_describe(const char *c, char *out, size_t sz)
+{
+    char k; int n, wi;
+    if (!strcmp(c, "-")) snprintf(out, sz, "empty");
+    else if (!strcmp(c, "C")) snprintf(out, sz, "D 0 (nothing driven)");
+    else if (dcl_parse(c, &k, &n, &wi))
+        snprintf(out, sz, "?");
+    else
+        snprintf(out, sz, "%s %d frames in %d chunks (%d idle between), W %d frames (~%.0f s)%s",
+                 k == 'D' ? "white-ward" : k == 'B' ? "black-ward" : "control, no drive (A2 round trip and hold as the black-ward arm):", n, n / dcl->chunk,
+                 dcl->gap, dcl->w[wi], dcl->w[wi] * FRAME_MS / 1e3, k == 'D' ? "" : "; W from the last chunk, the A2 back included");
 }
 
 /* ---- the melt suite ---------------------------------------------------------- */
@@ -918,6 +1043,8 @@ static void melt_select(const char *suite) { melt_use(suite); melt_maps(); }
 /* the judging question of a suite (the start's and the key's wording) */
 static const char *judge_ask(const char *suite)
 {
+    if (is_dcleak(suite))
+        return "rank the cells by how strong a patch each shows against the cells around it, strongest first, named after the time: `judge mid LABEL...` for the left halves (the mid grey), `judge light LABEL...` for the right halves (the light grey); a cell not named shows no patch";
     if (is_rail(suite))
         return "the labels whose cells show a ghost of the scrolled text, a flash of the white or black areas, or two systems at once (the greys and the black/white behaving differently); a ranking from the calmest cell down helps";
     if (!strncmp(suite, "meltstrength", 12) || !strncmp(suite, "meltdark", 8))
@@ -996,7 +1123,7 @@ static int compile(const char *c, seq *s)
 static int is_dc(const char *suite) { return !strcmp(suite, "dc") || !strcmp(suite, "dctest"); }
 static int compile_suite(const char *suite, const char *c, seq *s)
 {
-    return is_dc(suite) ? compile_dc(c, s) : is_melt(suite) ? compile_melt(suite, c, s) : compile(c, s);
+    return is_dcleak(suite) ? (dcl_set(suite), compile_dcleak(c, s, 0)) : is_dc(suite) ? compile_dc(c, s) : is_melt(suite) ? compile_melt(suite, c, s) : compile(c, s);
 }
 
 /* ---- geometry ----------------------------------------------------------------- */
@@ -1074,6 +1201,12 @@ static void label_image(uint8_t *g, const plan *p)
 
 static struct {
     seq s[NCELL];
+    seq s2[NCELL];              /* dcleak: the right half of the cell (s: the left half; the same drive, the reveal differs) */
+    int split;
+    int seg_end, resume;        /* dcdrain off/burst: the raw run stops after this frame (the rails down), the next starts at resume; 0: one run */
+    long cur;                   /* a battery current sample (uA) at sample_f, 0: none */
+    int sample_f;
+    int skipped;                /* frames never played (resume - seg_end) */
     epd_rect r[NCELL];
     int f, total;
     int lo, hi;                 /* the wire lines the cells span */
@@ -1116,24 +1249,30 @@ static void melt_raw(uint32_t *words)
     }
 }
 
+static long battery_current_ua(void);
 static int raw_frame(void *arg, uint32_t *words, int dirty[2])
 {
     (void)arg;
+    if (epdlab.sample_f && epdlab.f == epdlab.sample_f) epdlab.cur = battery_current_ua();
     const int line0 = EPD_DATA0 / EPD_LINE, col0 = EPD_DATA0 % EPD_LINE;
     if (epdlab.melt) melt_raw(words);
-    for (int i = 0; i < NCELL && !epdlab.melt; i++) {
-        int ph = epdlab.f < epdlab.s[i].n ? epdlab.s[i].ph[epdlab.f] : 0;
-        if (!ph) continue;
-        uint32_t v = ph == 1 ? 0x5555u : ph == 2 ? 0xAAAAu : 0xFFFFu;
-        epd_rect r = epdlab.r[i];
-        for (int y = r.y; y < r.y + r.h; y++) {
-            uint32_t *w = words + (size_t)(line0 + PH - 1 - y) * EPD_LINE + col0 + r.x / 8;
-            for (int k = 0; k < r.w / 8; k++) w[k] |= v;
+    for (int i = 0; i < NCELL && !epdlab.melt; i++)
+        for (int h = 0; h < (epdlab.split ? 2 : 1); h++) {
+            const seq *q = h ? &epdlab.s2[i] : &epdlab.s[i];
+            int ph = epdlab.f < q->n ? q->ph[epdlab.f] : 0;
+            if (!ph) continue;
+            uint32_t v = ph == 1 ? 0x5555u : ph == 2 ? 0xAAAAu : 0xFFFFu;
+            epd_rect r = epdlab.r[i];
+            const int y0 = epdlab.split ? r.y + h * (r.h / 2) : r.y, y1 = epdlab.split ? y0 + r.h / 2 : r.y + r.h;     /* (the halves by panel y = view x: left, right) */
+            for (int y = y0; y < y1; y++) {
+                uint32_t *w = words + (size_t)(line0 + PH - 1 - y) * EPD_LINE + col0 + r.x / 8;
+                for (int k = 0; k < r.w / 8; k++) w[k] |= v;
+            }
         }
-    }
     /* every frame the cells' lines whole: cleared (epd_render_begin) and copied */
     if (epdlab.lo < dirty[0]) dirty[0] = epdlab.lo;
     if (epdlab.hi > dirty[1]) dirty[1] = epdlab.hi;
+    if (epdlab.seg_end && epdlab.f + 1 == epdlab.seg_end) { epdlab.f++; return 0; }       /* (this frame is idle: the run's last) */
     return ++epdlab.f < epdlab.total;
 }
 
@@ -1189,6 +1328,31 @@ static int battery_percent(void)
     return pct;
 }
 
+/* the battery's current_now in uA (sign as the supply reports it), 0 if none reads */
+static long battery_current_ua(void)
+{
+    DIR *d = opendir("/sys/class/power_supply");
+    struct dirent *e;
+    long v = 0;
+    while (d && (e = readdir(d))) {
+        char p[300], b[32];
+        if (e->d_name[0] == '.') continue;
+        snprintf(p, sizeof p, "/sys/class/power_supply/%s/type", e->d_name);
+        FILE *f = fopen(p, "r");
+        if (!f) continue;
+        int bat = fgets(b, sizeof b, f) && !strncmp(b, "Battery", 7);
+        fclose(f);
+        if (!bat) continue;
+        snprintf(p, sizeof p, "/sys/class/power_supply/%s/current_now", e->d_name);
+        if (!(f = fopen(p, "r"))) continue;
+        if (fgets(b, sizeof b, f)) v = atol(b);
+        fclose(f);
+        if (v) break;
+    }
+    if (d) closedir(d);
+    return v;
+}
+
 /* the waveform and the temperature: the daemon's (env, epd.conf, the default) */
 static int lab_env(char *wbf, size_t n)
 {
@@ -1202,6 +1366,10 @@ static int lab_env(char *wbf, size_t n)
 static int lab_compile(const plan *p, const char **bad)
 {
     if (is_dc(p->suite)) dc_set_t(p->cond);
+    epdlab.split = is_dcleak(p->suite);
+    if (epdlab.split) dcl_set(p->suite);
+    epdlab.seg_end = epdlab.resume = epdlab.skipped = epdlab.sample_f = 0;
+    if (epdlab.split && !strncmp(p->suite, "dcdrain", 7) && !dcl_mode(p->suite)) epdlab.sample_f = dcl_t - dcl->w[0] / 2;       /* (scan: the current mid-wait) */
     epdlab.total = 0; epdlab.lo = EPD_LINES; epdlab.hi = 0;
     epdlab.melt = is_melt(p->suite);
     if (epdlab.melt) {
@@ -1212,13 +1380,24 @@ static int lab_compile(const plan *p, const char **bad)
         if (compile_suite(p->suite, p->cond[i], &epdlab.s[i])) { *bad = p->cond[i]; return -1; }
         epdlab.kind[i] = epdlab.melt ? melt_kind(p->cond[i]) : 0;
         epdlab.r[i] = cell_panel(i);
+        if (epdlab.split && compile_dcleak(p->cond[i], &epdlab.s2[i], 1)) { *bad = p->cond[i]; return -1; }
         if (epdlab.s[i].n > epdlab.total) epdlab.total = epdlab.s[i].n;
+        if (epdlab.split && epdlab.s2[i].n > epdlab.total) epdlab.total = epdlab.s2[i].n;
         int l0 = EPD_DATA0 / EPD_LINE + PH - epdlab.r[i].y - epdlab.r[i].h, l1 = EPD_DATA0 / EPD_LINE + PH - epdlab.r[i].y;
         if (l0 < epdlab.lo) epdlab.lo = l0;
         if (l1 > epdlab.hi) epdlab.hi = l1;
     }
     if (epdlab.melt) epdlab.total = melt_len();
     epdlab.total += 3;                             /* ending in frames that drive nothing */
+    if (epdlab.split && dcl_mode(p->suite)) {
+        /* the last drive frame of every cell is dcl_t - w - 1 (all the suite's cells share the wait); the first run ends 3 idle frames
+         * after it (off) or after the burst (burst), and every neutral frame of the wait after that is not played: the rails are down */
+        const int w = dcl->w[0], last = dcl_t - w - 1;
+        epdlab.seg_end = last + 1 + (dcl_mode(p->suite) == 2 ? dcl->burst : 0) + 3;
+        epdlab.resume = dcl_t;
+        epdlab.skipped = epdlab.resume - epdlab.seg_end;
+        if (epdlab.skipped <= 0) { *bad = p->suite; return -1; }
+    }
     return 0;
 }
 
@@ -1234,6 +1413,10 @@ static int lab_run(const plan *p, const char *wbf, int celsius)
     if (lab_compile(p, &bad)) { logf_("failed: condition %s", bad); return -1; }
     logf_("suite %s seed %u%s: %d cells, %d frames (~%.1f min), %d C; A2 %d frames", p->suite, p->seed, p->dry ? " DRY (rails off)" : "",
           NCELL, epdlab.total, lab_drive_s() / 60, celsius, a2_b2w.n);
+    if (epdlab.split)
+        logf_("dcleak: chunks of %d frames, %d idle between; reveal (GC16 white -> %d left, -> %d right) at frame %d (%.1f s); waits %d / %d / %d frames (~%.0f / %.0f / %.0f s at %.1f ms) from the last drive frame; "
+              "frames per cell in the key", dcl->chunk, dcl->gap, DCL_MID, DCL_LIGHT, dcl_t, dcl_t * FRAME_MS / 1e3, dcl->w[0], dcl->w[1], dcl->w[2],
+              dcl->w[0] * FRAME_MS / 1e3, dcl->w[1] * FRAME_MS / 1e3, dcl->w[2] * FRAME_MS / 1e3, FRAME_MS);
     if (epdlab.melt && mcfg->shake) {
         int net = 0;
         for (int k = 0; k < a2_b2w.n; k++) net += (a2_b2w.ph[k] == 2) - (a2_b2w.ph[k] == 1) + (a2_w2b.ph[k] == 2) - (a2_w2b.ph[k] == 1);
@@ -1258,18 +1441,43 @@ static int lab_run(const plan *p, const char *wbf, int celsius)
     epd_stream_stats(s, &st0);
     epdlab.f = 0;
     struct timespec t0, t1;
+    struct rusage ru0, ru1;
+    getrusage(RUSAGE_SELF, &ru0);
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    if (epd_stream_raw(s, raw_frame, NULL)) { logf_("failed: raw frames refused"); epd_stream_close(s); return -1; }
-    epd_stream_wait_idle(s);
+    long cur_off = 0;                               /* the battery's current_now (uA) mid-wait with the rails down (off, burst) */
+    epdlab.cur = 0;
+    for (int seg = 0; seg < 2; seg++) {
+        if (epd_stream_raw(s, raw_frame, NULL)) { logf_("failed: raw frames refused"); epd_stream_close(s); return -1; }
+        epd_stream_wait_idle(s);
+        if (!epdlab.seg_end || seg) break;
+        /* dcdrain off / burst: the rails go down (the stream's linger) and stay down until the reveal; the wait is counted from the last drive frame */
+        const int ahead = epdlab.f - (dcl_t - dcl->w[0]);       /* frames since the last drive frame, ~ the wait's start */
+        double wait_s = dcl->w[0] * FRAME_MS / 1e3 - ahead * FRAME_MS / 1e3;
+        logf_("dcdrain: the first run ended at frame %d (the neutral frames since the last drive frame: %d); the rails stay down for %.1f s, then the reveal", epdlab.f, ahead - 1, wait_s);
+        usleep((useconds_t)(wait_s * 0.5e6));
+        cur_off = battery_current_ua();
+        usleep((useconds_t)(wait_s * 0.5e6));
+        epdlab.f = epdlab.resume;
+        if (cur_off) logf_("dcdrain: battery current_now %ld uA with the rails down (mid-wait)", cur_off);
+    }
     clock_gettime(CLOCK_MONOTONIC, &t1);
+    getrusage(RUSAGE_SELF, &ru1);
     epd_stream_stats(s, &st1);
     double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+    const int frames_played = epdlab.total - epdlab.skipped;
     logf_("T0 drive done: %d of %d frames played, %llu flipped, %llu late (> 0.7 ms after the event), %llu link ups, %llu rail drops, %.0f ms (%.1f ms a frame)",
-          epdlab.f, epdlab.total, (unsigned long long)(st1.frames - st0.frames), (unsigned long long)(st1.late - st0.late),
-          (unsigned long long)(st1.links - st0.links), (unsigned long long)(st1.rail_drops - st0.rail_drops), ms, ms / (epdlab.f ? epdlab.f : 1));
+          frames_played, epdlab.total, (unsigned long long)(st1.frames - st0.frames), (unsigned long long)(st1.late - st0.late),
+          (unsigned long long)(st1.links - st0.links), (unsigned long long)(st1.rail_drops - st0.rail_drops), ms, ms / (frames_played ? frames_played : 1));
+    double cpu = (ru1.ru_utime.tv_sec - ru0.ru_utime.tv_sec) + (ru1.ru_utime.tv_usec - ru0.ru_utime.tv_usec) / 1e6 +
+                 (ru1.ru_stime.tv_sec - ru0.ru_stime.tv_sec) + (ru1.ru_stime.tv_usec - ru0.ru_stime.tv_usec) / 1e6;
+    if (epdlab.split)
+        logf_("panel on: %d frames scanned (~%.1f s) of the run's %d (~%.1f s with the wait); this process used %.2f s of CPU in the run (%.1f %% of one core while scanning)%s",
+              frames_played, frames_played * FRAME_MS / 1e3, epdlab.total, epdlab.total * FRAME_MS / 1e3, cpu, ms > 0 ? 100 * cpu / (frames_played * FRAME_MS / 1e3) : 0.0,
+              "");
+    if (epdlab.cur) logf_("battery current_now %ld uA mid-wait with the panel scanned (neutral frames)", epdlab.cur);
     unsigned long long fl = st1.frames - st0.frames, late = st1.late - st0.late;
     int rc = 0;
-    if (fl != (unsigned long long)epdlab.total) { logf_("INVALID RUN: %llu of %d frames reached the panel (a link drop?): discard it", fl, epdlab.total); rc = 1; }
+    if (fl != (unsigned long long)frames_played) { logf_("INVALID RUN: %llu of %d frames reached the panel (a link drop?): discard it", fl, frames_played); rc = 1; }
     else logf_("valid: every frame reached the panel%s", late ? "; some flipped late (a frame may have shown twice): note it" : "");
     if (!p->dry) epd_stream_save_levels(s, LEVELS);  /* (dry: the panel is unchanged, the daemon's own levels stay right) */
     epd_stream_close(s);
@@ -1338,7 +1546,7 @@ static void status_print(void)
 static int start(const char *suite, unsigned seed, int dry)
 {
     plan p;
-    if (plan_make(&p, suite, seed, dry)) { fprintf(stderr, "glassine-epdlab: suite: melt, melttest, melthist, melthisttest, meltshake, meltshaketest, meltstrength, meltstrengthtest, meltdark, meltdarktest, meltdark2, meltdark2test, meltrail, meltrailtest, dc, dctest, static, arrival, grey, grey2, topup or heal\n"); return 2; }
+    if (plan_make(&p, suite, seed, dry)) { fprintf(stderr, "glassine-epdlab: suite: melt, melttest, melthist, melthisttest, meltshake, meltshaketest, meltstrength, meltstrengthtest, meltdark, meltdarktest, meltdark2, meltdark2test, meltrail, meltrailtest, dcleak, dcleaktest, dcdrainoff, dcdrainburst, dcdrainscan (and ...test), dc, dctest, static, arrival, grey, grey2, topup or heal\n"); return 2; }
     if (access("/dev/ebc", F_OK) == 0) { fprintf(stderr, "glassine-epdlab: the stock kernel's /dev/ebc: mainline only\n"); return 1; }
     int bat = battery_percent();
     if (!dry && bat >= 0 && bat < MIN_BATTERY) {
@@ -1369,7 +1577,8 @@ static int start(const char *suite, unsigned seed, int dry)
     if (!status_has("T0 drive done")) { fprintf(stderr, "glassine-epdlab: the run did not finish\n"); return 1; }
     printf("\nT0 = the drive's end (above). Look at the panel now and judge:  glassine-epdlab judge t0 LABEL...\n"
            "(%s; none: judge t0)\n", judge_ask(suite));
-    if (is_rail(suite)) printf("Only t0 for this suite. Then key, then end.\n");
+    if (is_dcleak(suite)) printf("One look only (t0 = mid, the left halves; t10 = light, the right halves; both are this one look). Then key, then end.\n");
+    else if (is_rail(suite)) printf("Only t0 for this suite. Then key, then end.\n");
     else printf("Then once more ~10 minutes later: glassine-epdlab judge t10 LABEL...; then key, then end.\n");
     return 0;
 }
@@ -1394,6 +1603,52 @@ static int judge_read(int when, int mark[NCELL], int *have)
     return 0;
 }
 
+/* the cells of the last judgment of a time, in the order given (a ranking); -1 ends the list */
+static int judge_order(int when, int ord[NCELL + 1])
+{
+    static const char *tn[] = { "t0", "t10" };
+    FILE *f = fopen(judge_path, "r");
+    char line[512];
+    int n = 0, have = 0;
+    ord[0] = -1;
+    if (!f) return 0;
+    while (fgets(line, sizeof line, f)) {
+        char *tok = strtok(line, " \n");
+        if (!tok || strcmp(tok, tn[when])) continue;
+        have = 1; n = 0;
+        while ((tok = strtok(NULL, " \n"))) { int k = label_index(tok); if (k >= 0 && n < NCELL) ord[n++] = k; }
+        ord[n] = -1;
+    }
+    fclose(f);
+    return have;
+}
+
+/* dcleak: per condition the ranks its cells got (1 = the strongest patch) and the mean rank, an unnamed cell counting as
+ * "no patch" (rank = the number of named cells + 1, tied) */
+static void dcl_score_print(const plan *p, int when, const int *ord)
+{
+    int rank[NCELL], nr = 0;
+    for (int i = 0; i < NCELL; i++) rank[i] = 0;
+    for (; ord[nr] >= 0; nr++) rank[ord[nr]] = nr + 1;
+    printf("  ranked %d cell%s, strongest first:", nr, nr == 1 ? "" : "s");
+    for (int j = 0; j < nr; j++) { char l[3]; label(ord[j], l); printf(" %s(%s)", l, p->cond[ord[j]]); }
+    printf("\n  %-8s %-5s %-30s ranks (- = no patch)\n", "cond", "mean", when ? "light (right halves)" : "mid (left halves)");
+    for (const cond *c = suite_of(p->suite); c->name; c++) {
+        double sum = 0;
+        int t = 0;
+        char ls[160] = "";
+        for (int i = 0; i < NCELL; i++)
+            if (!strcmp(p->cond[i], c->name)) {
+                t++;
+                sum += rank[i] ? rank[i] : nr + 1;
+                char b[16];
+                if (rank[i]) snprintf(b, sizeof b, " %d", rank[i]); else snprintf(b, sizeof b, " -");
+                strncat(ls, b, sizeof ls - strlen(ls) - 1);
+            }
+        printf("  %-8s %-5.1f %-30s%s\n", c->name, t ? sum / t : 0.0, "", ls);
+    }
+}
+
 static void score_print(const plan *p, int when, const int mark[NCELL])
 {
     const cond *cs = suite_of(p->suite);
@@ -1414,18 +1669,22 @@ static int judge(int n, char **lb)
     plan p;
     if (plan_read(&p)) { fprintf(stderr, "glassine-epdlab: no plan\n"); return 1; }
     int when = 0;
-    if (n > 0 && (!strcmp(lb[0], "t0") || !strcmp(lb[0], "t10"))) { when = lb[0][1] == '1'; n--; lb++; }
-    int mark[NCELL] = { 0 };
+    if (n > 0 && (!strcmp(lb[0], "t0") || !strcmp(lb[0], "t10") || (is_dcleak(p.suite) && (!strcmp(lb[0], "mid") || !strcmp(lb[0], "light"))))) {
+        when = lb[0][1] == '1' || lb[0][0] == 'l';
+        n--; lb++;
+    }
+    int mark[NCELL] = { 0 }, ord[NCELL], no = 0;
     for (int i = 0; i < n; i++) {
         int k = label_index(lb[i]);
         if (k < 0) { fprintf(stderr, "glassine-epdlab: %s: not a label (A1..E7)\n", lb[i]); return 2; }
         if (!strcmp(p.cond[k], "-")) { fprintf(stderr, "glassine-epdlab: %s is an empty cell\n", lb[i]); return 2; }
+        if (!mark[k]) ord[no++] = k;      /* (the order given is kept: a ranking, strongest first) */
         mark[k] = 1;
     }
     FILE *f = fopen(judge_path, "a");
     if (f) {
         fprintf(f, "%s", when ? "t10" : "t0");
-        for (int i = 0; i < NCELL; i++) if (mark[i]) { char l[3]; label(i, l); fprintf(f, " %s", l); }
+        for (int i = 0; i < no; i++) { char l[3]; label(ord[i], l); fprintf(f, " %s", l); }
         fprintf(f, "\n");
         fclose(f);
     }
@@ -1438,14 +1697,27 @@ static int key(void)
     plan p;
     if (plan_read(&p)) { fprintf(stderr, "glassine-epdlab: no plan\n"); return 1; }
     printf("suite %s, seed %u%s (the labels on the panel name the cells)\n", p.suite, p.seed, p.dry ? ", dry" : "");
+    if (!strncmp(p.suite, "dcdrain", 7)) { dcl_use(p.suite); printf("wait mode: %s\n", dcl_mode(p.suite) == 1 ? "off (the rails down for the whole wait)" : dcl_mode(p.suite) == 2 ? "burst (neutral frames right after the drive, then the rails down)" : "scan (neutral frames the whole wait, the rails up)"); }
     for (int r = 0; r < NROW; r++) {
         for (int c = 0; c < NCOL; c++) { char l[3]; label(c * NROW + r, l); printf("  %s %-8s", l, p.cond[c * NROW + r]); }
         putchar('\n');
+    }
+    if (is_dcleak(p.suite)) {
+        dcl_set(p.suite);
+        printf("the cells' drive (W: from the last drive frame to the reveal; the reveal is the same for every cell):\n");
+        for (int i = 0; i < NCELL; i++) { char l[3], d[200]; if (!strcmp(p.cond[i], "-")) continue; label(i, l); dcl_describe(p.cond[i], d, sizeof d); printf("  %s %-7s %s\n", l, p.cond[i], d); }
     }
     for (int w = 0; w < 2; w++) {
         int mark[NCELL], have;
         judge_read(w, mark, &have);
         if (!have) continue;
+        if (is_dcleak(p.suite)) {
+            int ord[NCELL + 1];
+            judge_order(w, ord);
+            printf("\nranked at the %s reveal:\n", w ? "light" : "mid");
+            dcl_score_print(&p, w, ord);
+            continue;
+        }
         printf("\nmarked at %s (%s), by condition (marked / cells):\n", w ? "t10" : "t0", is_rail(p.suite) ? "ghost, flash or two systems" : is_melt(p.suite) ? "texture or tone" : "different from white");
         score_print(&p, w, mark);
     }
@@ -1469,7 +1741,7 @@ int main(int argc, char **argv)
         sleep(1);
         return ctl_send("full\n") ? 1 : 0;
     }
-    fprintf(stderr, "usage: glassine-epdlab start melt|melthist|meltshake|meltstrength|meltdark|meltdark2|meltrail|dc|static|arrival|grey|grey2|topup|heal [SEED] [dry] | status | judge [t0|t10] LABEL... | key | end\n");
+    fprintf(stderr, "usage: glassine-epdlab start melt|melthist|meltshake|meltstrength|meltdark|meltdark2|meltrail|dcleak|dcdrainoff|dcdrainburst|dcdrainscan|dc|static|arrival|grey|grey2|topup|heal [SEED] [dry] | status | judge [t0|t10|mid|light] LABEL... | key | end\n");
     return 2;
 }
 #endif
