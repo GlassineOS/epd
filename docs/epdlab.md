@@ -21,11 +21,11 @@ Mainline kernel only (the userspace engine). The epdlab refuses on the stock ker
 |---|---|
 | `glassine-epdlab start SUITE [SEED] [dry]` | prints the expected duration, hands over, waits, prints the log. `dry`: rails off, nothing changes on the panel (a pipeline check) |
 | `glassine-epdlab status` | the log: frames, late frames, link drops |
-| `glassine-epdlab judge [t0\|t10] [LABEL...]` | the labels that look different from the white around them (greyer or lighter; the `melt` suite asks for visible dither texture or a clearly different tone instead). No label: none. Recorded per time; the last call per time wins |
+| `glassine-epdlab judge [t0\|t10\|mid\|light] [LABEL...]` | the labels that look different from the white around them (greyer or lighter; the `melt` suite asks for visible dither texture or a clearly different tone instead). No label: none. Recorded per time; the last call per time wins |
 | `glassine-epdlab key` | the plan (which cell is which) and the score per condition and per judgment time |
 | `glassine-epdlab end` | rails on (`dry=off`) and a full refresh |
 
-Suites: `melt`, `melttest`, `melthist`, `melthisttest`, `meltshake`, `meltshaketest`, `dc`, `dctest` (below), `static`, `arrival`, `grey`, `grey2`, `topup`, `heal`
+Suites: `melt`, `melttest`, `melthist`, `melthisttest`, `meltshake`, `meltshaketest`, `dc`, `dctest` (below), `dcleak`, `dcleaktest` (below), `static`, `arrival`, `grey`, `grey2`, `topup`, `heal`
 (the header comment of `src/glassine-epdlab.c` describes the older ones).
 `src/glassine-epdlab-photo.py` measures a run from a photo against the GC16 grey
 strip under the grid.
@@ -548,6 +548,68 @@ glassine-epdlab key
 glassine-epdlab end
 ```
 
+## Suite `dcleak`: how much DC residue does one-way drive leave, and how fast does it leak?
+
+The daemon keeps a per-pixel DC record (+1 a white frame, -1 a black frame; `dc_wide`: 16 bits or +-127) and
+pays a white-ward surplus back with extra black frames (`docs/knobs.md`, "DC payback"). The record is unbounded
+in the code. The film's residual charge probably relaxes over time and saturates, so a record that keeps every
+frame forever overstates the debt. The `dc` suite showed the residue is real (a lasting one-way drive left
+retention one balanced GC16 did not erase); it did not vary the time since the drive, and its drive was isolated
+pulses (n up to 20000) that took 12 minutes. `dcleak` measures the amount D and the wait W on their own, so the
+record's saturation and leak can be sized from data.
+
+The drive is pure DC without an optical change, as the `hammer_idle` finding allows (extra white drive on a
+saturated white does not grey it): white frames on a white pixel (white-ward), or black frames on a black one
+(black-ward). It comes in chunks of 64 frames with 8 idle frames between, so the panel is not held on one rail for
+long; D = 1024 is 16 chunks, 1144 frames (13.5 s). Every cell starts from the calibrated white; the programs run
+in parallel frame by frame (the drive is per pixel, so groups cost no extra time).
+
+The wait W is the idle time from a cell's last drive frame to the reveal. Every program is laid out from the end,
+so all the waits end at the same frame (the reveal), the longest wait is driven first and the panel idles
+between. The reveal is one balanced GC16 for every cell: the waveform's own white to a mid grey (level 16 of 30)
+on the left half of the cell and white to a light grey (level 24) on the right half. Residue then shows as a
+lighter or darker patch against the `C` cells, which were never driven.
+
+| Condition | Cells | Drive | W |
+|---|---|---|---|
+| `C` | 4 | nothing (D = 0, the control) | - |
+| `D64a` | 3 | 64 white frames (1 chunk) | 5 s (424 frames) |
+| `D256a`, `D1024a` | 4 + 4 | 256 (4 chunks), 1024 (16 chunks) white frames | 5 s |
+| `D256b`, `D1024b` | 3 + 4 | the same | 2 min (10169 frames) |
+| `D256c`, `D1024c` | 3 + 4 | the same | 15 min (76271 frames) |
+| `B256a` | 3 | black-ward: an uncut A2 to black, 256 black frames in 4 chunks, an uncut A2 back to white | 5 s from the last chunk |
+| `H256a` | 3 | the control of `B256a`: the same A2 round trip and the same hold, no black frames | 5 s |
+
+The black-ward arm needs the pixel on the black rail, so it goes there and back with the A2; `H256a` has the same
+round trip, hold and wait, so the difference between `B256a` and `H256a` is the 256 black frames alone. The
+cells are 35 of 35, no empty ones. Counts: four cells for the conditions the question rests on (D = 1024 at
+every W, D = 256 at 5 s), three for the rest. D = 0 has no W, one control group serves every W.
+
+Timeline of the full suite: 77415 frames from the first drive frame to the reveal (the `D1024c` cells' 1144 drive
+frames plus their 76271-frame wait), then the reveal's GC16 (28 frames on the test waveform; the daemon's real
+waveform has its own length). That is about 15.2 min of drive plus about 12 s of calibration: **about 15.4 min,
+nearly all of it idle**. `start` prints the exact figure. The waits are counted in frames at 11.8 ms; a panel
+running at 11.76 ms a frame (85 Hz) shortens them by 0.3 % (the log's ms a frame says).
+
+Judge once, at the end of the drive (no second look): rank the cells by how visible the patch is against the cells
+around it, strongest first, separately for the two halves (`judge mid LABEL...` for the left halves,
+`judge light LABEL...` for the right halves; an unnamed cell shows no patch; `t0` and `t10` are the same two
+slots). The order given is kept. `key` prints every cell's drive (white-ward or black-ward, n, chunks, W), the
+ranking, and per condition the ranks of its cells and the mean rank (an unnamed cell counts as one below the last
+named). What to read: the D = 0 cells give the floor; the patch strength against D (64, 256, 1024) at 5 s gives the
+saturation; against W (5 s, 2 min, 15 min) at D = 1024 and 256 the leak; `B256a` against `H256a` the black-ward
+side. `dcleaktest` is the same program with 4-frame chunks and waits of 40 / 80 / 160 frames (seconds; a
+pipeline check).
+
+```sh
+glassine-epdlab start dcleaktest 1 dry        # the pipeline check, rails off
+glassine-epdlab start dcleak 7                # ~15.4 min, mostly idle: leave the device alone
+glassine-epdlab judge mid B3 C5 ...           # the left halves, strongest patch first
+glassine-epdlab judge light C5 ...            # the right halves
+glassine-epdlab key
+glassine-epdlab end
+```
+
 ## Run sheet
 
 On the device, as root, with the session running on the mainline kernel, charged to
@@ -574,6 +636,7 @@ glassine-epdlab start meltstrength 7                # the melt strength suite: ~
 glassine-epdlab start meltdark 7                    # the dark-band suite: ~11.7 s of drive (judge: rank, dark bands)
 glassine-epdlab start meltdark2 7                   # the dark-band suite, GC16 from a rail: ~11.7 s of drive (judge: rank, dark bands, tones)
 glassine-epdlab start meltrail 7                    # the run end with and without rail frames: ~4 s of drive (judge t0 only: ghosts, flash, one system)
+glassine-epdlab start dcleak 7                      # DC residue against drive and wait: ~15.4 min, mostly idle (judge mid / light: rank the patches)
 
 # 4. T0: look at once, judge. Write down the labels that look greyer OR lighter than white
 #    (melt: the labels with visible dither texture or a clearly different tone)
