@@ -65,6 +65,17 @@
  *            meltdark, G16B (x1 melt, A2 to the black rail, idle, one GC16 black -> level), G16W (the same via the
  *            white rail), BKG (A2 to black without the melt-up, idle, GC16 black -> level). 5 cells each, F 3, D 2.
  *   meltdark2test  the meltdark2 suite, seconds long (a pipeline check)
+ *   meltrail does the melt run end look like one system with no flash for the black and white pixels too? The
+ *            daily situation: black text on a white, a light grey (26) and a dark grey (22) area, white-ward
+ *            drive on every pixel first (12 isolated white pulses), then 16 A2 steps of a scroll (the text moves
+ *            7 px a step, the greys dithered), a short rest, then the run end of the area: G (today's
+ *            GC16 run end: every cell the waveform's GC16, the flashing control), M (run_end=melt as shipped: the
+ *            greys melt, black and white targets keep the GC16's cells), R2, R4, R8 (the unified end: greys as
+ *            M, black and white targets 2 / 4 / 8 frames into their own rail, no GC16, no flash; only the pixels
+ *            the scroll touched), RP4 (R4 plus the DC payback inside the melt: dc_pay_melt 4, from the record the
+ *            cell's own history leaves). 5 cells each. Judge t0 only: do ghosts of the scrolled text remain,
+ *            and does the cell look like one system?
+ *   meltrailtest  the meltrail suite, seconds long (a pipeline check)
  *   dc       (the new one) from the calibrated white. C: nothing (4). Dn: a white-ward
  *            imbalance of n frames on a white pixel, as isolated single white pulses
  *            (one white frame, DC_GAP idle: the hammer's shape), n = 1000, 5000, 20000,
@@ -196,9 +207,15 @@ static const cond suite_meltdark2[] = {
 static const cond suite_meltdark2test[] = {
     { "DBK", 2 }, { "DG16", 2 }, { "G16B", 2 }, { "G16W", 2 }, { "BKG", 2 }, { "F", 2 }, { "D", 2 }, { NULL, 0 } };
 
+static const cond suite_meltrail[] = {
+    { "G", 5 }, { "M", 5 }, { "R2", 5 }, { "R4", 5 }, { "R8", 5 }, { "RP4", 5 }, { NULL, 0 } };
+static const cond suite_meltrailtest[] = {
+    { "G", 2 }, { "M", 2 }, { "R2", 2 }, { "R4", 2 }, { "R8", 2 }, { "RP4", 2 }, { NULL, 0 } };
+
 static const cond *suite_of(const char *s)
 {
-    return !strcmp(s, "meltdark2") ? suite_meltdark2 : !strcmp(s, "meltdark2test") ? suite_meltdark2test :
+    return !strcmp(s, "meltrail") ? suite_meltrail : !strcmp(s, "meltrailtest") ? suite_meltrailtest :
+           !strcmp(s, "meltdark2") ? suite_meltdark2 : !strcmp(s, "meltdark2test") ? suite_meltdark2test :
            !strcmp(s, "meltdark") ? suite_meltdark : !strcmp(s, "meltdarktest") ? suite_meltdarktest :
            !strcmp(s, "meltstrength") ? suite_meltstrength : !strcmp(s, "meltstrengthtest") ? suite_meltstrengthtest :
            !strcmp(s, "melt") ? suite_melt : !strcmp(s, "melttest") ? suite_melttest :
@@ -217,8 +234,10 @@ static int is_melt(const char *suite)
            !strcmp(suite, "meltshake") || !strcmp(suite, "meltshaketest") ||
            !strcmp(suite, "meltstrength") || !strcmp(suite, "meltstrengthtest") ||
            !strcmp(suite, "meltdark") || !strcmp(suite, "meltdarktest") ||
-           !strcmp(suite, "meltdark2") || !strcmp(suite, "meltdark2test");
+           !strcmp(suite, "meltdark2") || !strcmp(suite, "meltdark2test") ||
+           !strcmp(suite, "meltrail") || !strcmp(suite, "meltrailtest");
 }
+static int is_rail(const char *suite) { return !strncmp(suite, "meltrail", 8); }
 
 /* ---- the plan --------------------------------------------------------------- */
 
@@ -267,7 +286,7 @@ static int plan_write(const plan *p)
     if (!f) return -1;
     fchmod(fileno(f), 0600);
     fprintf(f, "suite %s\nseed %u\ndry %d\n", p->suite, p->seed, p->dry);
-    if (is_melt(p->suite)) {       /* the photo tool reads the band levels (top of the view first) and their height */
+    if (is_melt(p->suite) && !is_rail(p->suite)) {       /* the photo tool reads the band levels (top of the view first) and their height */
         fprintf(f, "bands");
         for (int b = 0; b < MB; b++) fprintf(f, " %d", melt_lvl[b]);
         fprintf(f, "\nbandpx %d\n", MELT_BAND);
@@ -468,6 +487,10 @@ static const melt_cfg melt_cfg_stest = { 3, 2, 0, 0, 1, { 0, 0, 0 }, 20, 1, { 0,
 /* meltstrength: the same, two arms of round trips (trips[0] = 2, trips[1] = 3) */
 static const melt_cfg melt_cfg_tfull = { 11, 10, 0, 0, 1, { 0, 0, 0 }, 850, 1, { 2, 3, 0, 0, 0 } };
 static const melt_cfg melt_cfg_ttest = { 3, 2, 0, 0, 1, { 0, 0, 0 }, 20, 1, { 2, 3, 0, 0, 0 } };
+/* meltrail: 12 white pulses (the hammer's shape: one white frame, one idle) on every pixel, 16 A2 steps of 7 px, a rest of 24 frames (~0.3 s) */
+static const melt_cfg melt_cfg_rfull = { 16, 6, 0, 24, 0, { 0, 0, 0 }, 0, 0, { 0 } };
+static const melt_cfg melt_cfg_rtest = { 4, 2, 0, 4, 0, { 0, 0, 0 }, 0, 0, { 0 } };
+static int mdcpre;                      /* meltrail: the white pulses before the history (2 frames each): 12, the test's 3 */
 static const melt_cfg *mcfg = &melt_cfg_full;
 
 enum { MT_M, MT_F, MT_D };        /* arm types */
@@ -499,9 +522,20 @@ static const mkind kinds_dark2[] = {
     { "DBK", MT_M, 0, 1, 0, 1, 2, DK_BK }, { "DG16", MT_M, 0, 1, 0, 1, 2, DK_G16P }, { "G16B", MT_M, 0, 1, 0, 1, 2, DK_G16B },
     { "G16W", MT_M, 0, 1, 0, 1, 2, DK_G16W }, { "BKG", MT_M, 0, 1, 0, 1, 2, DK_BKG },
     { "F", MT_F, 0, 0, 0, -1, 0, 0 }, { "D", MT_D, 0, 0, 0, -1, 0, 0 } };
+/* meltrail: G is the GC16 (MT_F), the others the run end's cells (kind_rl) */
+enum { RL_M = 1, RL_R2, RL_R4, RL_R8, RL_RP4 };
+static const mkind kinds_rail[] = {
+    { "G", MT_F, 0, 0, 0, -1, 0, 0 }, { "M", MT_M, 0, 0, 0, -1, 0, 0 }, { "R2", MT_M, 0, 0, 0, -1, 0, 0 },
+    { "R4", MT_M, 0, 0, 0, -1, 0, 0 }, { "R8", MT_M, 0, 0, 0, -1, 0, 0 }, { "RP4", MT_M, 0, 0, 0, -1, 0, 0 } };
 #define MELT_KMAX 8
 static const mkind *melt_kinds = kinds_melt;
 static int melt_nkind = 4;
+static int mrail;                       /* the meltrail suites: their own picture, classes and arms */
+static int kind_rl(int kind)            /* meltrail's arm of a kind: RL_M .. RL_RP4, 0 for G */
+{
+    const char *n = melt_kinds[kind].name;
+    return !mrail ? 0 : !strcmp(n, "M") ? RL_M : !strcmp(n, "R2") ? RL_R2 : !strcmp(n, "R4") ? RL_R4 : !strcmp(n, "R8") ? RL_R8 : !strcmp(n, "RP4") ? RL_RP4 : 0;
+}
 #define MELT_NKIND melt_nkind
 
 /* the kinds and timeline of a suite (light: the pixel maps are melt_select's) */
@@ -511,11 +545,13 @@ static void melt_use(const char *suite)
     int test = !strcmp(suite, "melttest") || !strcmp(suite, "melthisttest");
     const int strength = !strncmp(suite, "meltstrength", 12), shake = strength || !strncmp(suite, "meltshake", 9);
     const int dark = !strncmp(suite, "meltdark", 8), dark2 = !strncmp(suite, "meltdark2", 9);
+    mrail = is_rail(suite);
+    mdcpre = !mrail ? 0 : !strcmp(suite, "meltrailtest") ? 3 : 12;
     if (shake) test = !strcmp(suite, "meltshaketest") || !strcmp(suite, "meltstrengthtest");
     if (dark) test = !strcmp(suite, "meltdarktest") || !strcmp(suite, "meltdark2test");
-    mcfg = strength || dark ? (test ? &melt_cfg_ttest : &melt_cfg_tfull) : shake ? (test ? &melt_cfg_stest : &melt_cfg_sfull) : hist ? (test ? &melt_cfg_htest : &melt_cfg_hfull) : (test ? &melt_cfg_test : &melt_cfg_full);
-    melt_kinds = dark2 ? kinds_dark2 : dark ? kinds_dark : strength ? kinds_strength : shake ? kinds_shake : hist ? kinds_hist : kinds_melt;
-    melt_nkind = dark ? 7 : strength ? 8 : shake ? 7 : hist ? 6 : 4;
+    mcfg = mrail ? (!strcmp(suite, "meltrailtest") ? &melt_cfg_rtest : &melt_cfg_rfull) : strength || dark ? (test ? &melt_cfg_ttest : &melt_cfg_tfull) : shake ? (test ? &melt_cfg_stest : &melt_cfg_sfull) : hist ? (test ? &melt_cfg_htest : &melt_cfg_hfull) : (test ? &melt_cfg_test : &melt_cfg_full);
+    melt_kinds = mrail ? kinds_rail : dark2 ? kinds_dark2 : dark ? kinds_dark : strength ? kinds_strength : shake ? kinds_shake : hist ? kinds_hist : kinds_melt;
+    melt_nkind = mrail ? 6 : dark ? 7 : strength ? 8 : shake ? 7 : hist ? 6 : 4;
 }
 
 static int melt_kind(const char *c)
@@ -544,9 +580,20 @@ static int melt_scaled(int n, int sc)
 }
 
 /* the tables: [rail][band], rail 1 = white (level 30), 0 = black (level 0) */
-static seq m_own[3][2][MB];             /* M: n frames toward the target, x1 / x1.5 / x2 (melt_scaled) */
-static seq m_arm[2][MB];                /* F: the waveform's GC16 rail -> level frames */
-static seq m_dk[DK_N][2][MB];           /* meltdark: the arm of a dark-band pixel by dk - 1 (light bands: m_own x1) */
+/* the pixel classes: the bands 0..MB-1 (greys), and meltrail's black target, white target the scroll touched, white target it did not */
+#define RC_BLACK MB
+#define RC_WHITE (MB + 1)
+#define RC_IDLE (MB + 2)
+#define MBX (MB + 3)
+#define KC_SHIFT 3                      /* m_band: the class in the low bits, meltrail's RP4 payback class above */
+#define KC_N 4
+static const int kc_k[KC_N] = { 0, 1, 2, 4 };      /* ... as extra black frames (the ladder of dc_pay_melt 4) */
+static seq m_own[3][2][MBX];            /* M: n frames toward the target, x1 / x1.5 / x2 (melt_scaled) */
+static seq m_arm[2][MBX];               /* F: the waveform's GC16 rail -> level frames */
+static seq m_dk[DK_N][2][MBX];          /* meltdark: the arm of a dark-band pixel by dk - 1 (light bands: m_own x1) */
+static seq m_rl[4][2][MBX];             /* meltrail: the run end's cells (epd_melt_table_r) for melt_rail 0 / 2 / 4 / 8: M, R2, R4, R8 */
+static seq m_rp[KC_N][2][MBX];          /* ... RP4: R4's with kc_k extra black frames where the cell pays (epd_melt_pay_cell) */
+static int m_rnet[2][MBX], m_rpay[2][MBX];      /* R4's cell: its net drive (white-ward positive), whether it pays */
 static int dk_g0;                       /* DG16: the common start of the GC16 (frames after a0) */
 static int dk2_g0;                      /* meltdark2: the same for every GC16 arm there (>= dk_g0, so DG16 stays meltdark's unless a long A2 forces more) */
 static seq m_rset[2];                   /* R: the GC16 white -> the rail (0 black, 1 white) */
@@ -554,12 +601,13 @@ static int melt_g;                      /* the GC16's length in frames */
 static int melt_ok;
 
 /* the frames of GC16 for rail -> band level */
-static void melt_tab(const uint8_t *fr, int nf, seq tab[2][MB])
+static int melt_class_level(int b) { return b < MB ? melt_lvl[b] : b == RC_BLACK ? 0 : 30; }
+static void melt_tab(const uint8_t *fr, int nf, seq tab[2][MBX])
 {
     for (int rail = 0; rail < 2; rail++)
-        for (int b = 0; b < MB; b++) {
+        for (int b = 0; b < RC_IDLE; b++) {
             tab[rail][b].n = 0;
-            for (int k = 0; k < nf; k++) put(&tab[rail][b], fr[k * 1024 + (melt_lvl[b] << 5 | (rail ? 30 : 0))] & 3, 1);
+            for (int k = 0; k < nf; k++) put(&tab[rail][b], fr[k * 1024 + (melt_class_level(b) << 5 | (rail ? 30 : 0))] & 3, 1);
         }
 }
 
@@ -642,6 +690,38 @@ static int melt_load(const epd_wbf *w, int temp)
                 for (int j = 0; j < ng; j++) put(q, g[j * 1024 + (melt_lvl[b] << 5 | from)] & 3, 1);
             }
         }
+    /* meltrail: the cells of the engine's own table (epd-melt.h), per melt_rail; RP4: R4 with the payback inserted */
+    {
+        uint8_t *a2f;
+        const int na = epd_wbf_frames(w, EPD_A2, temp, &a2f);
+        if (na <= 0) { free(g); return -1; }
+        static const int rns[4] = { 0, 2, 4, 8 };
+        for (int v = 0; v < 4; v++) {
+            int nm;
+            uint8_t *tab = epd_melt_table_r(g, ng, a2f, na, rns[v], 1, &nm);
+            if (!tab) { free(g); free(a2f); return -1; }
+            for (int rail = 0; rail < 2; rail++)
+                for (int c = 0; c < RC_IDLE; c++) {
+                    seq *q = &m_rl[v][rail][c];
+                    q->n = 0;
+                    for (int k = 0; k < nm; k++) put(q, tab[k * 1024 + (melt_class_level(c) << 5 | (rail ? 30 : 0))] & 3, 1);
+                    while (q->n && !q->ph[q->n - 1]) q->n--;
+                    if (v == 2) {
+                        int net = 0, ins;
+                        for (int k = 0; k < q->n; k++) net += (q->ph[k] == 2) - (q->ph[k] == 1);
+                        m_rnet[rail][c] = net;
+                        m_rpay[rail][c] = epd_melt_pay_cell(melt_class_level(c), rail ? 30 : 0, na, 4, 1, &ins);
+                        for (int kc = 0; kc < KC_N; kc++) {
+                            seq *r = &m_rp[kc][rail][c];
+                            r->n = 0;
+                            for (int k = 0; k < q->n; k++) { if (m_rpay[rail][c] && k == ins) put(r, 1, kc_k[kc]); put(r, q->ph[k], 1); }
+                        }
+                    }
+                }
+            free(tab);
+        }
+        free(a2f);
+    }
     free(g);
     melt_ok = 1;
     return 0;
@@ -650,10 +730,51 @@ static int melt_load(const epd_wbf *w, int temp)
 /* the pixel maps of the cell (cell-relative, the same in every cell): the dither's rail per history step */
 static uint16_t m_hist[CELL * CELL];
 static uint8_t m_band[CELL * CELL];
+static int16_t m_dc[CELL * CELL];     /* meltrail: the pixel's DC record when the arm starts (the white pulses and the A2 history's net drive; the cell's own drive not yet) */
+
+/* meltrail's picture (cell-relative; the view's x is ly, its y is CELL - 1 - lx): lines of black text, 10 px a line, a
+ * white, a light grey (26) and a dark grey (22) area; the scroll moves the text 7 px a step, the dither stays */
+#define RAIL_DY 7
+static const int rail_bg[3] = { 30, 26, 22 };
+static int rail_ink(int vx, int vy, int sh)
+{
+    int yy = vy + sh, line = yy / 10, row = yy % 10, c = vx / 3;
+    return row >= 2 && row <= 7 && (((c * 7 + line * 13) ^ c) % 3) != 0;
+}
+static int net_of_seq(const seq *q) { int n = 0; for (int i = 0; i < q->n; i++) n += (q->ph[i] == 2) - (q->ph[i] == 1); return n; }
+
+static void melt_rail_maps(void)
+{
+    const int S = mcfg->steps;
+    const int nw2b = net_of_seq(&a2_w2b), nb2w = net_of_seq(&a2_b2w);
+    for (int ly = 0; ly < CELL; ly++)
+        for (int lx = 0; lx < CELL; lx++) {
+            const int vx = ly, vy = CELL - 1 - lx, area = vy * 3 / CELL, idx = ly * CELL + lx;
+            const int rank = epd_dither_rank(lx, ly, EPD_DITHER_BLUE) * 255 >> 12;
+            int h = 0, dc = mdcpre;
+            for (int st = 0; st < S; st++) {
+                const int bit = rail_ink(vx, vy, (S - 1 - st) * RAIL_DY) ? 0 : area == 0 ? 1 : melt_gray(rail_bg[area]) > rank;
+                const int prev = st ? h >> (st - 1) & 1 : 1;
+                dc += prev == bit ? 0 : bit ? nb2w : nw2b;
+                h |= bit << st;
+            }
+            const int cls = rail_ink(vx, vy, 0) ? RC_BLACK : area == 0 ? (h == (1 << S) - 1 ? RC_IDLE : RC_WHITE) : area - 1;
+            const int rail = h >> (S - 1) & 1;
+            int kc = 0;
+            if (cls != RC_IDLE && m_rpay[rail][cls]) {
+                const int k = epd_melt_pay_class(dc + m_rnet[rail][cls], 4);
+                kc = k >= 4 ? 3 : k;       /* (the ladder 1, 2, 4: kc_k) */
+            }
+            m_hist[idx] = (uint16_t)h;
+            m_band[idx] = (uint8_t)(cls | kc << KC_SHIFT);
+            m_dc[idx] = (int16_t)dc;
+        }
+}
 
 static void melt_maps(void)
 {
     const int S = mcfg->steps;
+    if (mrail) { melt_rail_maps(); return; }
     for (int ly = 0; ly < CELL; ly++)
         for (int lx = 0; lx < CELL; lx++) {
             int band = (CELL - 1 - lx) / MELT_BAND, g = melt_gray(melt_lvl[band]), h = 0;
@@ -672,7 +793,7 @@ static int melt_hist_end(void) { return mcfg->steps * melt_period(); }
 static int melt_pre_end(void) { return melt_hist_end() + mcfg->pre; }
 static int melt_arm0(void)
 {
-    if (!mcfg->hist) return melt_pre_end() + mcfg->rest;
+    if (!mcfg->hist) return 2 * mdcpre + melt_pre_end() + mcfg->rest;
     int a = melt_g + mcfg->rrest, b = melt_hist_end() + mcfg->hrest[2];      /* (R's rest, or the longest history + rest) */
     if (mcfg->shake) {          /* (R's rest, then the longest shake) */
         int t = 0;
@@ -682,16 +803,23 @@ static int melt_arm0(void)
     return a > b ? a : b;
 }
 /* the history's first frame, and the frame its rail is set (the history's end; R: the GC16's end) */
-static int melt_hs(int kind) { return mcfg->hist ? melt_arm0() - mcfg->hrest[melt_kinds[kind].rk] - melt_hist_end() : 0; }
+static int melt_hs(int kind) { return mcfg->hist ? melt_arm0() - mcfg->hrest[melt_kinds[kind].rk] - melt_hist_end() : 2 * mdcpre; }
 static int melt_he(int kind) { return melt_kinds[kind].rset ? melt_g : melt_hs(kind) + melt_hist_end(); }
 
+/* band: the pixel's class, meltrail's payback class above (m_band) */
 static const seq *melt_armseq(int kind, int rail, int band)
 {
+    const int cls = band & ((1 << KC_SHIFT) - 1), kc = band >> KC_SHIFT;
+    if (cls >= MBX || kc >= KC_N) return NULL;
+    if (cls == RC_IDLE) return NULL;                    /* (a white pixel the scroll never touched: no arm drives it) */
     switch (melt_kinds[kind].type) {
     case MT_M:
-        if (melt_kinds[kind].dk) return &m_dk[melt_kinds[kind].dk - 1][rail][band];
-        return &m_own[(melt_kinds[kind].sc ? melt_kinds[kind].sc : 2) - 2][rail][band];
-    case MT_F: return &m_arm[rail][band];
+        if (kind_rl(kind) == RL_RP4) return &m_rp[kc][rail][cls];
+        if (kind_rl(kind)) return &m_rl[kind_rl(kind) - RL_M][rail][cls];
+        if (cls >= MB) return NULL;
+        if (melt_kinds[kind].dk) return &m_dk[melt_kinds[kind].dk - 1][rail][cls];
+        return &m_own[(melt_kinds[kind].sc ? melt_kinds[kind].sc : 2) - 2][rail][cls];
+    case MT_F: return &m_arm[rail][cls];
     }
     return NULL;
 }
@@ -722,6 +850,7 @@ static int melt_ph(int kind, int idx, int f)
     const int h = m_hist[idx], rail = h >> (S - 1) & 1;
     if (melt_kinds[kind].rset && f < melt_g) return f >= 0 ? m_rset[rail].ph[f] : 0;
     if (f >= melt_he(kind)) return melt_ph_rb(kind, rail, m_band[idx], f);
+    if (mdcpre && f >= 0 && f < 2 * mdcpre) return f % 2 == 0 ? 2 : 0;      /* (meltrail: the white-ward drive, every pixel) */
     f -= melt_hs(kind);
     if (f < 0) return 0;
     int s = f / per, o = f % per;
@@ -735,16 +864,16 @@ static int melt_image(int kind, int f, uint16_t *img)
 {
     int any = 0;
     memset(img, 0, (size_t)CELL * CW * sizeof *img);
-    if (!melt_kinds[kind].rset && f < melt_hs(kind)) return 0;
+    if (!melt_kinds[kind].rset && f < melt_hs(kind) && !mdcpre) return 0;
     if (f >= melt_he(kind)) {                   /* (the 8 classes of rail and band: a table lookup per pixel) */
-        int p8[2 * MB], some = 0;
+        int p8[2 * 32], some = 0;
         for (int rail = 0; rail < 2; rail++)
-            for (int b = 0; b < MB; b++) some |= p8[rail * MB + b] = melt_ph_rb(kind, rail, b, f);
+            for (int b = 0; b < 32; b++) some |= p8[rail * 32 + b] = melt_ph_rb(kind, rail, b, f);
         if (!some) return 0;
         const int top = mcfg->steps - 1;
         for (int ly = 0; ly < CELL; ly++)
             for (int lx = 0; lx < CELL; lx++) {
-                int idx = ly * CELL + lx, ph = p8[(m_hist[idx] >> top & 1) * MB + m_band[idx]];
+                int idx = ly * CELL + lx, ph = p8[(m_hist[idx] >> top & 1) * 32 + m_band[idx]];
                 if (ph) img[ly * CW + lx / 8] |= (uint16_t)(ph << (14 - 2 * (lx % 8)));
             }
         return 1;
@@ -763,7 +892,7 @@ static int melt_len(void)
     int m = 0;
     for (int k = 0; k < MELT_NKIND; k++)
         for (int rail = 0; rail < 2; rail++)
-            for (int b = 0; b < MB; b++) { const seq *s = melt_armseq(k, rail, b); if (s && s->n > m) m = s->n; }
+            for (int b = 0; b < 32; b++) { const seq *s = melt_armseq(k, rail, b); if (s && s->n > m) m = s->n; }
     return melt_arm0() + m;
 }
 
@@ -789,6 +918,8 @@ static void melt_select(const char *suite) { melt_use(suite); melt_maps(); }
 /* the judging question of a suite (the start's and the key's wording) */
 static const char *judge_ask(const char *suite)
 {
+    if (is_rail(suite))
+        return "the labels whose cells show a ghost of the scrolled text, a flash of the white or black areas, or two systems at once (the greys and the black/white behaving differently); a ranking from the calmest cell down helps";
     if (!strncmp(suite, "meltstrength", 12) || !strncmp(suite, "meltdark", 8))
         return "rank the cells from best to worst and say per cell how the dark bands look (a ranking beats marks; judge may still list the cells with a visible dither pattern in the dark bands)";
     return is_melt(suite) ? "the labels whose cells show visible dither texture, or look clearly different in tone from the smooth cells"
@@ -962,7 +1093,7 @@ static int melt_slot(int k, int f)
     if (f >= he && f >= melt_shake0(k)) return MELT_KMAX + k;
     if (f >= he) return melt_kinds[k].hammer && f - he < mcfg->pre && (f - he) % MELT_HAMMER == 0 ? 2 * MELT_KMAX : -1;
     if (melt_kinds[k].rset) return MELT_KMAX + k;
-    if (f < melt_hs(k)) return -1;
+    if (f < melt_hs(k)) return mdcpre && f >= 0 && f % 2 == 0 && f < 2 * mdcpre ? 2 * MELT_KMAX : -1;
     for (int j = 0; j < k; j++) if (!melt_kinds[j].rset && melt_hs(j) == melt_hs(k)) return MELT_KMAX + j;
     return MELT_KMAX + k;
 }
@@ -1207,7 +1338,7 @@ static void status_print(void)
 static int start(const char *suite, unsigned seed, int dry)
 {
     plan p;
-    if (plan_make(&p, suite, seed, dry)) { fprintf(stderr, "glassine-epdlab: suite: melt, melttest, melthist, melthisttest, meltshake, meltshaketest, meltstrength, meltstrengthtest, meltdark, meltdarktest, meltdark2, meltdark2test, dc, dctest, static, arrival, grey, grey2, topup or heal\n"); return 2; }
+    if (plan_make(&p, suite, seed, dry)) { fprintf(stderr, "glassine-epdlab: suite: melt, melttest, melthist, melthisttest, meltshake, meltshaketest, meltstrength, meltstrengthtest, meltdark, meltdarktest, meltdark2, meltdark2test, meltrail, meltrailtest, dc, dctest, static, arrival, grey, grey2, topup or heal\n"); return 2; }
     if (access("/dev/ebc", F_OK) == 0) { fprintf(stderr, "glassine-epdlab: the stock kernel's /dev/ebc: mainline only\n"); return 1; }
     int bat = battery_percent();
     if (!dry && bat >= 0 && bat < MIN_BATTERY) {
@@ -1237,8 +1368,9 @@ static int start(const char *suite, unsigned seed, int dry)
     status_print();
     if (!status_has("T0 drive done")) { fprintf(stderr, "glassine-epdlab: the run did not finish\n"); return 1; }
     printf("\nT0 = the drive's end (above). Look at the panel now and judge:  glassine-epdlab judge t0 LABEL...\n"
-           "(%s; none: judge t0)\n"
-           "Then once more ~10 minutes later: glassine-epdlab judge t10 LABEL...; then key, then end.\n", judge_ask(suite));
+           "(%s; none: judge t0)\n", judge_ask(suite));
+    if (is_rail(suite)) printf("Only t0 for this suite. Then key, then end.\n");
+    else printf("Then once more ~10 minutes later: glassine-epdlab judge t10 LABEL...; then key, then end.\n");
     return 0;
 }
 
@@ -1314,7 +1446,7 @@ static int key(void)
         int mark[NCELL], have;
         judge_read(w, mark, &have);
         if (!have) continue;
-        printf("\nmarked at %s (%s), by condition (marked / cells):\n", w ? "t10" : "t0", is_melt(p.suite) ? "texture or tone" : "different from white");
+        printf("\nmarked at %s (%s), by condition (marked / cells):\n", w ? "t10" : "t0", is_rail(p.suite) ? "ghost, flash or two systems" : is_melt(p.suite) ? "texture or tone" : "different from white");
         score_print(&p, w, mark);
     }
     return 0;
@@ -1337,7 +1469,7 @@ int main(int argc, char **argv)
         sleep(1);
         return ctl_send("full\n") ? 1 : 0;
     }
-    fprintf(stderr, "usage: glassine-epdlab start melt|melthist|meltshake|meltstrength|meltdark|meltdark2|dc|static|arrival|grey|grey2|topup|heal [SEED] [dry] | status | judge [t0|t10] LABEL... | key | end\n");
+    fprintf(stderr, "usage: glassine-epdlab start melt|melthist|meltshake|meltstrength|meltdark|meltdark2|meltrail|dc|static|arrival|grey|grey2|topup|heal [SEED] [dry] | status | judge [t0|t10] LABEL... | key | end\n");
     return 2;
 }
 #endif

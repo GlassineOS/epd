@@ -500,6 +500,54 @@ the one level between them, 24, put with the light band whose frame count it sha
 dark: they go to black with the A2 and need no white frames. A black or white target is not a grey and
 keeps the GC16's cells.
 
+## Suite `meltrail`: does the melt look like one system, with no flash for black and white?
+
+The first daily use of `run_end=melt` ("DBK as the run end") showed white areas flashing to black with ghosts of
+the text that had scrolled by, while the greys melted: two systems at once. The melt had replaced only the cells
+of a grey target; black and white targets kept the GC16's cells. `meltrail` compares that with a unified end:
+the black and white targets get `N` frames into their own rail instead of a GC16 (`melt_rail`, `docs/knobs.md`,
+"Rail frames and payback in the melt"), for the pixels the scroll touched.
+
+Every cell shows the situation of the daily use: black text lines (10 px a line) on a white, a light grey
+(level 26) and a dark grey (22) area. The programs, all cells in parallel, frame by frame:
+
+1. 12 isolated white pulses on every pixel (one white frame, one idle: the hammer's shape): a white-ward
+   record of +12, so the payback of `RP4` has something to pay;
+2. 16 A2 steps of a scroll, a step a period (the A2's length and 6 idle frames): the text moves 7 px a step, the
+   greys are the dithered picture on the rails, the last step the picture itself; the first step starts from
+   the calibrated white;
+3. a rest of 24 frames (0.3 s);
+4. the run end of the arm, the same frame for every cell.
+
+| arm | cells | the run end |
+|---|---|---|
+| `G` | 5 | the GC16's own cells for every pixel, the flashing control of today's `run_end=gc16` (no payback, unlike the daemon's `dc_pay_run`) |
+| `M` | 5 | `run_end=melt` as shipped: the greys melt (`epd_melt_table_r` with `melt_rail=0`), black and white targets keep the GC16's cells |
+| `R2` | 5 | the greys as `M`; white on white 2 white frames, black on black 2 black frames, no GC16 and no flash; pixels the scroll never touched are not driven |
+| `R4` | 5 | the same with 4 frames |
+| `R8` | 5 | the same with 8 frames |
+| `RP4` | 5 | `R4` plus the payback inside the melt: `dc_pay_melt=4` from each pixel's own record (the white pulses, the A2 steps' net drive and the cell's own drive), the extra black frames where `epd_melt_pay_cell` puts them |
+
+The arms are the engine's own table cells (`epd_melt_table_r`), so `epdlab-test` compares each arm with the
+engine's `EPD_MELT` frames over a cell, frame by frame, including `RP4` against the engine's payback. With 30
+cells of 35 the other five are empty. The whole drive is about 330 frames (4 s), plus the calibration.
+
+Judge **t0 only** (the second look is skipped: the question is about the picture at the end of the drive):
+
+- do ghosts of the scrolled text remain, in the white area or around the text, and which arm has the fewest;
+- is there a flash of the white or the black areas at the run end (the `G` cells flash by construction);
+- does the cell look like one system (the greys and the text/white behaving alike), or two.
+
+Name the labels with ghosts or two systems, or rank the cells from the calmest down; `key` decodes after.
+
+```sh
+glassine-epdlab start meltrailtest 1 dry      # the pipeline check, rails off
+glassine-epdlab start meltrail 7              # ~4 s of drive
+glassine-epdlab judge t0 A3 C5 ...            # none: judge t0
+glassine-epdlab key
+glassine-epdlab end
+```
+
 ## Run sheet
 
 On the device, as root, with the session running on the mainline kernel, charged to
@@ -525,6 +573,7 @@ glassine-epdlab start meltshake 7                   # the shake suite: ~12.8 s o
 glassine-epdlab start meltstrength 7                # the melt strength suite: ~11.4 s of drive (judge: rank, dark bands)
 glassine-epdlab start meltdark 7                    # the dark-band suite: ~11.7 s of drive (judge: rank, dark bands)
 glassine-epdlab start meltdark2 7                   # the dark-band suite, GC16 from a rail: ~11.7 s of drive (judge: rank, dark bands, tones)
+glassine-epdlab start meltrail 7                    # the run end with and without rail frames: ~4 s of drive (judge t0 only: ghosts, flash, one system)
 
 # 4. T0: look at once, judge. Write down the labels that look greyer OR lighter than white
 #    (melt: the labels with visible dither texture or a clearly different tone)

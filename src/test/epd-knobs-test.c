@@ -73,6 +73,8 @@ static void ref_apply(const char *cmd, epd_stream *eng)
     if ((v = strstr(cmd, "dc_pay_run="))) { int n = atoi(v + 11); __atomic_store_n(&epd_dc_pay_run, n < 0 ? 0 : n > 48 ? 48 : n, __ATOMIC_RELAXED); }
     if ((v = strstr(cmd, "dc_pay_full="))) { int n = atoi(v + 12); __atomic_store_n(&epd_dc_pay_full, n < 0 ? 0 : n > 48 ? 48 : n, __ATOMIC_RELAXED); }
     if ((v = strstr(cmd, "dc_pay_flash="))) { int n = atoi(v + 13); __atomic_store_n(&epd_dc_pay_flash, n < 0 ? 0 : n > 48 ? 48 : n, __ATOMIC_RELAXED); }
+    if ((v = strstr(cmd, "dc_pay_melt="))) { int n = atoi(v + 12); __atomic_store_n(&epd_dc_pay_melt, n < 0 ? 0 : n > 16 ? 16 : n, __ATOMIC_RELAXED); }
+    if ((v = strstr(cmd, "melt_rail="))) { int n = atoi(v + 10); __atomic_store_n(&epd_melt_rail, n < 0 ? 0 : n > 8 ? 8 : n, __ATOMIC_RELAXED); }
     if ((v = strstr(cmd, "run_end="))) {    /* melt | gc16 (the policy's flash | partial are its own) */
         if (!strncmp(v + 8, "gc16", 4)) __atomic_store_n(&epd_run_melt, 0, __ATOMIC_RELAXED);
         else if (!strncmp(v + 8, "melt", 4)) __atomic_store_n(&epd_run_melt, 1, __ATOMIC_RELAXED);
@@ -171,6 +173,14 @@ static int ref_env(const char *var)
     if (!strcmp(var, "GLASSINE_DC_PAY_FLASH")) {
         n = v ? atoi(v) : 16;
         return n < 0 ? 0 : n > 48 ? 48 : n;
+    }
+    if (!strcmp(var, "GLASSINE_DC_PAY_MELT")) {
+        n = v ? atoi(v) : 4;
+        return n < 0 ? 0 : n > 16 ? 16 : n;
+    }
+    if (!strcmp(var, "GLASSINE_MELT_RAIL")) {
+        n = v ? atoi(v) : 0;
+        return n < 0 ? 0 : n > 8 ? 8 : n;
     }
     if (!strcmp(var, "GLASSINE_RUN_END")) return !(v && !strcmp(v, "gc16"));
     if (!strcmp(var, "GLASSINE_DC_PAY_SLEEP")) {

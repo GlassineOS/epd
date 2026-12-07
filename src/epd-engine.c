@@ -1046,18 +1046,19 @@ static const uint8_t *lut(epd_engine *e, int full, int mode, int a2len, int *nfr
     int t = epd_wbf_temp_index(&e->wbf, e->celsius);
     int c = mode == EPD_DU ? e->cut : 0;
     if (mode < 0 || mode >= 16 || t < 0 || t >= 64) return NULL;
-    if (mode == EPD_MELT) {             /* GC16's table, the rail -> grey cells melted (epd-melt.h) */
-        if (!e->lutcache[full][mode][t][0]) {
+    if (mode == EPD_MELT) {             /* GC16's table, the rail -> grey cells melted (epd-melt.h); a2len = melt_rail, the cache's cut slot */
+        const int rn = a2len < 0 ? 0 : a2len > EPD_MELT_NMAX ? EPD_MELT_NMAX : a2len;
+        if (!e->lutcache[full][mode][t][rn]) {
             int ng, na, n;
             const uint8_t *g = lut(e, full, EPD_GC16, 0, &ng), *a = lut(e, full, EPD_A2, 0, &na);
             if (!g || !a) return NULL;
-            uint8_t *f = epd_melt_table(g, ng, a, na, &n);
+            uint8_t *f = epd_melt_table_r(g, ng, a, na, rn, full, &n);
             if (!f) return NULL;
-            e->lutcache[full][mode][t][0] = f;
-            e->lutframes[full][mode][t][0] = n;
+            e->lutcache[full][mode][t][rn] = f;
+            e->lutframes[full][mode][t][rn] = n;
         }
-        *nframes = e->lutframes[full][mode][t][0];
-        return e->lutcache[full][mode][t][0];
+        *nframes = e->lutframes[full][mode][t][rn];
+        return e->lutcache[full][mode][t][rn];
     }
     if (mode == EPD_A2 && a2len > 0) {
         int n0;
@@ -1687,7 +1688,7 @@ static int claim_plan(epd_engine *e, epd_pend *p, int sa, int ma, int sd, int md
     for (int g = 0; g < 32; g++) pl->rail[g] = (uint8_t)(g >= 30 ? R : R * g / 30);
     /* healing (epd_set_heal): one payback run, its slot taken now (none free:
      * no healing this time) */
-    int base = EPD_MODE_BASE(p->mode), hl = p->mode >> 8;
+    int base = EPD_MODE_BASE(p->mode), hl = base == EPD_MELT ? 0 : p->mode >> 8;     /* (EPD_MELT's length bits are melt_rail) */
     int hmax = hl ? hl - 1 : 8;                 /* drive frames: a cut step of len has len - 1 */
     if (e->heal_len) hmax = e->heal_len;        /* (or a fixed length) */
     if (hmax > 8) hmax = 8;
@@ -3608,21 +3609,37 @@ static epd_rect ext_rect(const epd_claim_plan *pl, const epd_claim_out *o, int k
 #define PAY_KMAX 96
 #define PAY_RUNMIN 12                   /* black frames in a row that count as the black phase */
 typedef struct {
-    int n0;                             /* the base GC16's frames */
-    uint8_t ins[1024];                  /* per transition: the frame the extra black frames go before (0: none) */
+    int n0;                             /* the base table's frames (GC16's; the melt run end's: EPD_MELT, rn) */
+    int mode, rn;                       /* ... which table: its mode and melt_rail */
+    uint8_t has[1024];                  /* per transition: 1 if it can pay (the melt table's own cells may pay before frame 0) */
+    uint8_t ins[1024];                  /* per transition: the frame the extra black frames go before */
     uint8_t *tab[PAY_KMAX + 1][PAY_KMAX + 1];   /* [k][J]: k extra frames, zero frames after up to n0 + J */
 } paytab;
 
-static paytab *pay_tab(epd_engine *e, int full)
+/* mode EPD_GC16, or EPD_MELT with rn = melt_rail: the melt's own cells (epd-melt.h epd_melt_pay_cell) pay where
+ * the table says, every other cell by the GC16's rule */
+static paytab *pay_tab(epd_engine *e, int full, int mode, int rn)
 {
     int t = epd_wbf_temp_index(&e->wbf, e->celsius), n0;
     const uint8_t *l;
-    if (t < 0 || t >= 64 || !(l = lut(e, full, EPD_GC16, 0, &n0)) || n0 > 200) return NULL;
-    if (e->paytab[full][t]) return e->paytab[full][t];
+    if (mode != EPD_MELT) rn = 0;
+    if (rn < 0) rn = 0;
+    if (rn > EPD_MELT_NMAX) rn = EPD_MELT_NMAX;
+    if (t < 0 || t >= 64 || !(l = lut(e, full, mode, rn, &n0)) || n0 > 200) return NULL;
+    void **slot = mode == EPD_MELT ? &e->paymelt[full][t][rn] : &e->paytab[full][t];
+    if (*slot) return *slot;
+    int na = 0;
+    if (mode == EPD_MELT && !lut(e, full, EPD_A2, 0, &na)) return NULL;
     paytab *m = calloc(1, sizeof *m);
     if (!m) return NULL;
-    m->n0 = n0;
+    m->n0 = n0; m->mode = mode; m->rn = rn;
     for (int i = 0; i < 1024; i++) {
+        int ins;
+        if (mode == EPD_MELT && epd_melt_cell(i >> 5, i & 31, rn, full)) {
+            m->has[i] = (uint8_t)epd_melt_pay_cell(i >> 5, i & 31, na, rn, full, &ins);
+            m->ins[i] = (uint8_t)ins;
+            continue;
+        }
         int lastw = -1, run = 0, bl = 0, best = 0;
         for (int k = 0; k < n0; k++) if ((l[k * 1024 + i] & 3) == 2) lastw = k;
         for (int k = 0; k <= n0; k++) {
@@ -3632,19 +3649,20 @@ static paytab *pay_tab(epd_engine *e, int full)
             run = 0;
         }
         m->ins[i] = (uint8_t)best;
+        m->has[i] = best != 0;
     }
-    e->paytab[full][t] = m;
+    *slot = m;
     return m;
 }
 
 int epd_pay_table(epd_engine *e, int full, epd_pay_stat *o)
 {
     memset(o, 0, sizeof *o);
-    paytab *m = pay_tab(e, full);
+    paytab *m = pay_tab(e, full, EPD_GC16, 0);
     if (!m) return -1;
     for (int t = 0; t < 31; t++)
         for (int l = 0; l < 31; l++) {
-            int c = t == 0 ? 0 : t == 30 ? 1 : 2, p = m->ins[t << 5 | l] != 0;
+            int c = t == 0 ? 0 : t == 30 ? 1 : 2, p = m->has[t << 5 | l] != 0;
             if (t == l) { o->same_all[c]++; o->same_pay[c] += p; }
             else { o->all[c]++; o->pay[c] += p; }
         }
@@ -3655,27 +3673,31 @@ static const uint8_t *pay_lut(epd_engine *e, paytab *m, int full, int k, int J)
 {
     if (!m->tab[k][J]) {
         int n0, L = m->n0 + J;
-        const uint8_t *l = lut(e, full, EPD_GC16, 0, &n0);
+        const uint8_t *l = lut(e, full, m->mode, m->rn, &n0);
         uint8_t *p = l ? calloc((size_t)L, 1024) : NULL;
         if (!p) return NULL;
         for (int i = 0; i < 1024; i++) {
-            int g = k ? m->ins[i] : 0;
-            for (int f = 0; f < n0; f++) p[(size_t)(g && f >= g ? f + k : f) * 1024 + i] = l[f * 1024 + i];
-            for (int f = g; g && f < g + k; f++) p[(size_t)f * 1024 + i] = 1;
+            int g = k && m->has[i] ? m->ins[i] : -1;
+            for (int f = 0; f < n0; f++) p[(size_t)(g >= 0 && f >= g ? f + k : f) * 1024 + i] = l[f * 1024 + i];
+            for (int f = g; g >= 0 && f < g + k; f++) p[(size_t)f * 1024 + i] = 1;
         }
         m->tab[k][J] = p;
     }
     return m->tab[k][J];
 }
 
+static void pay_free_one(paytab *m)
+{
+    for (int k = 0; m && k <= PAY_KMAX; k++)
+        for (int j = 0; j <= PAY_KMAX; j++) free(m->tab[k][j]);
+    free(m);
+}
 static void pay_free(epd_engine *e)
 {
     for (int f = 0; f < 2; f++)
         for (int t = 0; t < 64; t++) {
-            paytab *m = e->paytab[f][t];
-            for (int k = 0; m && k <= PAY_KMAX; k++)
-                for (int j = 0; j <= PAY_KMAX; j++) free(m->tab[k][j]);
-            free(m);
+            pay_free_one(e->paytab[f][t]);
+            for (int n = 0; n < EPD_LUT_CUTS; n++) pay_free_one(e->paymelt[f][t][n]);
         }
 }
 
@@ -3725,7 +3747,7 @@ static inline __attribute__((always_inline)) int pay_row1(pay_job *J, pay_band *
     const epd_engine *e = J->e;
     const epd_rect r = J->r;
     uint8_t *restrict kq = pay_kq + (size_t)y * EPD_W + r.x;
-    const uint8_t *restrict ins = J->m->ins;
+    const uint8_t *restrict has = J->m->has;
     const size_t o0 = (size_t)y * EPD_W + r.x, q0 = (size_t)y * EPD_PK_S + r.x;
     const uint32_t *restrict D = packed ? e->pk->D + q0 : NULL;
     const uint16_t *restrict W = packed ? e->pk->W + q0 : NULL;
@@ -3750,7 +3772,7 @@ static inline __attribute__((always_inline)) int pay_row1(pay_job *J, pay_band *
             d = DC[x]; t = TG[x]; bz = BZ[x]; lev = LV[x];
         }
         if (bz != J->oa) B->other++;
-        else if (!ins[(t << 5 | lev) & 1023]) { if (t == 0 || t == 30) B->rail++; else B->grey++; }
+        else if (!has[(t << 5 | lev) & 1023]) { if (t == 0 || t == 30) B->rail++; else B->grey++; }
         else { const uint8_t k = J->kof[d < J->cap ? d : J->cap]; kq[x] = k; any = 1; B->seen |= J->kbit[k]; }
     }
     return (int)any;
@@ -3833,12 +3855,13 @@ static int pay_pass(epd_engine *e, const epd_pend *p, const epd_claim_plan *pl, 
 {
     const int sl = p->sleep && p->full && !p->flash;           /* (the sleep screen's refresh: nobody watches it) */
     const int wf = p->wflash && !sl && !(p->full && !p->flash);         /* (a window flash or a big-change GC16: dc_pay_flash) */
-    int *cp = sl ? &epd_dc_pay_sleep : p->full && !p->flash ? &epd_dc_pay_full : wf ? &epd_dc_pay_flash : &epd_dc_pay_run;
+    const int melt = EPD_MODE_BASE(cr->ma) == EPD_MELT;                /* (the melt run end: dc_pay_melt, whatever the flash class) */
+    int *cp = melt ? &epd_dc_pay_melt : sl ? &epd_dc_pay_sleep : p->full && !p->flash ? &epd_dc_pay_full : wf ? &epd_dc_pay_flash : &epd_dc_pay_run;
     int cap = __atomic_load_n(cp, __ATOMIC_RELAXED);
-    if (cap < 0) cap = sl ? KNOB_DEF(epd_dc_pay_sleep) : p->full && !p->flash ? KNOB_DEF(epd_dc_pay_full) : wf ? KNOB_DEF(epd_dc_pay_flash) : KNOB_DEF(epd_dc_pay_run);   /* (not set: the env's or the first value) */
-    if (cap <= 0 || EPD_MODE_BASE(cr->ma) != EPD_GC16 || cr->sd >= 0 || cr->sa < 0 || out->x1[EPD_CL_A] < 0) return 0;
+    if (cap < 0) cap = melt ? KNOB_DEF(epd_dc_pay_melt) : sl ? KNOB_DEF(epd_dc_pay_sleep) : p->full && !p->flash ? KNOB_DEF(epd_dc_pay_full) : wf ? KNOB_DEF(epd_dc_pay_flash) : KNOB_DEF(epd_dc_pay_run);   /* (not set: the env's or the first value) */
+    if (cap <= 0 || (EPD_MODE_BASE(cr->ma) != EPD_GC16 && !melt) || cr->sd >= 0 || cr->sa < 0 || out->x1[EPD_CL_A] < 0) return 0;
     if (cap > PAY_KMAX) cap = PAY_KMAX;
-    paytab *m = pay_tab(e, p->full);
+    paytab *m = pay_tab(e, p->full, melt ? EPD_MELT : EPD_GC16, p->mode >> 8);
     if (!m) return 0;
     static pay_job J;                   /* (the drive thread only) */
     int lad[8], nl = 0;                 /* the classes: 1, 2, 4, ... < cap, cap */
@@ -3925,7 +3948,8 @@ static void flash_owe_left(epd_engine *e, const epd_pend *p, epd_rect r)
     e->flash_owed_boxes++;
     int n0 = e->nfowed;
     box_put(e->fowed, &e->nfowed, (epd_rect){ x0, y0, x1 - x0 + 1, y1 - y0 + 1 });
-    if (e->nfowed > n0) e->fowed_row[n0] = 0;
+    if (e->nfowed > n0) { e->fowed_row[n0] = 0; e->fowed_mode[n0] = EPD_MODE_BASE(p->mode) == EPD_MELT ? p->mode : EPD_GC16; }
+    else if (e->nfowed) e->fowed_mode[e->nfowed - 1] = EPD_GC16;         /* (joined the last box: the plain flash) */
 }
 
 /* the owed flash boxes whose stale pixels are all idle now: flashed (the queue full: wait);
@@ -3935,7 +3959,7 @@ static void flash_owed_release(epd_engine *e)
 {
     for (int k = 0; k < e->nfowed;) {
         epd_rect r = e->fowed[k];
-        int fl = 0, st = 0, h = e->fowed_row[k];
+        int fl = 0, st = 0, h = e->fowed_row[k], md = e->fowed_mode[k];
         if (h < 0 || h >= r.h) h = 0;
         /* the row where a busy stale pixel was found last time first, then round (a held box
          * costs about one row a frame); only a pass that finds none is the box's full scan */
@@ -3952,8 +3976,9 @@ static void flash_owed_release(epd_engine *e)
         if (fl || (st && e->npend >= EPD_MAX_PENDING)) { k++; continue; }
         memmove(e->fowed + k, e->fowed + k + 1, (size_t)(e->nfowed - k - 1) * sizeof e->fowed[0]);
         memmove(e->fowed_row + k, e->fowed_row + k + 1, (size_t)(e->nfowed - k - 1) * sizeof e->fowed_row[0]);
+        memmove(e->fowed_mode + k, e->fowed_mode + k + 1, (size_t)(e->nfowed - k - 1) * sizeof e->fowed_mode[0]);
         e->nfowed--;
-        if (st) submit(e, r, EPD_GC16, 2);
+        if (st) submit(e, r, md, 2);
     }
 }
 
@@ -4731,7 +4756,7 @@ int epd_pend_frames_est(const epd_engine *e, int mode, int full)
 {
     int t = epd_wbf_temp_index(&e->wbf, e->celsius);
     int m = EPD_MODE_BASE(mode) == EPD_A2_OR_DU ? EPD_A2 : EPD_MODE_BASE(mode);
-    int c = m == EPD_DU ? e->cut : 0;
+    int c = m == EPD_DU ? e->cut : m == EPD_MELT ? ((mode >> 8) > EPD_MELT_NMAX ? EPD_MELT_NMAX : mode >> 8) : 0;
     if (m < 0 || m >= 16 || t < 0 || t >= 64) return 10;
     if (m == EPD_A2 && (mode >> 8) > 0) return mode >> 8;
     int n = e->lutframes[full != 0][m][t][c];
