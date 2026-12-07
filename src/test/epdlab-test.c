@@ -755,7 +755,9 @@ static void meltdark2_tests(const uint8_t *wbf, size_t wn)
 
 static void dcleak_tests(const uint8_t *wbf, size_t wn)
 {
-    const char *sn[] = { "dcleaktest", "dcleak" };
+    const char *sn[] = { "dcleaktest", "dcleak", "dcdrainofftest", "dcdrainbursttest", "dcdrainscantest", "dcdrainoff", "dcdrainburst", "dcdrainscan" };
+    const dcl_cfg *wantcfg[] = { &dcl_test, &dcl_full, &dcl_draintest, &dcl_draintest, &dcl_draintest, &dcl_drain, &dcl_drain, &dcl_drain };
+    const int wantcells[] = { 18, 35, 15, 15, 15, 35, 35, 35 }, wantmode[] = { 0, 0, 1, 2, 0, 1, 2, 0 };
     epd_wbf w;
     uint8_t *g16, *a2;
     if (epd_wbf_load(&w, wbf, wn)) { FAIL("wbf"); return; }
@@ -770,18 +772,18 @@ static void dcleak_tests(const uint8_t *wbf, size_t wn)
     int rdiff = 0;
     for (int k = 0; k < nf; k++) rdiff += rev[0][k] != rev[1][k];
     if (!rdiff) FAIL("dcleak: the mid and the light reveal are the same frames (no second grey to compare)");
-    for (int cfg = 0; cfg < 2; cfg++) {
+    for (int cfg = 0; cfg < 8; cfg++) {
         plan p;
         plan_make(&p, sn[cfg], 5 + cfg, 0);
         const char *bad = NULL;
         if (lab_compile(&p, &bad)) { FAIL("%s: %s does not compile", sn[cfg], bad); continue; }
         const int T = dcl_t, A = a2_w2b.n;
-        if (!epdlab.split || dcl != (cfg ? &dcl_full : &dcl_test)) FAIL("%s: split %d / config", sn[cfg], epdlab.split);
+        if (!epdlab.split || dcl != wantcfg[cfg]) FAIL("%s: split %d / config", sn[cfg], epdlab.split);
         if (A != na || a2_b2w.n != na) FAIL("%s: A2 %d / %d vs %d", sn[cfg], A, a2_b2w.n, na);
         /* the waits as stated: 5 s, 2 min, 15 min at FRAME_MS */
-        if (cfg && (dcl->w[0] != (int)(5000 / FRAME_MS + .5) || dcl->w[1] != (int)(120000 / FRAME_MS + .5) || dcl->w[2] != (int)(900000 / FRAME_MS + .5)))
+        if (cfg == 1 && (dcl->w[0] != (int)(5000 / FRAME_MS + .5) || dcl->w[1] != (int)(120000 / FRAME_MS + .5) || dcl->w[2] != (int)(900000 / FRAME_MS + .5)))
             FAIL("dcleak: the waits %d / %d / %d frames are not 5 s / 2 min / 15 min", dcl->w[0], dcl->w[1], dcl->w[2]);
-        if (cfg && dcl->chunk != 64) FAIL("dcleak: chunk %d", dcl->chunk);
+        if (wantcfg[cfg]->chunk == 64 && dcl->chunk != 64) FAIL("dcleak: chunk %d", dcl->chunk);
         long cells = 0, driven_cells = 0;
         int longest = 0;
         for (int i = 0; i < NCELL; i++) {
@@ -860,7 +862,27 @@ static void dcleak_tests(const uint8_t *wbf, size_t wn)
             FAIL("%s: a bad name compiles", sn[cfg]);
         printf("%s: %ld cells (%ld driven), reveal at frame %d (%.1f s), %d frames in all (%.1f min of drive; ~%.1f min with the calibration), longest program %d; programs ok\n",
                sn[cfg], cells, driven_cells, T, T * FRAME_MS / 1e3, epdlab.total, lab_drive_s() / 60, (lab_drive_s() + CALIB_S) / 60, longest);
-        if (cells != (cfg ? 35 : 18)) FAIL("%s: %ld cells", sn[cfg], cells);
+        if (cells != wantcells[cfg]) FAIL("%s: %ld cells", sn[cfg], cells);
+        /* dcdrain: the wait mode: the run's segments (off / burst: the first run ends 3 idle frames after the last drive frame or the burst,
+         * the second starts at the reveal; the frames between are not played = the rails down); one wait for every cell */
+        if (!strncmp(sn[cfg], "dcdrain", 7)) {
+            if (dcl_mode(sn[cfg]) != wantmode[cfg]) FAIL("%s: mode %d", sn[cfg], dcl_mode(sn[cfg]));
+            const int last = T - dcl->w[0] - 1, want_end = last + 1 + (wantmode[cfg] == 2 ? dcl->burst : 0) + 3;
+            if (wantmode[cfg]) {
+                if (epdlab.seg_end != want_end || epdlab.resume != T || epdlab.skipped != T - want_end) FAIL("%s: segments %d / %d / %d, want %d / %d", sn[cfg], epdlab.seg_end, epdlab.resume, epdlab.skipped, want_end, T);
+                /* nothing is driven in the frames that are not played, in any cell, either half; the last played frame of the first run is idle */
+                for (int i = 0; i < NCELL; i++)
+                    for (int f = epdlab.seg_end - 1; f < T && f < epdlab.s[i].n; f++)
+                        if (epdlab.s[i].ph[f] || epdlab.s2[i].ph[f]) { FAIL("%s: cell %d drives at the unplayed frame %d", sn[cfg], i, f); i = NCELL; break; }
+                /* the last drive frame is inside the first run: nothing driven after seg_end (the whole program's drive is before it) */
+                int lastdrv = -1;
+                for (int i = 0; i < NCELL; i++) for (int f = 0; f < T && f < epdlab.s[i].n; f++) if (epdlab.s[i].ph[f] && f > lastdrv) lastdrv = f;
+                if (lastdrv != last) FAIL("%s: the last drive frame %d, want %d", sn[cfg], lastdrv, last);
+                printf("%s: the first run to frame %d (%d neutral frames after the drive), %d frames not played (rails down ~%.1f s), reveal at %d; panel on %d of %d frames (%.1f s)\n",
+                       sn[cfg], epdlab.seg_end, epdlab.seg_end - last - 1, epdlab.skipped, epdlab.skipped * FRAME_MS / 1e3, T, epdlab.total - epdlab.skipped, epdlab.total,
+                       (epdlab.total - epdlab.skipped) * FRAME_MS / 1e3);
+            } else if (epdlab.seg_end || epdlab.skipped) FAIL("%s: scan has segments", sn[cfg]);
+        } else if (epdlab.seg_end) FAIL("%s: segments", sn[cfg]);
     }
     free(g16); free(a2);
 }
@@ -948,6 +970,17 @@ static void on_flip(uint32_t fb, const uint32_t *w, int lines)
     __atomic_store_n(&nflip, j + 1, __ATOMIC_RELEASE);
 }
 
+/* the flipped frame fl against the program frame j of every cell */
+static int frame_matches(int fl, int j, uint32_t (*want_h)[NCELL])
+{
+    for (int i = 0; i < NCELL; i++) {
+        if (epdlab.melt) { if (fhash[fl][i] != want_h[j][i]) return 0; continue; }
+        if (fsig[fl][i] != (j < epdlab.s[i].n ? epdlab.s[i].ph[j] : 0)) return 0;
+        if (epdlab.split && fsig2[fl][i] != (j < epdlab.s2[i].n ? epdlab.s2[i].ph[j] : 0)) return 0;
+    }
+    return 1;
+}
+
 static void pipeline(const char *suite)
 {
     char tmp[256];
@@ -978,16 +1011,22 @@ static void pipeline(const char *suite)
                 want_h[j][i] = h;
             }
     }
-    for (int o = 0; o + epdlab.total <= n && at < 0; o++) {
+    /* the played frames in order: all of them (one run), or [0, seg_end) then [resume, total) (dcdrain off / burst: two runs; the flips
+     * between them (the stream's link going down and up) are not the programs': the second run is searched after the first) */
+    const int e1 = epdlab.seg_end ? epdlab.seg_end : epdlab.total, e2 = epdlab.seg_end ? epdlab.total - epdlab.resume : 0;
+    int at2 = -1;
+    for (int o = 0; o + e1 <= n && at < 0; o++) {
         int ok = 1;
-        for (int j = 0; j < epdlab.total && ok; j++)
-            for (int i = 0; i < NCELL; i++) {
-                if (epdlab.melt) { if (fhash[o + j][i] != want_h[j][i]) { ok = 0; break; } continue; }
-                int want = j < epdlab.s[i].n ? epdlab.s[i].ph[j] : 0;
-                if (fsig[o + j][i] != want) { ok = 0; break; }
-                if (epdlab.split && fsig2[o + j][i] != (j < epdlab.s2[i].n ? epdlab.s2[i].ph[j] : 0)) { ok = 0; break; }
-            }
+        for (int q = 0; q < e1 && ok; q++) ok = frame_matches(o + q, q, want_h);
         if (ok) at = o;
+    }
+    if (at >= 0 && e2) {
+        for (int o = at + e1; o + e2 <= n && at2 < 0; o++) {
+            int ok = 1;
+            for (int q = 0; q < e2 && ok; q++) ok = frame_matches(o + q, epdlab.resume + q, want_h);
+            if (ok) at2 = o;
+        }
+        if (at2 < 0) at = -1;
     }
     if (at < 0) FAIL("pipeline: the %d programs' frames are not in the %d flipped frames", epdlab.total, n);
     else printf("pipeline %s (dry, fake DRM): %d flipped frames; the %d program frames of %d cells found at flip %d\n", suite, n, epdlab.total, NCELL, at);
@@ -1391,8 +1430,8 @@ int main(int argc, char **argv)
     melt_tests(wbf, n);
 
     /* 4: the plans: every suite fills all cells, by its counts, shuffled by the seed */
-    const char *su[] = { "static", "arrival", "grey", "grey2", "topup", "heal", "dc", "dctest", "melt", "melttest", "melthist", "melthisttest", "meltshake", "meltshaketest", "meltstrength", "meltstrengthtest", "meltdark", "meltdarktest", "meltdark2", "meltdark2test", "meltrail", "meltrailtest", "dcleak", "dcleaktest" };
-    for (int k = 0; k < 24; k++) {
+    const char *su[] = { "static", "arrival", "grey", "grey2", "topup", "heal", "dc", "dctest", "melt", "melttest", "melthist", "melthisttest", "meltshake", "meltshaketest", "meltstrength", "meltstrengthtest", "meltdark", "meltdarktest", "meltdark2", "meltdark2test", "meltrail", "meltrailtest", "dcleak", "dcleaktest", "dcdrainoff", "dcdrainburst", "dcdrainscan", "dcdrainofftest", "dcdrainbursttest", "dcdrainscantest" };
+    for (int k = 0; k < 30; k++) {
         plan p1, p2, p3;
         plan_make(&p1, su[k], 7, 0); plan_make(&p2, su[k], 7, 0); plan_make(&p3, su[k], 8, 0);
         if (memcmp(&p1, &p2, sizeof p1)) FAIL("%s: a seed is not deterministic", su[k]);
@@ -1420,6 +1459,9 @@ int main(int argc, char **argv)
     dcleak_judge_tests();
     pipeline("dctest");
     pipeline("dcleaktest");
+    pipeline("dcdrainofftest");
+    pipeline("dcdrainbursttest");
+    pipeline("dcdrainscantest");
     pipeline("melttest");
     pipeline("melthisttest");
     pipeline("meltshaketest");

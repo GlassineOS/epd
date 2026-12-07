@@ -25,7 +25,7 @@ Mainline kernel only (the userspace engine). The epdlab refuses on the stock ker
 | `glassine-epdlab key` | the plan (which cell is which) and the score per condition and per judgment time |
 | `glassine-epdlab end` | rails on (`dry=off`) and a full refresh |
 
-Suites: `melt`, `melttest`, `melthist`, `melthisttest`, `meltshake`, `meltshaketest`, `dc`, `dctest` (below), `dcleak`, `dcleaktest` (below), `static`, `arrival`, `grey`, `grey2`, `topup`, `heal`
+Suites: `melt`, `melttest`, `melthist`, `melthisttest`, `meltshake`, `meltshaketest`, `dc`, `dctest` (below), `dcleak`, `dcleaktest`, `dcdrainoff`, `dcdrainburst`, `dcdrainscan` (and their `...test`) (below), `static`, `arrival`, `grey`, `grey2`, `topup`, `heal`
 (the header comment of `src/glassine-epdlab.c` describes the older ones).
 `src/glassine-epdlab-photo.py` measures a run from a photo against the GC16 grey
 strip under the grid.
@@ -601,6 +601,10 @@ saturation; against W (5 s, 2 min, 15 min) at D = 1024 and 256 the leak; `B256a`
 side. `dcleaktest` is the same program with 4-frame chunks and waits of 40 / 80 / 160 frames (seconds; a
 pipeline check).
 
+In `dcleak` the panel is scanned for the whole run: during a wait every cell gets a neutral frame at the frame rate
+(phase 00, nothing driven, the rails up). The wait is therefore a neutral-scanned one, not an unpowered one. Whether the
+neutral frames themselves drain residue is the question of `dcdrain` (next section).
+
 ```sh
 glassine-epdlab start dcleaktest 1 dry        # the pipeline check, rails off
 glassine-epdlab start dcleak 7                # ~15.4 min, mostly idle: leave the device alone
@@ -608,6 +612,39 @@ glassine-epdlab judge mid B3 C5 ...           # the left halves, strongest patch
 glassine-epdlab judge light C5 ...            # the right halves
 glassine-epdlab key
 glassine-epdlab end
+```
+
+## Suites `dcdrainoff`, `dcdrainburst`, `dcdrainscan`: do neutral (0 V) frames drain the residue?
+
+Power is panel-wide: the rails are up while frames are scanned and down when the stream stops. A cell cannot be
+unpowered while its neighbour is scanned, so the wait mode is a property of the run, not of a cell. The question
+therefore gets one run per mode (a separate suite family, so `dcleak`'s single run and its 35 cells stay as they are),
+with the same cells in each:
+
+| Suite | During the 2 min wait | Panel on |
+|---|---|---|
+| `dcdrainscan` | neutral frames the whole wait (the rails up; what `dcleak` does) | whole run, 11344 frames, ~134 s |
+| `dcdrainoff` | the first run ends 3 idle frames after the last drive frame; the stream stops and the rails drop after its linger; nothing is scanned for the rest of the wait; a second run starts at the reveal | 1178 frames, ~14 s (the drive and 3 frames) |
+| `dcdrainburst` | 256 neutral frames (~3 s) right after the drive, then the rails down for the rest of the wait | 1434 frames, ~17 s |
+
+Cells in each run (35, blind, shuffled): `C` 7 (nothing driven), `D256a` 14, `D1024a` 14 (the `dcleak` chunks of
+64 frames, `a` = the one wait, 2 min = 10169 frames). The reveal is the single one of `dcleak` (mid grey left,
+light grey right) and there is one look, ranked as there (`judge mid ...`, `judge light ...`). The key prints the
+wait mode. Run all three (about 2.4 min each with the calibration) and compare the ranking of `D1024a` against `C`
+across the runs: a neutral scan that drains shows `scan` weaker than `off`; if `burst` already matches `scan`, the
+drain is quick. The comparison across runs is not blind (the mode is known), the cells within a run are.
+`dcdrainscan` is the same programs as `dcleak`'s with one wait, so it also checks the two suites agree.
+
+Cost of scanning, read from the log: the run prints the panel-on frames (`panel on: ... frames scanned`) and this
+process's CPU seconds in the run with the percentage of one core while scanning. It also logs the battery's
+`current_now` once in the middle of the wait (`scan`: with the panel scanned; `off`, `burst`: with the rails down), so the
+difference between the runs is the scanning's electrical cost (a rough number, and only meaningful off the charger).
+The host tests do not measure either; `dcdrain*test` run the same schedule with 4-frame chunks and an 80-frame wait
+as the pipeline check, and decode that nothing is driven in the frames that are not played.
+
+```sh
+glassine-epdlab start dcdrainofftest 1 dry     # the pipeline check
+glassine-epdlab start dcdrainscan 7            # then judge mid / light, key, end; again with dcdrainoff and dcdrainburst
 ```
 
 ## Run sheet
