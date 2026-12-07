@@ -292,3 +292,50 @@ that scrolled, after a few run ends, and would make the optical result depend on
 touched; whether the record then grows too fast is something the daemon's DC statistics show over days. If it
 does, the next step is a payback-only visit of white pixels (the way `dc_pay_rest` does), not a condition on the
 rail frames.
+
+### Two-way payback, idle payback and the leak (`dc_pay_white`, `dc_pay_idle`, `dc_leak`)
+
+The DC record counts net drive frames, white-ward positive. The GC16 payback (`dc_pay_run`, `dc_pay_flash`, ...) and the
+melt's (`dc_pay_melt`) paid only a white-ward surplus: black frames where a pixel sits at black. A black-ward debt (a
+pixel that was driven toward black more than toward white) was never paid there. Three live knobs, all off or bit for
+bit as before where noted.
+
+**`dc_pay_white=0|1`** (default `1`; `GLASSINE_DC_PAY_WHITE`). The melt run end pays a black-ward debt too: a pixel
+whose cell starts from white gets `min(debt, dc_pay_melt)` (the same 1, 2, 4, ... ladder) extra WHITE frames before
+frame 0, where it sits at white and white frames show nothing. Cells that can: every melt cell with the old level 30
+(`epd_melt_payw_cell`): a light or dark grey from white, white on white (`melt_rail > 0`), the A2 swing from white to
+black. The debt is the record after the cell's own drive (a white pixel melted down to a grey owes the black frames it
+is given, so those are paid with white ones first). The mirror of the black-stretch payback; the update is as many
+frames longer as the largest class used (black or white), and a class takes a run slot like the black ones (no slot:
+the pixel pays at the next run end). `dc_pay_white=0` and the knobs off give the frames of the melt before it. With
+`dc_pay_melt=0` nothing pays in either direction. The GC16's payback is not changed (its black stretch only pays
+white-ward debt; black-ward debt there is the stagger's, below).
+
+**`dc_pay_rest` already pays both ways** (confirmed in `src/epd-bp4.h`, `bp4_visit_nb`: `owe = lw ? -d : d`): a pixel
+resting at the white rail with black-ward debt gets frames into white, one at the black rail with white-ward debt into
+black, `N` frames a visit while the debt is at least 3. It runs inside the stagger drive (a motion run), so it
+never runs while the panel is idle: that is what `dc_pay_idle` is for.
+
+**`dc_pay_idle=N`** (`0..16`, default `0` = off, nothing changes; `GLASSINE_DC_PAY_IDLE`). Idle payback. While the
+panel is idle (no run, nothing pending or owed, the stagger's lines all parked, the link up) and has been quiet for
+0.4 s, the drive loop takes 64 rows a visit, a visit at most every 250 ms, round robin over the panel
+(`epd_idle_pay_tick`). In those rows a pixel that rests at its rail (level = target = black or white, not busy) and
+has a debt that rail pays (black: white-ward, white: black-ward) of at least `min(3, N)` frames gets
+`min(debt, N)` (the 1, 2, 4, ... ladder) frames into its own rail: invisible. Never a grey, never the wrong sign, never
+a pixel busy in a run. The frames are payback runs started directly (the same classes and slots as the run end's, a
+base table that drives nothing, `pay_core` in `src/epd-engine.c`), not an update: nothing is queued, a new update
+stops the visits at once (the rows already in a run finish, `<= 16 + 1` frames) and the next visit waits for the
+engine to be idle again. Visits never wake the panel: they happen only while the link is up (its linger after the
+last activity), so a long-idle device is paid in the lingers only. Costs: a frame of about 12 ms a visit on the
+visited rows' lines, nothing when no pixel has a debt.
+
+**`dc_leak=N`** (`0..3600` seconds, default `0` = off: the integer record as before, bit for bit;
+`GLASSINE_DC_LEAK`). The record leaks: its magnitude halves every `N` seconds. Lazy: every row remembers when its
+record was last seen; a row's pixels are scaled by `2^(-dt / N)` (Q16, truncated toward 0) when something looks at the
+row and `dt >= N / 16` since the last time. Looked at = a payback pass over the row (the claim's) and the drive thread's
+idle tick (32 rows a wake). The scale truncates, so a record of a few frames falls to 0 at the first visit with a factor
+below 1 (the film saturates and relaxes; an integer record is only an estimate of the charge). The record stays
+`int16`; `dc_wide` is the stagger's own saturation and is not changed. The stagger's GPU lanes keep their own copy of a
+pixel while it is loaded (it is written back, evicted, with the record it had): those pixels are not decayed during the
+load and are at the next visit after it. Eye/measurement guidance: set `dc_leak` only with the DC statistics
+(`epd_dc_stats`) in view; the half-life of real film is not measured here.

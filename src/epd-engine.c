@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "epd-engine.h"
 #include "epd-melt.h"
 #ifdef __linux__                                /* (W as a dma-buf) */
@@ -3607,13 +3608,20 @@ static epd_rect ext_rect(const epd_claim_plan *pl, const epd_claim_out *o, int k
  * min(its surplus, cap); the rest is paid by later refreshes. Only white-ward
  * surplus (dc > 0) and never more than dc: the record stays >= 0. */
 #define PAY_KMAX 96
+/* a class is an index: k = k extra black frames (a white-ward debt), PAY_KMAX + 1 + k = k extra white frames (a black-ward
+ * debt, the melt's: dc_pay_white), where the pixel sits at white before its melt */
+#define PAY_NC (2 * (PAY_KMAX + 1))
+#define PAY_CW(ci) ((ci) > PAY_KMAX)
+#define PAY_CK(ci) ((ci) > PAY_KMAX ? (ci) - PAY_KMAX - 1 : (ci))
 #define PAY_RUNMIN 12                   /* black frames in a row that count as the black phase */
 typedef struct {
     int n0;                             /* the base table's frames (GC16's; the melt run end's: EPD_MELT, rn) */
     int mode, rn;                       /* ... which table: its mode and melt_rail */
+    int idle;                           /* the idle payback's: a one-frame empty base table, only the rail cells pay (epd_idle_pay) */
     uint8_t has[1024];                  /* per transition: 1 if it can pay (the melt table's own cells may pay before frame 0) */
+    uint8_t hasw[1024];                 /* per transition: 1 if it can pay a black-ward debt (white frames before frame 0) */
     uint8_t ins[1024];                  /* per transition: the frame the extra black frames go before */
-    uint8_t *tab[PAY_KMAX + 1][PAY_KMAX + 1];   /* [k][J]: k extra frames, zero frames after up to n0 + J */
+    uint8_t *tab[PAY_NC][PAY_KMAX + 1];         /* [class][J]: k extra frames, zero frames after up to n0 + J */
 } paytab;
 
 /* mode EPD_GC16, or EPD_MELT with rn = melt_rail: the melt's own cells (epd-melt.h epd_melt_pay_cell) pay where
@@ -3638,6 +3646,7 @@ static paytab *pay_tab(epd_engine *e, int full, int mode, int rn)
         if (mode == EPD_MELT && epd_melt_cell(i >> 5, i & 31, rn, full)) {
             m->has[i] = (uint8_t)epd_melt_pay_cell(i >> 5, i & 31, na, rn, full, &ins);
             m->ins[i] = (uint8_t)ins;
+            m->hasw[i] = (uint8_t)epd_melt_payw_cell(i >> 5, i & 31, rn, full);
             continue;
         }
         int lastw = -1, run = 0, bl = 0, best = 0;
@@ -3669,31 +3678,35 @@ int epd_pay_table(epd_engine *e, int full, epd_pay_stat *o)
     return 0;
 }
 
-static const uint8_t *pay_lut(epd_engine *e, paytab *m, int full, int k, int J)
+static const uint8_t *pay_lut(epd_engine *e, paytab *m, int full, int ci, int J)
 {
-    if (!m->tab[k][J]) {
+    if (!m->tab[ci][J]) {
         int n0, L = m->n0 + J;
-        const uint8_t *l = lut(e, full, m->mode, m->rn, &n0);
+        const int k = PAY_CK(ci), wh = PAY_CW(ci);
+        static const uint8_t zero1[1024];       /* (the idle payback's base: one frame that drives nothing) */
+        const uint8_t *l = m->idle ? (n0 = 1, zero1) : lut(e, full, m->mode, m->rn, &n0);
         uint8_t *p = l ? calloc((size_t)L, 1024) : NULL;
         if (!p) return NULL;
         for (int i = 0; i < 1024; i++) {
-            int g = k && m->has[i] ? m->ins[i] : -1;
+            int g = k && (wh ? m->hasw[i] : m->has[i]) ? (wh ? 0 : m->ins[i]) : -1;
             for (int f = 0; f < n0; f++) p[(size_t)(g >= 0 && f >= g ? f + k : f) * 1024 + i] = l[f * 1024 + i];
-            for (int f = g; g >= 0 && f < g + k; f++) p[(size_t)f * 1024 + i] = 1;
+            for (int f = g; g >= 0 && f < g + k; f++) p[(size_t)f * 1024 + i] = wh ? 2 : 1;
         }
-        m->tab[k][J] = p;
+        m->tab[ci][J] = p;
     }
-    return m->tab[k][J];
+    return m->tab[ci][J];
 }
 
 static void pay_free_one(paytab *m)
 {
-    for (int k = 0; m && k <= PAY_KMAX; k++)
+    for (int k = 0; m && k < PAY_NC; k++)
         for (int j = 0; j <= PAY_KMAX; j++) free(m->tab[k][j]);
     free(m);
 }
 static void pay_free(epd_engine *e)
 {
+    pay_free_one(e->payidle);
+    e->payidle = NULL;
     for (int f = 0; f < 2; f++)
         for (int t = 0; t < 64; t++) {
             pay_free_one(e->paytab[f][t]);
@@ -3704,9 +3717,9 @@ static void pay_free(epd_engine *e)
 typedef struct {
     int J;                              /* the longest class used (the update's runs get n0 + J frames) */
     paytab *m;
-    int slot[PAY_KMAX + 1];             /* per class: its run slot, -1 none */
-    epd_rect r[PAY_KMAX + 1];           /* and the rect of its pixels */
-    uint64_t px[PAY_KMAX + 1];
+    int slot[PAY_NC];                   /* per class: its run slot, -1 none */
+    epd_rect r[PAY_NC];                 /* and the rect of its pixels */
+    uint64_t px[PAY_NC];
     int64_t frames;                     /* the record paid, in pixel frames */
 } paypass;
 
@@ -3722,19 +3735,20 @@ static uint8_t pay_rowk[EPD_H];         /* rows of the rect with a pixel of some
 typedef struct {
     unsigned seen;                      /* pass 1: the classes met (a bit per ladder index) */
     uint64_t other, rail, grey;         /* ... the stats' */
-    uint64_t px[PAY_KMAX + 1];          /* pass 2: pixels moved per class, their box */
-    int x0[PAY_KMAX + 1], y0[PAY_KMAX + 1], x1[PAY_KMAX + 1], y1[PAY_KMAX + 1];
+    uint64_t px[PAY_NC];                /* pass 2: pixels moved per class, their box */
+    int x0[PAY_NC], y0[PAY_NC], x1[PAY_NC], y1[PAY_NC];
 } pay_band;
 
 typedef struct {
     epd_engine *e;
     const paytab *m;
     epd_rect r;
-    int oa, cap, nl, n;
-    int lad[8];                         /* the classes (frames), in order */
-    uint8_t kof[PAY_KMAX + 1];          /* the class of a surplus (by want) */
-    unsigned kbit[PAY_KMAX + 1];        /* a class as a bit of its ladder index (0: none) */
-    int slot[PAY_KMAX + 1];             /* pass 2: a class's run slot, -1 none */
+    int oa, cap, nl, n, wh;             /* wh: black-ward debts pay too (the melt, dc_pay_white) */
+    int lad[16];                        /* the classes (indexes), in order: the black frames' ladder, then the white frames' */
+    uint8_t kof[PAY_KMAX + 1];          /* the class (index) of a surplus (by want) */
+    uint8_t kofw[PAY_KMAX + 1];         /* ... of a black-ward debt (by -dc) */
+    unsigned kbit[PAY_NC];              /* a class as a bit of its ladder index (0: none) */
+    int slot[PAY_NC];                   /* pass 2: a class's run slot, -1 none */
     pay_band b[EPD_CLAIM_BANDS_MAX];
 } pay_job;
 
@@ -3758,7 +3772,7 @@ static inline __attribute__((always_inline)) int pay_row1(pay_job *J, pay_band *
     int n = 0;
     for (int x = 0; x < r.w; x++) {
         idx[n] = (int16_t)x;
-        n += (packed ? (int16_t)(D[x] >> 16) : DC[x]) > 0;
+        { const int dv = packed ? (int16_t)(D[x] >> 16) : DC[x]; n += (dv > 0) | (J->wh & (dv < 0)); }
     }
     memset(kq, 0, (unsigned)r.w);
     unsigned any = 0;
@@ -3772,6 +3786,10 @@ static inline __attribute__((always_inline)) int pay_row1(pay_job *J, pay_band *
             d = DC[x]; t = TG[x]; bz = BZ[x]; lev = LV[x];
         }
         if (bz != J->oa) B->other++;
+        else if (d < 0) {                   /* (a black-ward debt: white frames where the pixel sits at white) */
+            if (!J->m->hasw[(t << 5 | lev) & 1023]) { if (t == 0 || t == 30) B->rail++; else B->grey++; }
+            else { const uint8_t k = J->kofw[-d < J->cap ? -d : J->cap]; kq[x] = k; any = 1; B->seen |= J->kbit[k]; }
+        }
         else if (!has[(t << 5 | lev) & 1023]) { if (t == 0 || t == 30) B->rail++; else B->grey++; }
         else { const uint8_t k = J->kof[d < J->cap ? d : J->cap]; kq[x] = k; any = 1; B->seen |= J->kbit[k]; }
     }
@@ -3812,7 +3830,7 @@ static inline __attribute__((always_inline)) unsigned pay_row2(pay_job *J, pay_b
         const int x = idx[j], k = kq[x];
         if (slot[k] < 0) continue;
         const int b = slot[k] + 1;
-        const int dc = (int16_t)((arr ? DC[x] : (int16_t)(D[x] >> 16)) - k);
+        const int dc = (int16_t)((arr ? DC[x] : (int16_t)(D[x] >> 16)) + (PAY_CW(k) ? PAY_CK(k) : -k));
         if (arr) { BZ[x] = (uint8_t)b; DC[x] = (int16_t)dc; }
         if (pkd) {
             uint32_t d = D[x];
@@ -3836,13 +3854,13 @@ static void pay_part2(void *arg, int i)
     const epd_rect r = J->r;
     const int ya = (int)((long)r.h * i / J->n), yb = (int)((long)r.h * (i + 1) / J->n);
     pay_band *B = &J->b[i];
-    for (int k = 0; k <= PAY_KMAX; k++) { B->px[k] = 0; B->x0[k] = B->y0[k] = INT32_MAX; B->x1[k] = B->y1[k] = -1; }
+    for (int k = 0; k < PAY_NC; k++) { B->px[k] = 0; B->x0[k] = B->y0[k] = INT32_MAX; B->x1[k] = B->y1[k] = -1; }
     for (int y = r.y + ya; y < r.y + yb; y++) {
         if (!pay_rowk[y]) continue;
         const unsigned used = e->dc ? (e->pk ? pay_row2(J, B, y, 1, 1) : pay_row2(J, B, y, 1, 0)) : pay_row2(J, B, y, 0, 1);
         for (int c = 0; used >> c; c++) {
             if (!(used >> c & 1)) continue;
-            const int k = J->lad[c];
+            const int k = J->lad[c];                    /* (the class index) */
             if (y < B->y0[k]) B->y0[k] = y;
             B->y1[k] = y;
             if (e->pk) pk_mark(e->pk, J->slot[k] + 1, y);
@@ -3851,6 +3869,7 @@ static void pay_part2(void *arg, int i)
 }
 
 /* 1 if some pixels were moved to payback slots (pp: what to start) */
+static int pay_core(epd_engine *e, paytab *m, int cap, int wh, int minq, int oa, epd_rect r, int sa, int sd, paypass *pp);
 static int pay_pass(epd_engine *e, const epd_pend *p, const epd_claim_plan *pl, const claim_runs *cr, const epd_claim_out *out, paypass *pp)
 {
     const int sl = p->sleep && p->full && !p->flash;           /* (the sleep screen's refresh: nobody watches it) */
@@ -3863,21 +3882,34 @@ static int pay_pass(epd_engine *e, const epd_pend *p, const epd_claim_plan *pl, 
     if (cap > PAY_KMAX) cap = PAY_KMAX;
     paytab *m = pay_tab(e, p->full, melt ? EPD_MELT : EPD_GC16, p->mode >> 8);
     if (!m) return 0;
+    int whk = __atomic_load_n(&epd_dc_pay_white, __ATOMIC_RELAXED);
+    if (whk < 0) whk = KNOB_DEF(epd_dc_pay_white);
+    const epd_rect r = { pl->r.x + out->x0[EPD_CL_A], pl->r.y + out->y0[EPD_CL_A],
+                         out->x1[EPD_CL_A] - out->x0[EPD_CL_A] + 1, out->y1[EPD_CL_A] - out->y0[EPD_CL_A] + 1 };
+    return pay_core(e, m, cap, melt && whk != 0, 1, pl->oa, r, cr->sa, cr->sd, pp);
+}
+
+/* The pass over the rect r: classes the pixels (cap, wh: black-ward debts too; minq: the debt from which a pixel
+ * pays), takes run slots (not sa, sd) for the classes met and moves the pixels into them */
+static int pay_core(epd_engine *e, paytab *m, int cap, int wh, int minq, int oa, epd_rect r, int sa, int sd, paypass *pp)
+{
     static pay_job J;                   /* (the drive thread only) */
-    int lad[8], nl = 0;                 /* the classes: 1, 2, 4, ... < cap, cap */
+    int lad[16], nl = 0, nb4 = 0;       /* the classes: 1, 2, 4, ... < cap, cap; then the same as white frames (the melt's black-ward debts) */
     for (int k = 1; k < cap && nl < 7; k *= 2) lad[nl++] = k;
     lad[nl++] = cap;
-    J.e = e; J.m = m; J.oa = pl->oa; J.cap = cap; J.nl = nl;
-    J.r = (epd_rect){ pl->r.x + out->x0[EPD_CL_A], pl->r.y + out->y0[EPD_CL_A],
-                      out->x1[EPD_CL_A] - out->x0[EPD_CL_A] + 1, out->y1[EPD_CL_A] - out->y0[EPD_CL_A] + 1 };
-    const epd_rect r = J.r;
-    J.kof[0] = 0;
+    nb4 = nl;
+    if (wh) for (int c = 0; c < nb4; c++) lad[nl++] = lad[c] + PAY_KMAX + 1;
+    J.e = e; J.m = m; J.oa = oa; J.cap = cap; J.nl = nl; J.wh = wh;
+    J.r = r;
+    J.kof[0] = J.kofw[0] = 0;
     for (int w = 1; w <= cap; w++) {
-        uint8_t k = 0;
-        for (int c = 0; c < nl; c++) if (lad[c] <= w) k = (uint8_t)lad[c];
-        J.kof[w] = k;
+        uint8_t k = 0, kw = 0;
+        for (int c = 0; c < nb4; c++) if (lad[c] <= w && w >= minq) { k = (uint8_t)lad[c]; kw = (uint8_t)(lad[c] + PAY_KMAX + 1); }
+        J.kof[w] = k; J.kofw[w] = kw;
     }
+    for (int c = 0; c < PAY_NC; c++) J.kbit[c] = 0;
     for (int c = 0; c < nl; c++) { J.kbit[lad[c]] = 1u << c; J.lad[c] = lad[c]; }
+    if (__atomic_load_n(&epd_dc_leak, __ATOMIC_RELAXED) > 0) epd_dc_leak_rows(e, r.y, r.y + r.h);    /* (the record leaks: the rect's rows first) */
     int nb = __atomic_load_n(&epd_claim_bands, __ATOMIC_RELAXED);
     if (nb < 0) nb = KNOB_DEF(epd_claim_bands);
     if (nb > EPD_CLAIM_BANDS_MAX) nb = EPD_CLAIM_BANDS_MAX;
@@ -3888,26 +3920,26 @@ static int pay_pass(epd_engine *e, const epd_pend *p, const epd_claim_plan *pl, 
         e->pay_other += J.b[i].other; e->pay_none_rail += J.b[i].rail; e->pay_none_grey += J.b[i].grey;
         seen |= J.b[i].seen;
     }
-    int taken[PAY_KMAX + 1], nt = 0;
+    int taken[PAY_NC], nt = 0;
     pp->m = m; pp->J = 0; pp->frames = 0;
-    for (int k = 0; k <= PAY_KMAX; k++) { pp->slot[k] = -1; pp->px[k] = 0; pp->r[k] = (epd_rect){ INT32_MAX, INT32_MAX, 0, 0 }; }
+    for (int k = 0; k < PAY_NC; k++) { pp->slot[k] = -1; pp->px[k] = 0; pp->r[k] = (epd_rect){ INT32_MAX, INT32_MAX, 0, 0 }; }
     for (int c = 0; c < nl; c++) {
-        int k = lad[c];
+        int ci = lad[c], k = PAY_CK(ci);
         if (!(seen >> c & 1)) continue;
-        int s = slot_free(e, cr->sa, cr->sd, taken, nt, NULL, 0);
+        int s = slot_free(e, sa, sd, taken, nt, NULL, 0);
         if (s < 0) continue;            /* (no slot: those pixels pay later) */
-        taken[nt++] = s; pp->slot[k] = s;
+        taken[nt++] = s; pp->slot[ci] = s;
         if (k > pp->J) pp->J = k;
     }
     if (!pp->J) return 0;
     EPD_WIN(e->pk);
     if (e->pk && e->cst == 1) epd_pk_w_rows(e, r.y, r.y + r.h);
-    for (int k = 0; k <= PAY_KMAX; k++) J.slot[k] = pp->slot[k];
+    for (int k = 0; k < PAY_NC; k++) J.slot[k] = pp->slot[k];
     bands_run(e, pay_part2, &J, J.n);
-    int x1[PAY_KMAX + 1], y1[PAY_KMAX + 1];
-    for (int k = 0; k <= PAY_KMAX; k++) x1[k] = y1[k] = -1;
+    int x1[PAY_NC], y1[PAY_NC];
+    for (int k = 0; k < PAY_NC; k++) x1[k] = y1[k] = -1;
     for (int i = 0; i < J.n; i++)
-        for (int k = 0; k <= PAY_KMAX; k++) {
+        for (int k = 0; k < PAY_NC; k++) {
             const pay_band *B = &J.b[i];
             if (!B->px[k]) continue;
             epd_rect *q = &pp->r[k];
@@ -3917,10 +3949,122 @@ static int pay_pass(epd_engine *e, const epd_pend *p, const epd_claim_plan *pl, 
             if (B->y1[k] > y1[k]) y1[k] = B->y1[k];
             pp->px[k] += B->px[k];
         }
-    for (int k = 1; k <= PAY_KMAX; k++) pp->frames += (int64_t)pp->px[k] * k;
-    for (int k = 0; k <= PAY_KMAX; k++)
+    for (int k = 1; k < PAY_NC; k++) pp->frames += (int64_t)pp->px[k] * PAY_CK(k);
+    for (int k = 0; k < PAY_NC; k++)
         if (pp->px[k]) { pp->r[k].w = x1[k] - pp->r[k].x + 1; pp->r[k].h = y1[k] - pp->r[k].y + 1; }
     return 1;
+}
+
+/* ---- idle payback (dc_pay_idle) ----
+ * The same pass as the run end's, over rows of an idle panel with a base table that drives nothing: a pixel resting at
+ * its rail with a debt its rail pays gets the class's frames into that rail (black frames on a black pixel with a white-ward
+ * debt, white frames on a white one with a black-ward debt), where nothing shows. The cells that pay are the two rail
+ * cells (0, 0) and (30, 30) and nothing else: a grey, or a pixel on its way, has no cell. */
+static paytab *idle_tab(epd_engine *e)
+{
+    if (e->payidle) return e->payidle;
+    paytab *m = calloc(1, sizeof *m);
+    if (!m) return NULL;
+    m->n0 = 1; m->idle = 1; m->mode = EPD_GC16;
+    m->has[0 << 5 | 0] = 1;                    /* black on black: black frames before frame 0 */
+    m->hasw[30 << 5 | 30] = 1;                 /* white on white: white frames */
+    e->payidle = m;
+    return m;
+}
+
+long epd_idle_pay(epd_engine *e, int y0, int y1, int cap)
+{
+    if (cap <= 0 || !epd_idle(e)) return 0;
+    if (y0 < 0) y0 = 0;
+    if (y1 > EPD_H) y1 = EPD_H;
+    if (y1 <= y0) return 0;
+    if (cap > PAY_KMAX) cap = PAY_KMAX;
+    paytab *m = idle_tab(e);
+    if (!m) return 0;
+    paypass pp;
+    if (!pay_core(e, m, cap, 1, cap < 3 ? cap : 3, 0, (epd_rect){ 0, y0, EPD_W, y1 - y0 }, -1, -1, &pp)) return 0;
+    long n = 0;
+    for (int k = 1; k < PAY_NC; k++) {
+        if (!pp.px[k]) continue;
+        e->run[pp.slot[k]] = (epd_run){ .r = pp.r[k], .mode = EPD_GC16, .full = 1, .frame = 0, .nframes = m->n0 + pp.J,
+                                        .lut = pay_lut(e, m, 1, k, pp.J), .id = e->next_id++ };
+        if (!e->run[pp.slot[k]].lut) abort();
+        e->nrun++;
+        n += (long)pp.px[k];
+    }
+    e->pay_idle_px += (uint64_t)n;
+    e->pay_frames += (uint64_t)pp.frames;
+    return n;
+}
+
+long epd_idle_pay_tick(epd_engine *e, int rows, int cap)
+{
+    if (rows < 1) rows = 1;
+    if (e->idle_row < 0 || e->idle_row >= EPD_H) e->idle_row = 0;
+    int y0 = e->idle_row, y1 = y0 + rows > EPD_H ? EPD_H : y0 + rows;
+    e->idle_row = y1 >= EPD_H ? 0 : y1;
+    return epd_idle_pay(e, y0, y1, cap);
+}
+
+/* ---- the DC record's leakage (dc_leak) ---- */
+int64_t epd_leak_now_ms;
+
+static int64_t leak_clock(void)
+{
+    if (epd_leak_now_ms) return epd_leak_now_ms;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + 1;
+}
+
+/* 2^(-dt / half-life) in Q16 (below 65536): whole half-lives are a shift, the rest a 6th degree polynomial of 2^-f
+ * (error < 1e-6; no libm: the engine links without it) */
+uint32_t epd_leak_factor(int64_t dt_ms, int half_life_s)
+{
+    const int64_t hms = (int64_t)half_life_s * 1000;
+    if (hms <= 0 || dt_ms <= 0) return 65535;
+    const int64_t n = dt_ms / hms;
+    if (n >= 16) return 0;
+    const double f = (double)(dt_ms - n * hms) / (double)hms, x = -f * 0.6931471805599453;
+    double p = 1, term = 1;
+    for (int k = 1; k <= 8; k++) { term *= x / k; p += term; }                /* e^x, x in (-0.7, 0] */
+    uint32_t q = (uint32_t)(p * 65536.0 + 0.5);
+    q >>= n;
+    return q > 65535 ? 65535 : q;
+}
+
+void epd_dc_leak_rows(epd_engine *e, int y0, int y1)
+{
+    int hl = __atomic_load_n(&epd_dc_leak, __ATOMIC_RELAXED);
+    if (hl < 0) hl = KNOB_DEF(epd_dc_leak);
+    if (hl <= 0) return;
+    if (y0 < 0) y0 = 0;
+    if (y1 > EPD_H) y1 = EPD_H;
+    const int64_t now = leak_clock(), hms = (int64_t)hl * 1000, minstep = hms / 16 ? hms / 16 : 1;
+    for (int y = y0; y < y1; y++) {
+        const int64_t t = e->leak_ms[y];
+        if (!t) { e->leak_ms[y] = now; continue; }
+        const int64_t dt = now - t;
+        if (dt < minstep) continue;
+        const uint32_t fq = epd_leak_factor(dt, hl);
+        e->leak_ms[y] = now;
+        for (int x = 0; x < EPD_W; x++) {
+            const size_t i = (size_t)y * EPD_W + x;
+            const int d = epd_px_dc(e, i);
+            if (!d) continue;
+            const int a = d < 0 ? -d : d, na = (int)(((uint32_t)a * fq) >> 16);
+            if (na != a) epd_px_put(e, i, EPD_F_DC, 0, 0, 0, 0, d < 0 ? -na : na, 0);
+        }
+    }
+}
+
+void epd_dc_leak_tick(epd_engine *e, int rows)
+{
+    if (rows < 1) rows = 1;
+    if (e->leak_row < 0 || e->leak_row >= EPD_H) e->leak_row = 0;
+    int y0 = e->leak_row, y1 = y0 + rows > EPD_H ? EPD_H : y0 + rows;
+    e->leak_row = y1 >= EPD_H ? 0 : y1;
+    epd_dc_leak_rows(e, y0, y1);
 }
 
 /* A flash takes the stale pixels that are idle; one still in flight (a window's last A2
@@ -4028,7 +4172,7 @@ static void claim_start(epd_engine *e, epd_pend *p, const epd_claim_plan *pl, co
                                 .nframes = nf, .lut = l, .id = p->id, .payback = e->nonblock && c < pl->cs };
         e->nrun++;
     }
-    for (int k = 1; paid && k <= PAY_KMAX; k++) {    /* the payback classes' runs: their k extra black frames */
+    for (int k = 1; paid && k < PAY_NC; k++) {       /* the payback classes' runs: their k extra black (or white) frames */
         if (!pay.px[k]) continue;
         e->run[pay.slot[k]] = (epd_run){ .r = pay.r[k], .mode = cr->ma, .full = p->full, .frame = 0,
                                          .nframes = pay.m->n0 + pay.J, .lut = pay_lut(e, pay.m, p->full, k, pay.J), .id = p->id };

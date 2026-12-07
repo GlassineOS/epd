@@ -239,6 +239,7 @@ struct epd_stream {
     int raw_on;                 /* its frames going out (the engine was idle) */
     int link, linkframes, qos, hv_max_ms_was;
     int warm;                 /* warm idle: CRTC + bridge up, rails down, no frames (link = 0) */
+    double idle_pay_t;        /* the idle payback's last visit (dc_pay_idle) */
     double warm_since;
     int park;                   /* epd_stream_park: no warm idle, no keepalive, link fully down at once */
     int no_rails;               /* the kernel has no "rails" parameter (before 0051): no warm idle */
@@ -4127,6 +4128,21 @@ static void *thread(void *arg)
             prof_report(s, 0);
             pthread_mutex_lock(&s->mu);
             continue;           /* (anything submitted meanwhile: looked at first) */
+        }
+        if (!s->e.nrun && !s->e.npend && !s->e.nowed && !s->e.nfowed && !inbox_pending(s)) {     /* the panel rests: the record's chores */
+            if (__atomic_load_n(&epd_dc_leak, __ATOMIC_RELAXED) > 0) epd_dc_leak_tick(&s->e, 32);
+            const int ip = __atomic_load_n(&epd_dc_pay_idle, __ATOMIC_RELAXED);
+#ifdef EPD_GPU
+            const int lanes = lane_on(s);
+#else
+            const int lanes = 0;
+#endif
+            /* idle payback: only while the link is up (it never wakes the panel), after the panel has been quiet a moment,
+             * 64 rows a visit, a visit every 250 ms, and a pixel's frames are the invisible kind (epd_idle_pay) */
+            if (ip > 0 && s->link && !s->warm && !lanes && now() - last_active >= 0.4 && now() - s->idle_pay_t >= 0.25) {
+                s->idle_pay_t = now();
+                if (epd_idle_pay_tick(&s->e, 64, ip) > 0) { last_active = now(); continue; }
+            }
         }
         double tw = PF(s) ? now() : 0;
         if (s->link || s->warm || owed) {

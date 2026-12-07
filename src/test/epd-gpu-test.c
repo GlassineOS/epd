@@ -205,6 +205,20 @@ int main(int argc, char **argv)
         drain("melt payback");
     }
 
+    /* 1d. the idle payback (dc_pay_idle): rail pixels with a debt their rail pays get frames into their own rail through the
+     * runs epd_idle_pay starts; the leak (dc_leak) acts on the record before it. The GPU draws the runs as they are */
+    {
+        epd_rect all = { 0, 0, EPD_W, EPD_H };
+        for (int y = 0; y < EPD_H; y++) for (int x = 0; x < EPD_W; x++) grey[(size_t)y * EPD_W + x] = ((x / 6 + y / 5) % 3) ? 255 : 0;
+        epd_submit(&E, all, EPD_GC16, 1); drain("idle payback: rails");
+        for (int y = 0; y < EPD_H; y++) for (int x = 0; x < EPD_W; x++) epd_px_put(&E, (size_t)y * EPD_W + x, EPD_F_DC, 0, 0, 0, 0, (x * 5 + y * 3) % 41 - 20, 0);
+        for (int y0 = 0; y0 < EPD_H; y0 += 256) {
+            if (!epd_idle_pay(&E, y0, y0 + 256 > EPD_H ? EPD_H : y0 + 256, 8)) continue;
+            state(all);
+            drain("idle payback");
+        }
+    }
+
     /* 2. random updates, submitted while others run */
     for (int round = 0; round < 40; round++) {
         epd_set_cut(&E, rr(0, 5));
