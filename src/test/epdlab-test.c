@@ -1023,7 +1023,7 @@ static void meltrail_tests(const uint8_t *wbf, size_t wn)
                sn[cfg], cnt[0], cnt[1], cnt[RC_BLACK], cnt[RC_WHITE], cnt[RC_IDLE], S, per, mdcpre, a0, melt_len(), checked, pxk, kcn[0], kcn[1], kcn[2], kcn[3]);
         (void)paid; (void)white_wh;
     }
-    /* the engine's own frames for the same cell: M, R2, R4, R8 (no payback), RP4 (payback 4 from the lab's record) */
+    /* the engine's own frames for the same cell: M, R2, R4, R8 (no payback), RP4 (payback 4 from the suite's record) */
     melt_select("meltrailtest");
     static const struct { int kind, rn, cap; } er[] = { { 1, 0, 0 }, { 2, 2, 0 }, { 3, 4, 0 }, { 4, 8, 0 }, { 5, 4, 4 }, { 3, 4, 0 } };
     for (unsigned j = 0; j < sizeof er / sizeof *er; j++) {
