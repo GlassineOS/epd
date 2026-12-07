@@ -73,6 +73,9 @@ static void ref_apply(const char *cmd, epd_stream *eng)
     if ((v = strstr(cmd, "dc_pay_run="))) { int n = atoi(v + 11); __atomic_store_n(&epd_dc_pay_run, n < 0 ? 0 : n > 48 ? 48 : n, __ATOMIC_RELAXED); }
     if ((v = strstr(cmd, "dc_pay_full="))) { int n = atoi(v + 12); __atomic_store_n(&epd_dc_pay_full, n < 0 ? 0 : n > 48 ? 48 : n, __ATOMIC_RELAXED); }
     if ((v = strstr(cmd, "dc_pay_flash="))) { int n = atoi(v + 13); __atomic_store_n(&epd_dc_pay_flash, n < 0 ? 0 : n > 48 ? 48 : n, __ATOMIC_RELAXED); }
+    if ((v = strstr(cmd, "dc_leak="))) { int n = atoi(v + 8); __atomic_store_n(&epd_dc_leak, n < 0 ? 0 : n > 3600 ? 3600 : n, __ATOMIC_RELAXED); }
+    if ((v = strstr(cmd, "dc_pay_idle="))) { int n = atoi(v + 12); __atomic_store_n(&epd_dc_pay_idle, n < 0 ? 0 : n > 16 ? 16 : n, __ATOMIC_RELAXED); }
+    if ((v = strstr(cmd, "dc_pay_white="))) { int n = atoi(v + 13); __atomic_store_n(&epd_dc_pay_white, n < 0 ? 0 : n > 1 ? 1 : n, __ATOMIC_RELAXED); }
     if ((v = strstr(cmd, "dc_pay_melt="))) { int n = atoi(v + 12); __atomic_store_n(&epd_dc_pay_melt, n < 0 ? 0 : n > 16 ? 16 : n, __ATOMIC_RELAXED); }
     if ((v = strstr(cmd, "melt_rail="))) { int n = atoi(v + 10); __atomic_store_n(&epd_melt_rail, n < 0 ? 0 : n > 8 ? 8 : n, __ATOMIC_RELAXED); }
     if ((v = strstr(cmd, "run_end="))) {    /* melt | gc16 (the policy's flash | partial are its own) */
@@ -177,6 +180,18 @@ static int ref_env(const char *var)
     if (!strcmp(var, "GLASSINE_DC_PAY_MELT")) {
         n = v ? atoi(v) : 4;
         return n < 0 ? 0 : n > 16 ? 16 : n;
+    }
+    if (!strcmp(var, "GLASSINE_DC_LEAK")) {
+        n = v ? atoi(v) : 0;
+        return n < 0 ? 0 : n > 3600 ? 3600 : n;
+    }
+    if (!strcmp(var, "GLASSINE_DC_PAY_IDLE")) {
+        n = v ? atoi(v) : 0;
+        return n < 0 ? 0 : n > 16 ? 16 : n;
+    }
+    if (!strcmp(var, "GLASSINE_DC_PAY_WHITE")) {
+        n = v ? atoi(v) : 1;
+        return n < 0 ? 0 : n > 1 ? 1 : n;
     }
     if (!strcmp(var, "GLASSINE_MELT_RAIL")) {
         n = v ? atoi(v) : 0;

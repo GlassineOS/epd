@@ -129,6 +129,17 @@
  * flash; the run end is then always a flash of the stale pixels.
  * The white-ward debt of the white frames is not paid there
  * (docs/knobs.md). Live
+ * dc_pay_white=0|1 melt run end (default 1): black-ward debts are paid too, with
+ * white frames before frame 0 of a cell that starts from white
+ * (dc_pay_melt's cap and ladder); 0 = white-ward debts only. Live
+ * dc_pay_idle=N idle payback (0..16, default 0 = off): while the panel is idle
+ * and the link up, 64 rows a visit every 250 ms: a pixel resting at
+ * its rail with a debt that rail pays (black: white-ward, white:
+ * black-ward) of >= min(3, N) gets min(debt, N) frames into its own
+ * rail, invisible; never a grey. Live
+ * dc_leak=N the DC record leaks (0..3600 s half-life, default 0 = off): rows are
+ * scaled by 2^(-dt/N) when looked at (a payback pass, the idle tick),
+ * truncated toward 0. Live
  * dc_pay_melt=N DC payback cap (0..16, default 4, 0 = off: the frames of a build
  * without it) of the melt run end: extra black frames where a pixel
  * is at black (a grey melted up from black, a dark grey after the

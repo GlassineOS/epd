@@ -181,6 +181,11 @@ typedef struct {
     uint64_t pay_other;                     /* pixels with a surplus in that rect that the GC16 did not take (idle there, or busy in another run) */
     void *paytab[2][64];                    /* [full][temp]: the DC payback's GC16 variants (claim_start) */
     void *paymelt[2][64][EPD_LUT_CUTS];     /* [full][temp][melt_rail]: the same over the melt run end's table (EPD_MELT) */
+    void *payidle;                          /* the idle payback's table (epd_idle_pay) */
+    uint64_t pay_idle_px;                   /* pixels the idle payback visited (stats) */
+    int idle_row;                           /* the idle payback's next row (round robin) */
+    int leak_row;                           /* the leak tick's next row (round robin) */
+    int64_t leak_ms[EPD_H];                  /* per row: when its DC record was last decayed (0: not yet seen; dc_leak) */
     void *mtab[2][64];                      /* [full][temp]: matched cuts' tables (claim) */
     /* the panel model (epd_set_model): per pixel where it really is, in drive
      * frames from black (0) to white (op_r = the uncut A2's net drive) */
@@ -767,5 +772,24 @@ int epd_pend_frames_est(const epd_engine *e, int mode, int full);
 /* the DC record: largest |net| frames of any pixel, and how many pixels are
  * beyond `limit` */
 void epd_dc_stats(const epd_engine *e, int limit, int *max_abs, long *over);
+
+/* Idle payback (dc_pay_idle): while the engine is idle, the pixels of rows y0..y1-1 that rest at their rail (level ==
+ * target, 0 or 30) and whose record is a debt this rail pays (white rail: black-ward, black rail: white-ward) of at
+ * least 3 frames get min(debt, cap) frames into their own rail, invisible. Starts payback runs (not an update: no
+ * pending, no claim); never a grey, never a pixel busy in a run. 0 when the engine is not idle. Returns the pixels
+ * moved into a run */
+long epd_idle_pay(epd_engine *e, int y0, int y1, int cap);
+/* ... the next `rows` rows, round robin (the drive thread's idle tick) */
+long epd_idle_pay_tick(epd_engine *e, int rows, int cap);
+
+/* The DC record's leakage (dc_leak = the half-life in seconds, 0 = off: the record is the integer count of frames, as
+ * before): rows y0..y1-1 are decayed to the elapsed time since they were last seen, |dc| * 2^(-dt / half-life) truncated
+ * toward 0; a row is first stamped, then decayed at most every half-life / 16. Lazy: the engine calls it on the rect of a payback
+ * pass; the drive thread's idle tick (epd_dc_leak_tick) walks the rows. epd_leak_now_ms (set non-zero by a test)
+ * replaces the clock */
+extern int64_t epd_leak_now_ms;
+uint32_t epd_leak_factor(int64_t dt_ms, int half_life_s);     /* the Q16 factor of dt */
+void epd_dc_leak_rows(epd_engine *e, int y0, int y1);
+void epd_dc_leak_tick(epd_engine *e, int rows);
 
 #endif

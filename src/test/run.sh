@@ -131,6 +131,12 @@ for m in arrays packed check; do
     GLASSINE_CLAIM_STATE=$m $B/epd-meltrail-test "$WBF" hash > "$V/mhash.log" 2>&1 || { cat "$V/mhash.log"; echo "epd-meltrail hash ($m): FAIL"; false; }
 done
 echo "epd-meltrail: $(grep -c '^ok' "$V/mrail.log") checks ok (arrays, packed, check state); knobs off = the frames of run_end=melt before them ($(grep -o '[0-9a-f]\{16\}' "$V/mhash.log" | head -1))"
+# the DC record's leak (dc_leak) and the idle payback (dc_pay_idle): exact numbers, invisible, the three claim states
+c -I.. -o $B/epd-dcleak-test ../epd-engine.c epd-dcleak-test.c -lpthread
+for m in arrays packed check; do
+    GLASSINE_CLAIM_STATE=$m $B/epd-dcleak-test "$WBF" > "$V/dcleak.log" 2>&1 || { grep FAIL "$V/dcleak.log"; echo "epd-dcleak ($m): FAIL"; false; }
+done
+echo "epd-dcleak: $(grep -c '^ok' "$V/dcleak.log") checks ok (arrays, packed, check state)"
 # the fold (submit): overlapping not started updates collapse into one; drained, the panel = the content plane
 c -I.. -o $B/epd-fold-test ../epd-engine.c epd-fold-test.c
 for pb in - payback; do

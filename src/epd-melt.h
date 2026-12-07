@@ -132,6 +132,14 @@ static inline int epd_melt_pay_cell(int nw, int old, int na, int rn, int diag, i
     return rn > 0 && nw == 0 && old == 0 && diag;
 }
 
+/* The black-ward debt's payback (dc_pay_white): extra WHITE frames where the pixel sits at white. Every melt cell that
+ * starts from white can pay it, before frame 0: the light and dark greys from white (white frames, then the black melt
+ * or the A2 to black), white on white (rn), the A2 swing from white to black (rn). Returns 1 if the cell can */
+static inline int epd_melt_payw_cell(int nw, int old, int rn, int diag)
+{
+    return old == 30 && epd_melt_cell(nw, old, rn, diag);
+}
+
 /* The payback class a surplus pays with the cap dc_pay_melt (the engine's ladder, epd-engine.c pay_pass): the
  * largest of 1, 2, 4, ... and the cap itself that is within min(surplus, cap); 0 for no surplus */
 static inline int epd_melt_pay_class(int surplus, int cap)

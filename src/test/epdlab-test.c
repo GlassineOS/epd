@@ -905,6 +905,7 @@ static long rail_engine_run(const uint8_t *wbf, size_t wn, int kind, int rn, int
             m_cont[i] = cls == RC_BLACK ? 0 : cls == RC_WHITE || cls == RC_IDLE ? 255 : (uint8_t)melt_gray(melt_lvl[cls]);
         }
     epd_dc_pay_melt = cap;
+    epd_dc_pay_white = 0;       /* (the arms model the black frames of the payback only) */
     long diff = 0;
     int f = 0, ed[2] = { 0, 0 };
     epd_submit(&E, r, EPD_MODE_A2LEN(EPD_MELT, rn), 2);

@@ -17,6 +17,7 @@
 #include <string.h>
 
 extern int epd_dc_pay_melt __attribute__((weak));
+extern int epd_dc_pay_white __attribute__((weak));
 
 /* the hashes of the frames of the two scenarios on the engine of run_end=melt before melt_rail / dc_pay_melt (#68) */
 static const unsigned long long FROZEN_NODC = 0x868969a88dde1b6aull, FROZEN_DC = 0x4473b176eecb8d72ull;
@@ -122,7 +123,7 @@ static unsigned long long scenario(int dcpos, int second)
 
 /*RAIL-BEGIN*/
 /* one run: history, a dc pattern (or none), the melt of the box with rn rail frames, cap payback; checks */
-static void run(const char *name, int rn, int full, int cap, int (*dcf)(int, int))
+static void run(const char *name, int rn, int full, int cap, int wp, int (*dcf)(int, int))
 {
     epd_engine *e = mk();
     epd_rect a = { BX, BY, BW, BH };
@@ -137,6 +138,7 @@ static void run(const char *name, int rn, int full, int cap, int (*dcf)(int, int
         tg[y * BW + x] = ink(BX + x, BY + y, 0) ? 0 : (uint8_t)bgl[area(BX + x)];
     }
     if (&epd_dc_pay_melt) epd_dc_pay_melt = cap;
+    if (&epd_dc_pay_white) epd_dc_pay_white = wp;
     epd_submit(e, a, EPD_MODE_A2LEN(EPD_MELT, rn), full);
     int frames = drain(e, NULL);
     int ng, na, nm;
@@ -147,7 +149,7 @@ static void run(const char *name, int rn, int full, int cap, int (*dcf)(int, int
     if (!full)      /* (a partial update's tables have no diagonal) */
         for (int k = 0; k < ng; k++) for (int l = 0; l < 32; l++) g[k * 1024 + l * 33] = 0;
     uint8_t *tab = epd_melt_table_r(g, ng, a2, na, rn, full != 0, &nm);
-    int wrong = 0, dcbad = 0, drove = 0, jmax = 0, paidpx = 0, white_driven = 0, white_idle = 0;
+    int wrong = 0, dcbad = 0, drove = 0, jmax = 0, paidpx = 0, white_driven = 0, white_idle = 0, wpaid = 0;
     for (int y = 0; y < BH; y++) for (int x = 0; x < BW; x++) {
         size_t i = (size_t)(BY + y) * EPD_W + BX + x;
         const int o = y * BW + x, idx = tg[o] << 5 | lv0[o];
@@ -157,17 +159,23 @@ static void run(const char *name, int rn, int full, int cap, int (*dcf)(int, int
         /* (the surplus is the record after the cell's own drive: a black pixel melted up by 5 white frames owes 5) */
         if (driven && cap > 0 && dc0[o] + net > 0 && epd_melt_cell(tg[o], lv0[o], rn, full != 0) &&
             epd_melt_pay_cell(tg[o], lv0[o], na, rn, full != 0, &ins)) k = epd_melt_pay_class(dc0[o] + net, cap);
+        int kw = 0;     /* (a black-ward debt: white frames, where the cell starts from white) */
+        if (driven && cap > 0 && wp && dc0[o] + net < 0 && epd_melt_cell(tg[o], lv0[o], rn, full != 0) &&
+            epd_melt_payw_cell(tg[o], lv0[o], rn, full != 0)) kw = epd_melt_pay_class(-(dc0[o] + net), cap);
         if (k) { paidpx++; if (k > jmax) jmax = k; }
+        if (kw) { wpaid++; if (kw > jmax) jmax = kw; }
         wrong += epd_px_level(e, i) != (driven ? tg[o] : lv0[o]);
-        if (epd_px_dc(e, i) - dc0[o] != net - k && dcbad < 8 && getenv("DBG")) printf("  px %d,%d lv0 %d tg %d st %d dc0 %d dc1 %d net %d k %d\n", x, y, lv0[o], tg[o], st0[o], dc0[o], epd_px_dc(e, i), net, k);
-        dcbad += epd_px_dc(e, i) - dc0[o] != net - k;
+        if (epd_px_dc(e, i) - dc0[o] != net - k + kw && dcbad < 8 && getenv("DBG")) printf("  px %d,%d lv0 %d tg %d st %d dc0 %d dc1 %d net %d k %d\n", x, y, lv0[o], tg[o], st0[o], dc0[o], epd_px_dc(e, i), net, k);
+        dcbad += epd_px_dc(e, i) - dc0[o] != net - k + kw;
         drove += driven;
         if (tg[o] == 30 && lv0[o] == 30) { if (driven) white_driven++; else white_idle++; }
     }
     char b[160];
-    snprintf(b, sizeof b, "%s (melt_rail %d, %s, cap %d)", name, rn, full == 2 ? "flash" : full ? "full" : "partial", cap);
+    snprintf(b, sizeof b, "%s (melt_rail %d, %s, cap %d%s)", name, rn, full == 2 ? "flash" : full ? "full" : "partial", cap, wp ? ", white" : "");
     CHECK(!wrong, "%s: every driven pixel ends on its content, the others stay (%d wrong)", b, wrong);
-    CHECK(!dcbad, "%s: the DC record moved by each cell's net drive less what it paid (%d off, %d pixels paid, class max %d)", b, dcbad, paidpx, jmax);
+    CHECK(!dcbad, "%s: the DC record moved by each cell's net drive less what it paid (%d off, %d pixels paid black frames, %d white, class max %d)", b, dcbad, paidpx, wpaid, jmax);
+    if (wp && dcf == dc_pos && cap > 0 && full) CHECK(wpaid > 0, "%s: black-ward debts are paid with white frames (%d pixels)", b, wpaid);
+    if (!wp) CHECK(!wpaid, "%s: dc_pay_white 0 pays no white frames", b);
     CHECK(frames == nm + jmax, "%s: the run is the table's %d frames and the largest payback class %d (%d)", b, nm, jmax, frames);
     printf("     %s: %d pixels driven, white-on-white driven %d idle %d\n", b, drove, white_driven, white_idle);
     if (rn && full == 2) CHECK(white_driven > 0 && white_idle > 0, "%s: the stale white pixels are driven, the untouched ones are not", b);
@@ -183,6 +191,7 @@ int main(int argc, char **argv)
     wbfdata = malloc(wbfn); if (fread(wbfdata, 1, wbfn, f) != (size_t)wbfn) return 2; fclose(f);
     if (argc > 2 && !strcmp(argv[2], "hash")) {
         if (&epd_dc_pay_melt) epd_dc_pay_melt = 0;
+        if (&epd_dc_pay_white) epd_dc_pay_white = 0;
         unsigned long long a = scenario(0, 0), b = scenario(1, 1);
         printf("melt-hash %016llx %016llx\n", a, b);
         /* (with dc_pay_melt 0; the default 4 pays the surplus the melt itself leaves on the pixels it melts up from black) */
@@ -226,17 +235,26 @@ int main(int argc, char **argv)
         ok &= epd_melt_pay_cell(0, 0, na, 4, 1, &ins) && ins == 0;
         ok &= !epd_melt_pay_cell(0, 0, na, 0, 1, &ins) && !epd_melt_pay_cell(0, 0, na, 4, 0, &ins);
         ok &= !epd_melt_pay_cell(30, 30, na, 4, 1, &ins) && !epd_melt_pay_cell(30, 0, na, 4, 1, &ins) && !epd_melt_pay_cell(0, 30, na, 4, 1, &ins);
-        CHECK(ok, "the cells that can pay: a grey from black, a dark grey from white (after the A2), black on black; not light from white, white, the swings");
+        ok &= epd_melt_payw_cell(26, 30, 0, 1) && epd_melt_payw_cell(22, 30, 4, 1) && epd_melt_payw_cell(30, 30, 4, 1) && epd_melt_payw_cell(0, 30, 4, 1);
+        ok &= !epd_melt_payw_cell(30, 30, 0, 1) && !epd_melt_payw_cell(26, 0, 4, 1) && !epd_melt_payw_cell(0, 0, 4, 1) && !epd_melt_payw_cell(0, 30, 0, 1);
+        CHECK(ok, "the cells that pay black-ward surplus: a grey from black, a dark grey from white (after the A2), black on black; white-ward debt pays with white frames from white only (greys, white on white, the swing)");
     }
     free(g); free(a2); free(t68); free(t0); epd_free(e); free(e);
 
-    run("no payback", 0, 2, 0, dc_pos);
-    run("no payback", 4, 2, 0, dc_pos);
-    run("small record", 4, 2, 4, dc_neg);
-    run("payback", 4, 2, 4, dc_pos);
-    run("payback", 2, 2, 16, dc_pos);
-    run("payback", 8, 1, 3, dc_pos);
-    run("partial", 4, 0, 4, dc_pos);
+    run("no payback", 0, 2, 0, 1, dc_pos);
+    run("no payback", 4, 2, 0, 1, dc_pos);
+    run("small record", 4, 2, 4, 0, dc_neg);
+    run("payback", 4, 2, 4, 0, dc_pos);
+    run("payback", 2, 2, 16, 0, dc_pos);
+    run("payback", 8, 1, 3, 0, dc_pos);
+    run("partial", 4, 0, 4, 0, dc_pos);
+    run("both ways", 4, 2, 4, 1, dc_pos);
+    run("both ways", 0, 2, 4, 1, dc_pos);
+    run("both ways", 2, 2, 16, 1, dc_pos);
+    run("both ways", 8, 1, 3, 1, dc_pos);
+    run("black-ward", 4, 2, 4, 1, dc_neg);
+    run("black-ward", 0, 2, 4, 1, dc_neg);
+    run("partial", 4, 0, 4, 1, dc_pos);
     /* the owed flash (an A2 step still running over part of the box when the melt flash goes) is a melt again */
     {
         e = mk();
