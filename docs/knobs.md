@@ -337,5 +337,25 @@ idle tick (32 rows a wake). The scale truncates, so a record of a few frames fal
 below 1 (the film saturates and relaxes; an integer record is only an estimate of the charge). The record stays
 `int16`; `dc_wide` is the stagger's own saturation and is not changed. The stagger's GPU lanes keep their own copy of a
 pixel while it is loaded (it is written back, evicted, with the record it had): those pixels are not decayed during the
-load and are at the next visit after it. Eye/measurement guidance: set `dc_leak` only with the DC statistics
-(`epd_dc_stats`) in view; the half-life of real film is not measured here.
+load and are at the next visit after it. 
+**Measured on the panel** (blind reveal tests `dcleak` and `dcdrain`, the user, 2026-12-07; these are the numbers the
+three knobs are designed against):
+
+| rail frames driven into a pixel | seen after 5 s | after 2 min | after 15 min |
+|---|---|---|---|
+| 1024 white-ward | visible residue (the reveal grey DARKER) in 4 of 4 cells | not visible | not visible |
+| 256 white-ward | not visible | | |
+| 64 white-ward | not visible | | |
+| 256 black-ward | visible (reveal LIGHTER) in 2 of 3 cells | | |
+
+- The residue of a one-sided drive decays to invisible in under 2 minutes: the record is not a permanent charge. So
+  `dc_leak` is a real decay with a time constant of tens of seconds; the unit is the half-life in seconds, and the
+  documented starting value is **`dc_leak=20`** (default 0 only to keep the record bit for bit as before).
+- The black-ward side is at least as sensitive as the white-ward: payback in both directions is needed (`dc_pay_white`,
+  the melt's, and `dc_pay_rest`'s, are two-way).
+- Neutral frames (a scan with the rails off, or a burst) do not drain a white-ward 256 or 1024 record at 2 min: nothing
+  is left to drain by then, and no effect was measurable. So no neutral-frame payback is built: the payback frames are
+  frames into the pixel's own rail, where they show nothing.
+- Because the residue is gone within 2 minutes, `dc_pay_idle` is useful only in the seconds after motion (its
+  window: the link's linger after the last activity), not minutes later; do not raise the visit rate to chase a debt that
+  has already relaxed.
