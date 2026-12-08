@@ -22,11 +22,11 @@ Mainline kernel only (the userspace engine). The epdlab refuses on the stock ker
 | `glassine-epdlab start SUITE [SEED] [dry]` | prints the expected duration, hands over, waits, prints the log. `dry`: rails off, nothing changes on the panel (a pipeline check) |
 | `glassine-epdlab status` | the log: frames, late frames, link drops |
 | `glassine-epdlab judge [t0\|t10\|mid\|light] [LABEL...]` | the labels that look different from the white around them (greyer or lighter; the `melt` suite asks for visible dither texture or a clearly different tone instead). No label: none. Recorded per time; the last call per time wins |
-| `glassine-epdlab judge tLEVEL cN [tLEVEL cN ...]` | `meltmatch` only: per target row the candidate number (under the cells) closest to the bar above it; `c0` = none of them. A row not named is not judged, the last pick of a row wins |
-| `glassine-epdlab key` | the plan (which cell is which) and the score per condition and per judgment time (`meltmatch`: the candidates' sequences and the picks as a `melt_seq=` line) |
+| `glassine-epdlab judge tLEVEL cN [tLEVEL cN ...]` | `meltmatch` and `meltmatch2` only: per target row the candidate number (under the cells) closest to the bar above it; `c0` = none of them. A row not named is not judged, the last pick of a row wins |
+| `glassine-epdlab key` | the plan (which cell is which) and the score per condition and per judgment time (`meltmatch`, `meltmatch2`: the candidates' sequences and the picks as a `melt_seq=` line) |
 | `glassine-epdlab end` | rails on (`dry=off`) and a full refresh |
 
-Suites: `melt`, `melttest`, `melthist`, `melthisttest`, `meltshake`, `meltshaketest`, `meltmatch`, `meltmatchtest` (below), `dc`, `dctest` (below), `dcleak`, `dcleaktest`, `dcdrainoff`, `dcdrainburst`, `dcdrainscan` (and their `...test`) (below), `static`, `arrival`, `grey`, `grey2`, `topup`, `heal`
+Suites: `melt`, `melttest`, `melthist`, `melthisttest`, `meltshake`, `meltshaketest`, `meltmatch`, `meltmatchtest`, `meltmatch2`, `meltmatch2test` (below), `dc`, `dctest` (below), `dcleak`, `dcleaktest`, `dcdrainoff`, `dcdrainburst`, `dcdrainscan` (and their `...test`) (below), `static`, `arrival`, `grey`, `grey2`, `topup`, `heal`
 (the header comment of `src/glassine-epdlab.c` describes the older ones).
 `src/glassine-epdlab-photo.py` measures a run from a photo against the GC16 grey
 strip under the grid.
@@ -635,6 +635,66 @@ glassine-epdlab key
 glassine-epdlab end
 ```
 
+## Suite `meltmatch2`: round 2 of the sequence match
+
+Round 1 (`meltmatch`, blind, 23 C, from the motion history of the suite; picks per target) showed that the model behind its
+candidates was off from black. The picks, and `melt_seq` as it was run live after them:
+
+| target | rail | round 1 pick |
+|---|---|---|
+| 26, 24 | white | `BBWBW` (both) |
+| 22, 20 | black | none matched; every candidate, `WWWW` (model 25) included, was darker than the GC16's bar |
+| 18 | black | `WWW` (the closest, not perfect) |
+| 14 | black | none; `WW` was close |
+| 10 | black | `WW` |
+
+`meltmatch2` has the same layout, flow, judge and key as `meltmatch` (read that section first: the bar from the GC16 on top, the
+candidate cells under it, shuffled blind by the seed, `judge tLEVEL cN`, `key` prints a `melt_seq=` line that merges with the live
+one), with these differences:
+
+- nine rows, top of the view first: **26, 24** (from white), **22, 20, 18, 16, 14, 12, 10** (from black). To fit nine rows the cells are
+  112 px square (8 px apart) and the bar is 48 px high; `meltmatch` has the same cells now, with its seven rows spread out.
+- the candidates are listed by hand around the picks, eight in every row, the one that runs today first (`key` marks it `(live)`: the `melt_seq` entry of round 1, else today's count; the cell
+  of the row that is live today is a cell like the others, its position is shuffled). Every sequence is at most 7 frames, well
+  within `melt_seq`'s 12 (`EPD_MELT_SEQMAX`) and the suite's 8 (`MM_MAXLEN`); the engine's limit needed no raising.
+- the model that proposes them is re-fitted: from black the curve is no longer the photo curve of `src/epd-melt.h` (the engine's
+  counts are untouched) but a curve fitted to the picks, `mm_cur_black2` in `src/glassine-epdlab.c`:
+
+| white frames from black | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 10 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| photo curve (round 1's model) | 0 | 12 | 17 | 21 | 25 | 26.5 | 28 | 28.5 | 29 | |
+| re-fitted, level reached | 0 | 5 | 11.5 | 17.5 | 19.5 | 21.5 | 23 | 24.5 | 26 | 28 |
+
+Fit: `WW` landed about 10 (it matched 10, was close to 14) so 11.5; `WWW` was the closest to 18 so 17.5; `WWWW` was darker than both
+the 20 and the 22 bars so below 20 (19.5); one white frame from black reaches less than 10 (5). The points from 5 frames on are a
+guess (about 2 levels a frame, flattening) that the 22 / 20 rows test. A pull frame still takes back half a frame, an idle frame
+changes nothing; the curve from white is the photo's (`BBWBW` stayed the pick). It only proposes: the eye decides.
+
+| target | rail | candidates (re-fitted model level in brackets) |
+|---|---|---|
+| 26 | white | `BBWBW` (26, live), `BB` (26), `BBW` (28), `BBWBWW` (28), `BBWB` (23.8), `BBWBWB` (21.5), `BBBW` (23.8), `BBB` (21.5) |
+| 24 | white | `BBWBW` (26, live), `BB` (26), `BBWB` (23.8), `BBWBWB` (21.5), `BBB` (21.5), `BBBW` (23.8), `BBWBWW` (28), `BBWBBW` (21.5) |
+| 22 | black | `WWWW` (19.5, live), `WWWWW` (21.5), `WWWWWW` (23), `WWWWWWW` (24.5), `WWWWBW` (20.5), `WWWWWB` (20.5), `WWWW0W` (21.5), `WBWWWWW` (22.2) |
+| 20 | black | the same eight as 22 |
+| 18 | black | `WWW` (17.5, live), `WW` (11.5), `WWWB` (14.5), `W0WW` (17.5), `WBWWW` (18.5), `WWWBW` (18.5), `WWWWB` (18.5), `WWWW` (19.5) |
+| 16 | black | `WW` (11.5, live), `WBWW` (14.5), `WWBW` (14.5), `WWWB` (14.5), `WWW` (17.5), `W0WW` (17.5), `WWWBW` (18.5), `WBWWW` (18.5) |
+| 14 | black | `WW` (11.5, live), `WWBW` (14.5), `WBWW` (14.5), `WWWB` (14.5), `WW0W` (17.5), `WWW` (17.5), `W0W` (11.5), `WBW` (8.2) |
+| 12 | black | `W` (5, today's count), `WW` (11.5), `W0W` (11.5), `WWWBB` (11.5), `WBWW` (14.5), `WWBW` (14.5), `WWWB` (14.5), `WBW` (8.2) |
+| 10 | black | `WW` (11.5, live), `W` (5), `WBW` (8.2), `WWB` (8.2), `W0W` (11.5), `WBWW` (14.5), `WWBW` (14.5), `WWW` (17.5) |
+
+Several candidates share a model level (the model does not know where a pull or a pause stands); the eye does.
+
+```sh
+glassine-epdlab start meltmatch2test 1 dry     # the pipeline check, rails off
+glassine-epdlab start meltmatch2 7             # ~4-5 s of drive
+glassine-epdlab judge t22 c3 t18 c5 t16 c2 ... # per target the candidate closest to its bar, c0 = none
+glassine-epdlab key                            # prints the melt_seq= line of the picks
+glassine-epdlab end
+```
+
+`epdlab-test` runs every candidate cell of both suites as the engine's `EPD_MELT` update with `melt_seq` set to its sequence, and
+every bar as its `EPD_GC16` update (54 + 81 runs), frame for frame.
+
 ## Suite `dcleak`: how much DC residue does one-way drive leave, and how fast does it leak?
 
 The daemon keeps a per-pixel DC record (+1 a white frame, -1 a black frame; `dc_wide`: 16 bits or +-127) and
@@ -761,6 +821,7 @@ glassine-epdlab start meltdark 7                    # the dark-band suite: ~11.7
 glassine-epdlab start meltdark2 7                   # the dark-band suite, GC16 from a rail: ~11.7 s of drive (judge: rank, dark bands, tones)
 glassine-epdlab start meltrail 7                    # the run end with and without rail frames: ~4 s of drive (judge t0 only: ghosts, flash, one system)
 glassine-epdlab start meltmatch 7                   # the sequences against the GC16's bar: ~4-5 s of drive (judge tLEVEL cN per target row, see the section)
+glassine-epdlab start meltmatch2 7                  # round 2 of it, nine rows: ~4-5 s of drive (the same judge and key)
 glassine-epdlab start dcleak 7                      # DC residue against drive and wait: ~15.4 min, mostly idle (judge mid / light: rank the patches)
 
 # 4. T0: look at once, judge. Write down the labels that look greyer OR lighter than white
