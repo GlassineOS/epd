@@ -21,7 +21,8 @@ static const double epd_cur_from_black[][2] = { { 0, 0 }, { 1, 12 }, { 2, 17 }, 
 /* DBK: a grey level up to this one is "dark" (see docs/epdlab.md, "DBK as the run end") */
 #define EPD_MELT_DARK_MAX 22
 
-static inline double epd_own_level(int rail, int n)
+/* the level after n frames (a fraction too: linear between the points) */
+static inline double epd_own_levelf(int rail, double n)
 {
     const double (*c)[2] = rail ? epd_cur_from_white : epd_cur_from_black;
     if (n <= 0) return c[0][1];
@@ -30,6 +31,7 @@ static inline double epd_own_level(int rail, int n)
         if (n <= c[i][0]) return c[i - 1][1] + (c[i][1] - c[i - 1][1]) * (n - c[i - 1][0]) / (c[i][0] - c[i - 1][0]);
     return c[EPD_NCUR - 1][1];
 }
+static inline double epd_own_level(int rail, int n) { return epd_own_levelf(rail, (double)n); }
 
 static inline double epd_melt_abs(double v) { return v < 0 ? -v : v; }
 
@@ -40,6 +42,93 @@ static inline int epd_own_n(int rail, int level)
     for (int n = 1; n <= EPD_MELT_NMAX; n++)
         if (epd_melt_abs(epd_own_level(rail, n) - level) < epd_melt_abs(epd_own_level(rail, best) - level) - 1e-9) best = n;
     return best;
+}
+
+/* The melt's frame sequences. By default a grey target's melt is the own curve's count of one-way frames (from
+ * black n white frames, from white n black frames). melt_seq overrides it with an explicit short sequence of
+ * phases per target level and rail: W (a white frame), B (a black frame), 0 (an idle frame), at most
+ * EPD_MELT_SEQMAX frames. GC16 reaches its greys with mixed push / pull / pause sequences, not counts; a
+ * sequence lands between the counts. The rail is the pixel's own rail when the run end starts ("b" black, "w"
+ * white, index 0 / 1 here); a dark target (<= EPD_MELT_DARK_MAX) from white first goes to black with the panel's
+ * A2 and then takes the "b" sequence, so a dark level has only "b"; a light level has both.
+ * Text: "22b:WWBW,18b:W0WW,26w:BB" (see epd_melt_seq_parse); an entry with an empty sequence ("22b:") is the
+ * default again, the empty text clears every override. */
+#define EPD_MELT_SEQMAX 12
+typedef struct {
+    uint8_t set[2][16];                         /* [rail][level / 2]: 1 = overridden */
+    uint8_t n[2][16];                           /* its frames */
+    uint8_t ph[2][16][EPD_MELT_SEQMAX];         /* its phases: 0 idle, 1 black, 2 white (the waveform's codes) */
+} epd_melt_cfg;
+
+/* level lv (even 2..28), rail (0 black, 1 white): the sequence the table uses, into ph (EPD_MELT_SEQMAX frames
+ * at most); returns its frames. cfg NULL: the defaults. A dark level has no white-rail sequence (0 frames) */
+static inline int epd_melt_seq_of(const epd_melt_cfg *cfg, int rail, int lv, uint8_t *ph)
+{
+    const int x = lv >> 1;
+    if (cfg && x > 0 && x < 16 && cfg->set[rail][x]) {
+        memcpy(ph, cfg->ph[rail][x], cfg->n[rail][x]);
+        return cfg->n[rail][x];
+    }
+    if (rail && lv <= EPD_MELT_DARK_MAX) return 0;
+    const int n = epd_own_n(rail, lv);
+    memset(ph, rail ? 1 : 2, (size_t)n);
+    return n;
+}
+
+/* The text of melt_seq: entries "LEVEL" + "b" or "w" + ":" + the phases, separated by commas, up to the first
+ * whitespace. LEVEL: even 2..28; the phases W, B, 0 (also w, b), 1..EPD_MELT_SEQMAX of them, or none (that entry is
+ * the default). "w" only for a light level (24 and up). All or nothing: a bad text leaves *cfg alone, err (if
+ * given) says where. Returns the entries that override (0 for the empty text), or -1 */
+static inline int epd_melt_seq_parse(const char *text, epd_melt_cfg *cfg, char *err, size_t en)
+{
+    epd_melt_cfg c;
+    memset(&c, 0, sizeof c);
+    const char *p = text ? text : "";
+    int n = 0;
+#define EPD_MS_BAD(...) do { if (err && en) snprintf(err, en, __VA_ARGS__); return -1; } while (0)
+    while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') {
+        char *e;
+        long lv = strtol(p, &e, 10);
+        if (e == p) EPD_MS_BAD("at \"%.12s\": a level (even, 2..28) first", p);
+        if (lv < 2 || lv > 28 || (lv & 1)) EPD_MS_BAD("level %ld: even, 2..28", lv);
+        const int rail = *e == 'w' ? 1 : *e == 'b' ? 0 : -1;
+        if (rail < 0) EPD_MS_BAD("level %ld: b (from black) or w (from white) after it", lv);
+        if (rail && lv <= EPD_MELT_DARK_MAX) EPD_MS_BAD("level %ld is dark (<= %d): it takes b only (from white it goes to black first)", lv, EPD_MELT_DARK_MAX);
+        if (e[1] != ':') EPD_MS_BAD("level %ld%c: a colon and the frames (W, B, 0)", lv, *e);
+        p = e + 2;
+        int k = 0;
+        uint8_t ph[EPD_MELT_SEQMAX];
+        for (; *p && *p != ',' && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r'; p++, k++) {
+            if (k >= EPD_MELT_SEQMAX) EPD_MS_BAD("level %ld%c: at most %d frames", lv, rail ? 'w' : 'b', EPD_MELT_SEQMAX);
+            if (*p == 'W' || *p == 'w') ph[k] = 2;
+            else if (*p == 'B' || *p == 'b') ph[k] = 1;
+            else if (*p == '0') ph[k] = 0;
+            else EPD_MS_BAD("level %ld%c: '%c' is no frame (W, B, 0)", lv, rail ? 'w' : 'b', *p);
+        }
+        const int x = (int)lv >> 1;
+        if (k) { c.set[rail][x] = 1; c.n[rail][x] = (uint8_t)k; memcpy(c.ph[rail][x], ph, (size_t)k); }
+        else c.set[rail][x] = 0;
+        if (*p == ',') { p++; if (!*p || *p == ' ') EPD_MS_BAD("a comma at the end"); }
+    }
+#undef EPD_MS_BAD
+    for (int r = 0; r < 2; r++) for (int x = 0; x < 16; x++) n += c.set[r][x];
+    if (cfg) *cfg = c;
+    return n;
+}
+
+/* the text of a cfg (for the key and the logs): the same syntax, "" for none; returns the length */
+static inline int epd_melt_seq_text(const epd_melt_cfg *cfg, char *out, size_t on)
+{
+    size_t o = 0;
+    if (on) out[0] = 0;
+    for (int x = 1; x < 15; x++)
+        for (int rail = 0; rail < 2; rail++) {
+            if (!cfg->set[rail][x]) continue;
+            o += (size_t)snprintf(out + o, on > o ? on - o : 0, "%s%d%c:", o ? "," : "", x * 2, rail ? 'w' : 'b');
+            for (int i = 0; i < cfg->n[rail][x]; i++)
+                if (o + 1 < on) { out[o++] = cfg->ph[rail][x][i] == 2 ? 'W' : cfg->ph[rail][x][i] == 1 ? 'B' : '0'; out[o] = 0; }
+        }
+    return (int)o;
 }
 
 /* The DBK table: the frames of a GC16 table (gc, ng frames of 1024 phases, [frame][new * 32 + old])
@@ -57,15 +146,18 @@ static inline int epd_own_n(int rail, int level)
  * the panel's own uncut A2 transition (a2 frames), a full swing without the GC16's flash. Cells from a
  * grey level keep the GC16's.
  *
+ * cfg (epd_melt_table_c; NULL = the counts above, bit for bit) replaces the count of a level and rail by an explicit
+ * sequence (epd_melt_cfg). A dark target from white is the A2 and then the black rail's sequence.
+ *
  * Returns the frames (malloc'd, at least ng) in *nout, NULL if out of memory. */
-static inline uint8_t *epd_melt_table_r(const uint8_t *gc, int ng, const uint8_t *a2, int na, int rn, int diag, int *nout)
+static inline uint8_t *epd_melt_table_c(const uint8_t *gc, int ng, const uint8_t *a2, int na, int rn, int diag, const epd_melt_cfg *cfg, int *nout)
 {
     int nf = ng;
+    uint8_t sb[EPD_MELT_SEQMAX], sw[EPD_MELT_SEQMAX];
     if (rn < 0) rn = 0;
     if (rn > EPD_MELT_NMAX) rn = EPD_MELT_NMAX;
     for (int lv = 2; lv <= 28; lv += 2) {
-        int w = (lv <= EPD_MELT_DARK_MAX ? na : 0) + (lv <= EPD_MELT_DARK_MAX ? epd_own_n(0, lv) : epd_own_n(1, lv));
-        int b = epd_own_n(0, lv);
+        const int b = epd_melt_seq_of(cfg, 0, lv, sb), w = (lv <= EPD_MELT_DARK_MAX ? na + b : epd_melt_seq_of(cfg, 1, lv, sw));
         if (w > nf) nf = w;
         if (b > nf) nf = b;
     }
@@ -78,12 +170,19 @@ static inline uint8_t *epd_melt_table_r(const uint8_t *gc, int ng, const uint8_t
             const int old = rail ? 30 : 0, idx = lv << 5 | old;
             for (int k = 0; k < nf; k++) t[(size_t)k * 1024 + idx] = 0;
             int k = 0;
-            if (!rail) { for (int i = epd_own_n(0, lv); i > 0; i--) t[(size_t)k++ * 1024 + idx] = 2; continue; }
+            if (!rail) {
+                const int n = epd_melt_seq_of(cfg, 0, lv, sb);
+                for (int i = 0; i < n; i++) t[(size_t)k++ * 1024 + idx] = sb[i];
+                continue;
+            }
             if (lv <= EPD_MELT_DARK_MAX) {
+                const int n = epd_melt_seq_of(cfg, 0, lv, sb);
                 for (int i = 0; i < na; i++) t[(size_t)k++ * 1024 + idx] = a2[(size_t)i * 1024 + (0 << 5 | 30)] & 3;
-                for (int i = epd_own_n(0, lv); i > 0; i--) t[(size_t)k++ * 1024 + idx] = 2;
-            } else
-                for (int i = epd_own_n(1, lv); i > 0; i--) t[(size_t)k++ * 1024 + idx] = 1;
+                for (int i = 0; i < n; i++) t[(size_t)k++ * 1024 + idx] = sb[i];
+            } else {
+                const int n = epd_melt_seq_of(cfg, 1, lv, sw);
+                for (int i = 0; i < n; i++) t[(size_t)k++ * 1024 + idx] = sw[i];
+            }
         }
     if (rn)
         for (int nw = 0; nw <= 30; nw += 30)
@@ -96,6 +195,11 @@ static inline uint8_t *epd_melt_table_r(const uint8_t *gc, int ng, const uint8_t
             }
     *nout = nf;
     return t;
+}
+
+static inline uint8_t *epd_melt_table_r(const uint8_t *gc, int ng, const uint8_t *a2, int na, int rn, int diag, int *nout)
+{
+    return epd_melt_table_c(gc, ng, a2, na, rn, diag, NULL, nout);
 }
 
 static inline uint8_t *epd_melt_table(const uint8_t *gc, int ng, const uint8_t *a2, int na, int *nout)

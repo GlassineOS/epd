@@ -192,18 +192,22 @@ int main(int argc, char **argv)
     /* 1c. the melt run end's payback (dc_pay_melt) and rail frames (melt_rail): a text-like pattern on the rails (the A2 to
      * it), a white-ward surplus, then the melt of the greys with 0 / 4 rail frames: the payback runs (extra black frames
      * before the white ones) must draw the same on the GPU */
-    for (int pass = 0; pass < 2; pass++) {
+    /* passes 2 and 3: the same with melt_seq (explicit sequences instead of the own-curve counts, mixed W / B / 0 and long
+     * ones, the dark levels from white after the A2); pass 3 changes it again while the run's pixels are all idle */
+    for (int pass = 0; pass < 4; pass++) {
         epd_rect all = { 0, 0, EPD_W, EPD_H }, a = { 100, 100, 1600, 1200 };
+        epd_melt_seq_set(pass == 2 ? "22b:WWBW,18b:W0WW,14b:WBW,10b:W0W0WW0,26w:B0B,24w:BBBW,28w:B" : pass == 3 ? "22b:WWWWWW,20b:W,26w:BBB,26b:WW" : "", NULL, 0);
         memset(grey, 255, sizeof grey);
         epd_submit(&E, all, EPD_GC16, 1); drain("melt payback: white");
         for (int y = 100; y < 1300; y++) for (int x = 100; x < 1700; x++) grey[(size_t)y * EPD_W + x] = ((x / 5 + y / 7) & 1) ? 0 : 255;
         epd_submit(&E, a, EPD_A2, 0); drain("melt payback: rails");
         for (int y = 0; y < EPD_H; y++) for (int x = 0; x < EPD_W; x++) epd_px_put(&E, (size_t)y * EPD_W + x, EPD_F_DC, 0, 0, 0, 0, (x * 3 + y) % 23 - 3, 0);
-        for (int y = 100; y < 1300; y++) for (int x = 100; x < 1700; x++) grey[(size_t)y * EPD_W + x] = ((x / 5 + y / 7) % 3) ? 180 + (x & 15) : 0;
-        epd_submit(&E, a, EPD_MODE_A2LEN(EPD_MELT, pass * 4), 2);
+        for (int y = 100; y < 1300; y++) for (int x = 100; x < 1700; x++) grey[(size_t)y * EPD_W + x] = ((x / 5 + y / 7) % 3) ? (pass >= 2 ? 16 * (1 + (x / 9 + y / 11) % 14) + 8 : 180 + (x & 15)) : 0;
+        epd_submit(&E, a, EPD_MODE_A2LEN(EPD_MELT, pass & 1 ? 4 : 0), 2);
         state(all);
         drain("melt payback");
     }
+    epd_melt_seq_set("", NULL, 0);
 
     /* 1d. the idle payback (dc_pay_idle): rail pixels with a debt their rail pays get frames into their own rail through the
      * runs epd_idle_pay starts; the leak (dc_leak) acts on the record before it. The GPU draws the runs as they are */

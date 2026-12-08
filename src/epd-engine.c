@@ -179,6 +179,32 @@ static const epd_knob eng_knobs[] = { EPD_KNOBS_ENGINE(EPD_KNOB_ROW) };
 #define KNOB_DEF(var) (eng_knobs[KN_##var].def)  /* (a knob set back to -1 after epd_init: its default) */
 static int pk_w_malloc;                         /* GLASSINE_CLAIM_STATE_W=malloc (pk_wfd) */
 
+/* ---- melt_seq: the process's melt sequences, taken by each engine in epd_schedule */
+static pthread_mutex_t melt_seq_mu = PTHREAD_MUTEX_INITIALIZER;
+static epd_melt_cfg melt_seq_cfg;
+static unsigned melt_seq_gen;
+
+int epd_melt_seq_set(const char *text, char *err, size_t errn)
+{
+    epd_melt_cfg c;
+    int n = epd_melt_seq_parse(text, &c, err, errn);
+    if (n < 0) return -1;
+    pthread_mutex_lock(&melt_seq_mu);
+    if (memcmp(&c, &melt_seq_cfg, sizeof c)) { melt_seq_cfg = c; melt_seq_gen++; }
+    pthread_mutex_unlock(&melt_seq_mu);
+    __atomic_store_n(&epd_melt_seq_n, n, __ATOMIC_RELAXED);
+    return n;
+}
+
+int epd_melt_seq_get(char *out, size_t n)
+{
+    epd_melt_cfg c;
+    pthread_mutex_lock(&melt_seq_mu);
+    c = melt_seq_cfg;
+    pthread_mutex_unlock(&melt_seq_mu);
+    return epd_melt_seq_text(&c, out, n);
+}
+
 /* ---- : the state's allocation, D/W/T --------------- */
 unsigned long epd_claim_state_diffs, epd_claim_state_checked;
 
@@ -610,6 +636,13 @@ static void knobs_env(void)
         __atomic_store_n(&epd_dmabuf_partial, 0, __ATOMIC_RELAXED);
     v = getenv("GLASSINE_CLAIM_STATE_W");
     pk_w_malloc = v && !strcmp(v, "malloc");
+    static int seq_env;                         /* GLASSINE_MELT_SEQ: once, unless a control line set it already */
+    if (!seq_env && (v = getenv("GLASSINE_MELT_SEQ"))) {
+        char err[160];
+        if (!__atomic_load_n(&epd_melt_seq_n, __ATOMIC_RELAXED) && epd_melt_seq_set(v, err, sizeof err) < 0)
+            fprintf(stderr, "epd-engine: GLASSINE_MELT_SEQ: %s\n", err);
+    }
+    seq_env = 1;
 }
 
 int epd_init(epd_engine *e, const uint8_t *wbf, size_t n, int celsius)
@@ -618,6 +651,9 @@ int epd_init(epd_engine *e, const uint8_t *wbf, size_t n, int celsius)
     memset(e, 0, sizeof *e);
     if (epd_wbf_load(&e->wbf, wbf, n)) return -1;
     e->celsius = celsius;
+    pthread_mutex_lock(&melt_seq_mu);
+    e->melt_cfg = melt_seq_cfg; e->melt_gen = melt_seq_gen;
+    pthread_mutex_unlock(&melt_seq_mu);
     e->next_id = 1;
     e->matched_from = 2;
     e->cst = claim_state_of();
@@ -630,7 +666,50 @@ int epd_init(epd_engine *e, const uint8_t *wbf, size_t n, int celsius)
 
 static void matched_free(epd_engine *e);
 static void pay_free(epd_engine *e);
+static void pay_free_one(void *m);
 static void job_free(epd_engine *e);
+
+/* melt tables replaced by a new melt_seq: kept while a run may draw from them, freed once none is left */
+static void melt_old_free(epd_engine *e)
+{
+    for (int i = 0; i < e->nmelt_old; i++) {
+        if (e->melt_old[i].pay) pay_free_one(e->melt_old[i].p); else free(e->melt_old[i].p);
+    }
+    e->nmelt_old = 0;
+}
+
+static void melt_retire(epd_engine *e, void *p, int pay)
+{
+    if (!p) return;
+    if (!e->nrun) { if (pay) pay_free_one(p); else free(p); return; }
+    if (e->nmelt_old == e->cmelt_old) {
+        int c = e->cmelt_old ? 2 * e->cmelt_old : 16;
+        void *q = realloc(e->melt_old, (size_t)c * sizeof *e->melt_old);
+        if (!q) return;                         /* (out of memory: the table leaks rather than be freed under a run) */
+        e->melt_old = q; e->cmelt_old = c;
+    }
+    e->melt_old[e->nmelt_old].p = p; e->melt_old[e->nmelt_old++].pay = pay;
+}
+
+/* a new melt_seq (epd_melt_seq_set): the melt's tables and their payback variants are built again from it. Only
+ * where no claim job is out (its plan holds table pointers); the old ones stay until no run draws from them */
+static void melt_sync(epd_engine *e)
+{
+    if (__atomic_load_n(&melt_seq_gen, __ATOMIC_RELAXED) != e->melt_gen && !epd_job_out(e)) {
+        pthread_mutex_lock(&melt_seq_mu);
+        e->melt_cfg = melt_seq_cfg; e->melt_gen = melt_seq_gen;
+        pthread_mutex_unlock(&melt_seq_mu);
+        for (int f = 0; f < 2; f++)
+            for (int t = 0; t < 64; t++)
+                for (int n = 0; n < EPD_LUT_CUTS; n++) {
+                    melt_retire(e, e->lutcache[f][EPD_MELT][t][n], 0);
+                    e->lutcache[f][EPD_MELT][t][n] = NULL; e->lutframes[f][EPD_MELT][t][n] = 0;
+                    melt_retire(e, e->paymelt[f][t][n], 1);
+                    e->paymelt[f][t][n] = NULL;
+                }
+    }
+    if (!e->nrun && e->nmelt_old) melt_old_free(e);
+}
 
 void epd_free(epd_engine *e)
 {
@@ -639,6 +718,8 @@ void epd_free(epd_engine *e)
             for (int t = 0; t < 64; t++)
                 for (int c = 0; c < EPD_LUT_CUTS; c++) free(e->lutcache[f][m][t][c]);
     for (int k = 0; k < 9; k++) free(e->heallut[k]);
+    melt_old_free(e);
+    free(e->melt_old);
     matched_free(e);
     pay_free(e);
     job_free(e);
@@ -1053,7 +1134,7 @@ static const uint8_t *lut(epd_engine *e, int full, int mode, int a2len, int *nfr
             int ng, na, n;
             const uint8_t *g = lut(e, full, EPD_GC16, 0, &ng), *a = lut(e, full, EPD_A2, 0, &na);
             if (!g || !a) return NULL;
-            uint8_t *f = epd_melt_table_r(g, ng, a, na, rn, full, &n);
+            uint8_t *f = epd_melt_table_c(g, ng, a, na, rn, full, &e->melt_cfg, &n);
             if (!f) return NULL;
             e->lutcache[full][mode][t][rn] = f;
             e->lutframes[full][mode][t][rn] = n;
@@ -3697,8 +3778,9 @@ static const uint8_t *pay_lut(epd_engine *e, paytab *m, int full, int ci, int J)
     return m->tab[ci][J];
 }
 
-static void pay_free_one(paytab *m)
+static void pay_free_one(void *vm)
 {
+    paytab *m = vm;
     for (int k = 0; m && k < PAY_NC; k++)
         for (int j = 0; j <= PAY_KMAX; j++) free(m->tab[k][j]);
     free(m);
@@ -4596,6 +4678,7 @@ static int splittable(const epd_engine *e, const epd_pend *p)
 int epd_schedule(epd_engine *e)
 {
     EPD_WIN(e->pk);     /* (phase 3, the claims: in the window only, I8) */
+    melt_sync(e);
     if (epd_job_out(e) && !job_due(e)) return e->nrun;  /* (nothing starts while a job is out) */
     int no = 0;                                 /* fit: the owed boxes, oldest first, as partial GC16 (the queue full: they wait) */
     while (no < e->nowed && e->npend < EPD_MAX_PENDING) {

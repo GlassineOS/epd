@@ -22,10 +22,11 @@ Mainline kernel only (the userspace engine). The epdlab refuses on the stock ker
 | `glassine-epdlab start SUITE [SEED] [dry]` | prints the expected duration, hands over, waits, prints the log. `dry`: rails off, nothing changes on the panel (a pipeline check) |
 | `glassine-epdlab status` | the log: frames, late frames, link drops |
 | `glassine-epdlab judge [t0\|t10\|mid\|light] [LABEL...]` | the labels that look different from the white around them (greyer or lighter; the `melt` suite asks for visible dither texture or a clearly different tone instead). No label: none. Recorded per time; the last call per time wins |
-| `glassine-epdlab key` | the plan (which cell is which) and the score per condition and per judgment time |
+| `glassine-epdlab judge tLEVEL cN [tLEVEL cN ...]` | `meltmatch` only: per target row the candidate number (under the cells) closest to the bar above it; `c0` = none of them. A row not named is not judged, the last pick of a row wins |
+| `glassine-epdlab key` | the plan (which cell is which) and the score per condition and per judgment time (`meltmatch`: the candidates' sequences and the picks as a `melt_seq=` line) |
 | `glassine-epdlab end` | rails on (`dry=off`) and a full refresh |
 
-Suites: `melt`, `melttest`, `melthist`, `melthisttest`, `meltshake`, `meltshaketest`, `dc`, `dctest` (below), `dcleak`, `dcleaktest`, `dcdrainoff`, `dcdrainburst`, `dcdrainscan` (and their `...test`) (below), `static`, `arrival`, `grey`, `grey2`, `topup`, `heal`
+Suites: `melt`, `melttest`, `melthist`, `melthisttest`, `meltshake`, `meltshaketest`, `meltmatch`, `meltmatchtest` (below), `dc`, `dctest` (below), `dcleak`, `dcleaktest`, `dcdrainoff`, `dcdrainburst`, `dcdrainscan` (and their `...test`) (below), `static`, `arrival`, `grey`, `grey2`, `topup`, `heal`
 (the header comment of `src/glassine-epdlab.c` describes the older ones).
 `src/glassine-epdlab-photo.py` measures a run from a photo against the GC16 grey
 strip under the grid.
@@ -548,6 +549,92 @@ glassine-epdlab key
 glassine-epdlab end
 ```
 
+## Suite `meltmatch`: which frame sequence lands a grey like the GC16 does?
+
+The melt run end (`run_end=melt`, "DBK as the run end") rounds the own curve's frame count to a whole frame, and the counts land
+dark: from black 1 / 2 / 3 white frames reach about 12 / 17 / 21, the targets 14 / 18 / 22. In daily use ("images come out a little
+too dark after the melt; during motion and after a GC16 they look lighter") the melt is darker than the GC16 it replaced. The GC16
+reaches its levels with mixed sequences (push, pull, pause), not with counts. The engine takes explicit sequences
+(`melt_seq`, `docs/knobs.md`, "Frame sequences instead of counts"); this suite shows candidates side by side with the GC16's own
+result, so the eye names the sequence to use. No photos.
+
+The picture is seven blocks down the panel, one per target level: **26, 24** (light: varied from white), **22, 20, 18, 14, 10**
+(dark: varied from black). A block is a **bar** (the whole width, 48 px) painted by the waveform's GC16 and, directly under it, a row of
+**candidate cells** (144 x 144 px, 8 px apart, 4 to 8 of them), each melted by a sequence of its own. The level is written at the left of
+the block; a number 1..N stands under every cell. The bar and the cells show the same dithered picture of the level, brought to its
+rails the way a motion run does (`meltrail`'s preamble without the text): 12 isolated white pulses on every pixel (the hammer's shape),
+16 A2 steps that shift the dither 3 px each and end on the unshifted pattern (every pixel on its rail), 24 idle frames (~0.3 s). Then,
+at the same frame for the whole panel, the arm:
+
+- the bar: the waveform's GC16 from the pixel's rail to the level (what `run_end=gc16` paints);
+- a cell of a dark row: a pixel on black takes the candidate's sequence; a pixel on white first goes to black with the panel's uncut A2
+  (the DBK step stays) and then takes the same sequence;
+- a cell of a light row: a pixel on white takes the candidate's sequence (black frames); a pixel on black keeps today's count of white
+  frames, so only the white-start pixels, the majority of a light level, differ between the cells.
+
+The cells are the engine's own cells: `epdlab-test` runs every candidate as the engine's `EPD_MELT` update with `melt_seq` set to its
+sequence and every bar as its `EPD_GC16` update, over the same pixels, and the frames are equal word for word. The whole drive is ~330
+frames (4 s) on the test waveform, a little more with the real GC16, plus the calibration.
+
+**The candidates.** They are proposed with a simple model of the own curves (`src/epd-melt.h`); it only proposes, the eye decides.
+The model has one latent position `u` along the rail's own curve, in frames from the rail: a push frame (W from black, B from white)
+adds 1, a pull frame (the other colour) takes back 0.5 of one frame, an idle frame changes nothing, `u >= 0`, and the level is the
+curve at `u`. A pure count of n frames is then the curve itself. Per target:
+
+1. the pure counts n - 1, n and n + 1, where n is today's count (`epd_own_n`); one that leaves the pixel where it is is left out
+   (the curve from white is flat for the first frame, so one black frame does nothing);
+2. mixed sequences (a push first, at most 8 frames, at most 2 pulls, at most 1 idle, no two pulls in a row) whose model level is within
+   3.5 of the target, nearest first, one for each shape (its counts and where the first pull or idle stands: early, middle, late), at
+   most 3 on each side of the target and at most 1 with an idle.
+
+A mixed sequence is the same position `u` as a pure one and can land between the counts; where the pull or the pause stands is what
+the model does not know, so the same counts appear with the pull early, in the middle and late. In the notation of the key (W white, B
+black, 0 idle):
+
+| target | rail | candidates (model level in brackets) |
+|---|---|---|
+| 26 | white | BB (26, today's), BBB (21.5), B0B (26), BBW (28), BBBW (23.8), BBWB (23.8), BBWBW (26) |
+| 24 | white | BB (26, today's), BBB (21.5), BBBW (23.8), BBWB (23.8), B0BBW (23.8), BBWBW (26) |
+| 22 | black | WW (17), WWW (21, today's), WWWW (25), W0WW (21), WBWWW (23), WWWBW (23), WWWWB (23), WBWBWW (21) |
+| 20 | black | WW (17), WWW (21, today's), WWWW (25), W0WW (21), WBWW (19), WWWB (19), WBWBWW (21), WWWBWB (21) |
+| 18 | black | W (12), WW (17, today's), WWW (21), W0W (17), WBWW (19), WWWB (19), WBWBW (17), WBWBWW (21) |
+| 14 | black | W (12, today's), WW (17), WBW (14.5), W0BW (14.5), WBWB (12), WBWBW (17) |
+| 10 | black | W (12, today's), WW (17), WBWB (12), W0BWB (12) |
+
+Level 10 is below what one white frame reaches (12):
+the model has few ways down, so the row has only four cells.
+
+**Blind.** The order of the candidates in a row is shuffled by the seed (a different seed, another order); the numbers under the
+cells say nothing about the sequence, and the key decodes them after the judgment. The bar is always on top.
+
+**Judging.** One look at the drive's end (the second look is skipped). Per row, look at the bar and name the candidate whose grey is
+closest to it, in the same call or several (the last pick of a row wins; a row not named is not judged; `c0` says no candidate
+matched):
+
+```sh
+glassine-epdlab judge t22 c3 t18 c5 t14 c2 t26 c1 t24 c4 t20 c1 t10 c0
+glassine-epdlab key
+```
+
+Level 10 is written `t10` here, like the other levels: this suite has no judgment times. `key` lists every row's candidates in the
+order they stand in on the panel (`c1`, `c2`, ... with the sequence, the model level and which one is today's count), the picks, and the
+picks as the line for the daemon:
+
+```
+melt_seq=26w:BBBW,22b:WWWBW,18b:WBWW,14b:WBW
+```
+
+Write that line to the daemon's control FIFO (or `@melt_seq=...` in eink.conf, or `GLASSINE_MELT_SEQ`) to try it live; the sequences take
+effect at the next run end.
+
+```sh
+glassine-epdlab start meltmatchtest 1 dry      # the pipeline check, rails off
+glassine-epdlab start meltmatch 7              # ~4-5 s of drive
+glassine-epdlab judge t22 c3 t18 c5 ...        # per target the candidate closest to its bar
+glassine-epdlab key
+glassine-epdlab end
+```
+
 ## Suite `dcleak`: how much DC residue does one-way drive leave, and how fast does it leak?
 
 The daemon keeps a per-pixel DC record (+1 a white frame, -1 a black frame; `dc_wide`: 16 bits or +-127) and
@@ -673,6 +760,7 @@ glassine-epdlab start meltstrength 7                # the melt strength suite: ~
 glassine-epdlab start meltdark 7                    # the dark-band suite: ~11.7 s of drive (judge: rank, dark bands)
 glassine-epdlab start meltdark2 7                   # the dark-band suite, GC16 from a rail: ~11.7 s of drive (judge: rank, dark bands, tones)
 glassine-epdlab start meltrail 7                    # the run end with and without rail frames: ~4 s of drive (judge t0 only: ghosts, flash, one system)
+glassine-epdlab start meltmatch 7                   # the sequences against the GC16's bar: ~4-5 s of drive (judge tLEVEL cN per target row, see the section)
 glassine-epdlab start dcleak 7                      # DC residue against drive and wait: ~15.4 min, mostly idle (judge mid / light: rank the patches)
 
 # 4. T0: look at once, judge. Write down the labels that look greyer OR lighter than white

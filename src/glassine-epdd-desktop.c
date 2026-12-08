@@ -129,6 +129,16 @@
  * flash; the run end is then always a flash of the stale pixels.
  * The white-ward debt of the white frames is not paid there
  * (docs/knobs.md). Live
+ * melt_seq=LIST the melt run end's frames per grey level and rail as explicit short
+ * sequences instead of the own-curve counts: LIST = LEVELb:SEQ,
+ * LEVELw:SEQ,... (LEVEL even 2..28; b = from black, w = from white,
+ * a dark level 22 and below has b only: from white it goes to black
+ * with the A2 first; SEQ = up to 12 frames of W (white), B (black),
+ * 0 (idle)), e.g. melt_seq=22b:WWBW,18b:W0WW,26w:BB. Each line
+ * replaces the whole set; an entry with no frames ("22b:") and the
+ * empty "melt_seq=" give the counts again; a bad line is refused
+ * whole (stderr says why). From the next run end (a melt in flight
+ * finishes on its table). GLASSINE_MELT_SEQ is the first value
  * dc_pay_white=0|1 melt run end (default 1): black-ward debts are paid too, with
  * white frames before frame 0 of a cell that starts from white
  * (dc_pay_melt's cap and ladder); 0 = white-ward debts only. Live
