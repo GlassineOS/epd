@@ -21,6 +21,7 @@
  * (the reference's frames with k black frames inserted, zero frames after) and the final levels
  * are checked, and the record must reach 0 within the ladder's rounds. */
 #include "epd-engine.h"
+#include "epd-test-pin.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -402,6 +403,7 @@ static int wflash_run(int full, int runcap, int flashcap, int *kmax)
 
 int main(int c, char **v)
 {
+    epd_test_pin_old();      /* (the frozen hashes and the counts are of the engine before the shipped melt defaults) */
     if (c < 2) return 2;
     FILE *f = fopen(v[1], "rb"); fseek(f, 0, 2); wbfn = ftell(f); rewind(f);
     wbfdata = malloc(wbfn); if (fread(wbfdata, 1, wbfn, f) != (size_t)wbfn) return 2; fclose(f);

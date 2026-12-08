@@ -61,7 +61,7 @@ static void epd_ctl_fn(const epd_knob *k, const char *v, void *ctx)
         if (!strncmp(v, "global", 6)) EPD_KS(epd_stream_qos, -1);
         else if (!strncmp(v, "off", 3)) EPD_KS(epd_stream_qos, -2);
         else if (!strncmp(v, "cpu:", 4)) EPD_KS(epd_stream_qos, atoi(v + 4));
-    } else if (k->p == &epd_melt_seq_n) {       /* LEVELb:SEQ,LEVELw:SEQ,... (W B 0), "" = the own-curve counts (epd-melt.h) */
+    } else if (k->p == &epd_melt_seq_n) {       /* LEVELb:SEQ,LEVELw:SEQ,... (W B 0), "" = the shipped table, counts = the own-curve counts (epd-melt.h) */
         char err[160];
         if (epd_melt_seq_set(v, err, sizeof err) < 0)
             fprintf(stderr, "glassine-epdd-desktop: melt_seq: %s (unchanged)\n", err);

@@ -53,6 +53,7 @@ int main(int argc, char **argv)
     FILE *f = fopen(argv[1], "rb"); fseek(f, 0, 2); wbfn = ftell(f); rewind(f);
     wbfdata = malloc(wbfn); if (fread(wbfdata, 1, wbfn, f) != (size_t)wbfn) return 2; fclose(f);
 
+    epd_dc_leak = 0; epd_dc_pay_idle = 0;      /* (the shipped defaults are 20 / 4: the page's own drive must not leak; each part sets its own) */
     /* leak: off = no change; half-life 10 s */
     {
         epd_engine *e = mk();

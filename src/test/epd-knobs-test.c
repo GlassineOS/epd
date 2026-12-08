@@ -178,23 +178,23 @@ static int ref_env(const char *var)
         return n < 0 ? 0 : n > 48 ? 48 : n;
     }
     if (!strcmp(var, "GLASSINE_DC_PAY_MELT")) {
-        n = v ? atoi(v) : 4;
+        n = v ? atoi(v) : 0;      /* (the shipped default: the melt pays nothing extra; was 4) */
         return n < 0 ? 0 : n > 16 ? 16 : n;
     }
     if (!strcmp(var, "GLASSINE_DC_LEAK")) {
-        n = v ? atoi(v) : 0;
+        n = v ? atoi(v) : 20;     /* (shipped default; was 0) */
         return n < 0 ? 0 : n > 3600 ? 3600 : n;
     }
     if (!strcmp(var, "GLASSINE_DC_PAY_IDLE")) {
-        n = v ? atoi(v) : 0;
+        n = v ? atoi(v) : 4;      /* (shipped default; was 0) */
         return n < 0 ? 0 : n > 16 ? 16 : n;
     }
     if (!strcmp(var, "GLASSINE_DC_PAY_WHITE")) {
-        n = v ? atoi(v) : 1;
+        n = v ? atoi(v) : 0;      /* (shipped default; was 1) */
         return n < 0 ? 0 : n > 1 ? 1 : n;
     }
     if (!strcmp(var, "GLASSINE_MELT_RAIL")) {
-        n = v ? atoi(v) : 0;
+        n = v ? atoi(v) : 4;      /* (shipped default; was 0) */
         return n < 0 ? 0 : n > 8 ? 8 : n;
     }
     if (!strcmp(var, "GLASSINE_RUN_END")) return !(v && !strcmp(v, "gc16"));

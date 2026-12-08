@@ -11,6 +11,7 @@
  *   epd-meltrail-test WBF          (gen-test-wbf.py's synthetic waveform)
  *   epd-meltrail-test WBF hash     the hashes of the two scenarios, as the frozen engine gives them */
 #include "epd-engine.h"
+#include "epd-test-pin.h"
 #include "epd-melt.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -186,6 +187,7 @@ static void run(const char *name, int rn, int full, int cap, int wp, int (*dcf)(
 
 int main(int argc, char **argv)
 {
+    epd_test_pin_old();      /* (the frozen hashes and the counts are of the engine before the shipped melt defaults) */
     if (argc < 2) return 2;
     FILE *f = fopen(argv[1], "rb"); fseek(f, 0, 2); wbfn = ftell(f); rewind(f);
     wbfdata = malloc(wbfn); if (fread(wbfdata, 1, wbfn, f) != (size_t)wbfn) return 2; fclose(f);

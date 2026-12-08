@@ -14,6 +14,7 @@
  *    replaced tables are freed once no run is left.
  *   epd-meltseq-test WBF   (gen-test-wbf.py's synthetic waveform: A2 10 frames, GC16 28) */
 #include "epd-engine.h"
+#include "epd-test-pin.h"
 #include "epd-melt.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,8 +24,16 @@ extern int epd_dc_pay_melt __attribute__((weak));
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL " __VA_ARGS__); printf("\n"); } else { printf("ok   " __VA_ARGS__); printf("\n"); } } while (0)
 static uint8_t img[EPD_W * EPD_H];
+/* the tests below are of the sequences on top of the pure counts; the shipped table has its own checks at the end */
+static int set_c(const char *t, char *err, size_t en)
+{
+    char b[300];
+    snprintf(b, sizeof b, *t ? "counts,%s" : "counts", t);
+    return epd_melt_seq_set(b, err, en);
+}
 
 /* the table's hash over melt_rail 0..8 and both forms, frozen from the build before melt_seq (gen-test-wbf.py's waveform, 28 C) */
+static const unsigned long long FROZEN_SHIPPED = 0x9735be3fa7ad406dull;   /* (hash of the shipped table over melt_rail 0..8, both forms; frozen 2026-12-08) */
 static const unsigned long long FROZEN_TABLES = 0x800b35fc03c65fbdull;
 
 static unsigned long long fnv(unsigned long long h, const void *p, size_t n)
@@ -68,6 +77,7 @@ static int net_of_seq(const uint8_t *t, int nf, int idx) { int n = 0; for (int k
 
 int main(int argc, char **argv)
 {
+    epd_test_pin_old();      /* (the frozen hashes and the counts are of the engine before the shipped melt defaults) */
     if (argc < 2) return 2;
     FILE *f = fopen(argv[1], "rb"); fseek(f, 0, 2); wbfn = ftell(f); rewind(f);
     wbfdata = malloc(wbfn); if (fread(wbfdata, 1, wbfn, f) != (size_t)wbfn) return 2; fclose(f);
@@ -122,6 +132,36 @@ int main(int argc, char **argv)
     CHECK(h == FROZEN_TABLES, "no sequences: the tables of the build before melt_seq (hash %016llx)", h);
     CHECK(h2 == FROZEN_TABLES, "the own curve's counts spelled out as sequences: the same tables");
 
+    /* the shipped table (epd-melt.h EPD_MELT_SEQ_DEFAULT, 2026-12-08: the user's eye-match picks): its tables are frozen
+     * deliberately, and an engine with no melt_seq set (the empty text) holds exactly that cfg */
+    epd_melt_cfg shipped, held;
+    CHECK(epd_melt_seq_parse(EPD_MELT_SEQ_DEFAULT, &shipped, err, sizeof err) == 9 && shipped.n[1][13] == 6 && shipped.n[0][5] == 3, "the shipped text parses: nine entries");
+    unsigned long long h3 = 0xcbf29ce484222325ull;
+    for (int d = 0; d < 2; d++)
+        for (int rn = 0; rn <= 8; rn++) {
+            uint8_t *s = epd_melt_table_c(g, ng, a2, na, rn, d, &shipped, &nm);
+            h3 = fnv(fnv(h3, &nm, sizeof nm), s, (size_t)nm * 1024);
+            free(s);
+        }
+    CHECK(h3 == FROZEN_SHIPPED, "the shipped melt_seq's tables (hash %016llx)", h3);
+    {
+        epd_engine *e2;
+        epd_melt_seq_set("", NULL, 0);
+        e2 = mk();
+        held = e2->melt_cfg;
+        CHECK(!memcmp(&held, &shipped, sizeof held), "melt_seq= (nothing set): the engine holds the shipped table");
+        epd_free(e2); free(e2);
+        epd_melt_seq_set("22b:WW", NULL, 0);
+        e2 = mk();
+        CHECK(e2->melt_cfg.n[0][11] == 2 && e2->melt_cfg.n[0][9] == 4 && e2->melt_cfg.set[1][13], "an entry goes on the shipped table: the rest of it stays");
+        epd_free(e2); free(e2);
+        epd_melt_seq_set("counts", NULL, 0);
+        e2 = mk();
+        memset(&held, 0, sizeof held);
+        CHECK(!memcmp(&e2->melt_cfg, &held, sizeof held), "melt_seq=counts: the pure own-curve counts");
+        epd_free(e2); free(e2);
+    }
+
     epd_melt_seq_parse("22b:WWBW,26w:B0B,14b:W0W0WW0", &c, err, sizeof err);
     uint8_t *tab = epd_melt_table_c(g, ng, a2, na, 0, 1, &c, &nm), *def = epd_melt_table_r(g, ng, a2, na, 0, 1, &nm);
     int nmd;
@@ -154,10 +194,10 @@ int main(int argc, char **argv)
 
     /* --- the engine: a melt by the sequences, run by run --- */
     static const char *seqs = "22b:WWBW,18b:W0WW,14b:WBW,26w:B0B,26b:WWWWWW";
-    epd_melt_seq_set("", NULL, 0);
-    CHECK(epd_melt_seq_set(seqs, err, sizeof err) == 5 && epd_melt_seq_set("22b:WWBW,26w:B0B,14b:W0W0WW0", NULL, 0) == 3, "melt_seq set: the entries that override");
-    CHECK(epd_melt_seq_set("22w:BB", err, sizeof err) == -1 && epd_melt_seq_get(txt, sizeof txt) > 0 && !strcmp(txt, "14b:W0W0WW0,22b:WWBW,26w:B0B"), "a bad text changes nothing: %s", txt);
-    epd_melt_seq_set(seqs, err, sizeof err);
+    set_c("", NULL, 0);
+    CHECK(set_c(seqs, err, sizeof err) == 5 && set_c("22b:WWBW,26w:B0B,14b:W0W0WW0", NULL, 0) == 3, "melt_seq set: the entries that override");
+    CHECK(set_c("22w:BB", err, sizeof err) == -1 && epd_melt_seq_get(txt, sizeof txt) > 0 && !strcmp(txt, "14b:W0W0WW0,22b:WWBW,26w:B0B"), "a bad text changes nothing: %s", txt);
+    set_c(seqs, err, sizeof err);
 
     epd_rect all = { 0, 0, EPD_W, EPD_H }, a = { BX, BY, BW, BH };
     for (int pass = 0; pass < 2; pass++) {
@@ -170,7 +210,7 @@ int main(int argc, char **argv)
         static uint8_t lv0[BW * BH];
         for (int y = 0; y < BH; y++) for (int x = 0; x < BW; x++) { size_t i = (size_t)(BY + y) * EPD_W + BX + x; dc0[y * BW + x] = (int16_t)epd_px_dc(e, i); lv0[y * BW + x] = (uint8_t)epd_px_level(e, i); }
         set_greys(a);
-        if (pass) epd_melt_seq_set("", NULL, 0);         /* (pass 1: the defaults again, from the same process) */
+        if (pass) set_c("", NULL, 0);         /* (pass 1: the defaults again, from the same process) */
         epd_submit(e, a, EPD_MELT, 0);
         int frames = drain(e), wrong = 0, dcbad = 0;
         ng = epd_wbf_frames(&e->wbf, EPD_GC16, t, &g); na = epd_wbf_frames(&e->wbf, EPD_A2, t, &a2);
@@ -194,7 +234,7 @@ int main(int argc, char **argv)
     }
 
     /* a melt_seq set while a melt runs: the run keeps its table, the next melt takes the new one */
-    epd_melt_seq_set("22b:WWBW,18b:W0WW", NULL, 0);
+    set_c("22b:WWBW,18b:W0WW", NULL, 0);
     e = mk();
     memset(img, 255, sizeof img);
     epd_submit(e, all, EPD_GC16, 1); drain(e);
@@ -212,7 +252,7 @@ int main(int argc, char **argv)
     epd_submit(e, a, EPD_MELT, 0);
     for (int k = 0; k < 3; k++) step(e);
     CHECK(e->nrun > 0, "the first melt runs");
-    epd_melt_seq_set("22b:WWWW,18b:WWW,14b:W,26w:BBB,26b:W", NULL, 0);
+    set_c("22b:WWWW,18b:WWW,14b:W,26w:BBB,26b:W", NULL, 0);
     epd_submit(e, b2, EPD_MELT, 0);
     step(e);
     CHECK(e->nmelt_old > 0, "the table the run draws from is kept, not freed (%d replaced)", e->nmelt_old);
@@ -238,7 +278,7 @@ int main(int argc, char **argv)
     /* the same with the payback on (its tables are built over the melt's): both runs end on their greys */
     if (&epd_dc_pay_melt) epd_dc_pay_melt = 4;
     for (int flip = 0; flip < 2; flip++) {
-        epd_melt_seq_set(flip ? "22b:WWWW,14b:W" : "22b:WWBW,18b:W0WW", NULL, 0);
+        set_c(flip ? "22b:WWWW,14b:W" : "22b:WWBW,18b:W0WW", NULL, 0);
         e = mk();
         memset(img, 255, sizeof img);
         epd_submit(e, all, EPD_GC16, 1); drain(e);
@@ -248,7 +288,7 @@ int main(int argc, char **argv)
         set_greys(a); set_greys(b2);
         epd_submit(e, a, EPD_MELT, 0);
         for (int k = 0; k < 2; k++) step(e);
-        epd_melt_seq_set(flip ? "" : "22b:WW,14b:W0W", NULL, 0);
+        set_c(flip ? "" : "22b:WW,14b:W0W", NULL, 0);
         epd_submit(e, b2, EPD_MELT, 0);
         drain(e);
         int w1 = 0;
@@ -256,7 +296,7 @@ int main(int argc, char **argv)
         CHECK(!w1 && !e->nmelt_old, "payback on, melt_seq changed under a running melt (%s): both end on their greys (%d wrong), nothing left over (%d)", flip ? "to the defaults" : "to other sequences", w1, e->nmelt_old);
         epd_free(e); free(e);
     }
-    epd_melt_seq_set("", NULL, 0);
+    set_c("", NULL, 0);
     printf(fails ? "epd-meltseq: FAILED\n" : "epd-meltseq: ok\n");
     return fails != 0;
 }

@@ -519,12 +519,12 @@ int epd_dc_load(epd_engine *e, const char *path);
 typedef struct { int pay[3], all[3], same_pay[3], same_all[3]; } epd_pay_stat;
 int epd_pay_table(epd_engine *e, int full, epd_pay_stat *o);
 /* melt_seq (epd-melt.h epd_melt_cfg): the melt run end's frames per target level and rail as explicit sequences.
- * Parses text (up to the first whitespace; "" = the own-curve counts again) and, if it is good, keeps it for
+ * Parses text (up to the first whitespace; "" = the shipped default table again, "counts" = the pure own-curve counts) and, if it is good, keeps it for
  * every engine of the process: each takes it at its next epd_schedule with no claim job out (a run that started
  * keeps the table it started with, the next melt update has the new one). Returns the entries that override, or -1
  * with the reason in err and nothing changed. Any thread */
 int epd_melt_seq_set(const char *text, char *err, size_t errn);
-/* the sequences the process holds, as text (the key of a run; "" for none) */
+/* the sequences the process holds, as text (the key of a run; "" for the pure counts) */
 int epd_melt_seq_get(char *out, size_t n);
 /* the payback's counters (pay_*) and the stretch tables of a partial (run) and a full-panel GC16 */
 typedef struct { uint64_t px, frames, none_rail, none_grey, other; epd_pay_stat run, full; } epd_pay_stats;
