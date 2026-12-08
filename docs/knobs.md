@@ -104,8 +104,8 @@ run's frames from the same tables; the lanes carry no GC16).
 **The run end under `run_end=melt`.** The default run end is not a GC16 (see "Run end" below), so it has no
 black stretch of its own and `dc_pay_run` is not applied to it. The A2 to black and the melt frames count in
 the DC record like any drive (the record moves by each table cell's net drive). Its payback is `dc_pay_melt`
-(default 4, below, "Rail frames and payback in the melt"): extra black frames where a melted pixel already sits
-at black. With `run_end=gc16` the run end pays `dc_pay_run` as before.
+(default 0 since the shipped melt defaults, below, "Rail frames and payback in the melt"): extra black frames where
+a melted pixel already sits at black. With `run_end=gc16` the run end pays `dc_pay_run` as before.
 
 The record survives a reexec or a restart of the daemon within one boot: `/run/glassine-epdd-desktop.levels.dc`
 is saved and loaded beside the levels file (same writer, same reader, same lifetime). It does not survive
@@ -166,14 +166,14 @@ looks only at optical certainty.
   already held 16 bits; the planes were 8 bits, +-127). Arm clamps the cold word's record to the
   same limit, so a record saved in `levels.dc` (int16 a pixel, format unchanged: no version bump) survives a
   reexec at its full value. Without it a debt above 127 is forgotten. Next run.
-- `dc_pay_rest=N` (default 0 = off, `1..3`): in the maintenance visit (each row once in `M` cycles) a
+- `dc_pay_rest=N` (default 2, `0` = off, `1..3`): in the maintenance visit (each row once in `M` cycles) a
   pixel resting at its rail (frames to its rail 0, nothing owed, no arrival waiting) whose rail pays
   its debt is owed `N` frames into that rail, every visit, while the debt is at least 3 frames (below
   that it counts as small and is left). The cap is its own (`N`), not `hammer_top`. The frames count
   in the record like any drive and do not mark the pixel stale (it stays where it is). A resting white
   pixel with white-ward debt (or black with black-ward) is never touched. With `dc_wide` off the debt
   is the 8-bit record.
-- `dc_pay_sep=1` (default 0): payback frames owed have their own 2-bit counter and a rail bit,
+- `dc_pay_sep=0|1` (default 1): payback frames owed have their own 2-bit counter and a rail bit,
   not the hammer's counter. Before, an arrival replaced the owed frames (the counter then held the
   hammer or the payback, whichever was bigger: `max`). Now the arrival's hammer frames and the payback
   are kept apart: at the arrival's visit the hammer keeps what it owes and the payback becomes the rest of
@@ -200,8 +200,8 @@ cost the whole panel 50 % more GPU time a frame with every knob off. What each k
 - `dc_pay_sep`, `dc_pay_rest`: the payback counter PW (layer 10 and the spare planes of layers 6 and 7) is read by
   every word of the drive; `dc_pay_rest` also walks every word of the visit row (no early return).
 
-Eye test suggestion: `dc_wide=1 dc_pay_rest=2 dc_pay_sep=1 hammer_sat=4` with the daily
-`hammer_idle=8 hammer_top=2`.
+`dc_pay_rest=2`, `dc_pay_sep=1` and `hammer_sat=4` are the defaults; `dc_wide` stays 0 (see "Shipped melt
+defaults" below). The daily `hammer_idle=8 hammer_top=2` are defaults as well.
 
 ## Run end
 
@@ -255,16 +255,18 @@ melt_seq=22b:WWBW,18b:W0WW,14b:WBW,26w:B0B
 | `b` / `w` | the pixel's rail when the run end starts: `b` black (the sequence is white-ward from black), `w` white. A dark level (22 and below) has `b` only: from white it first goes to black with the panel's own uncut A2 (the DBK step stays) and then takes its `b` sequence. A light level (24 and up) has both |
 | `SEQ` | up to 12 frames of `W` (a white frame), `B` (a black frame) and `0` (an idle frame); `w`, `b` also read |
 
-What is not named keeps today's count, bit for bit (no `melt_seq`, or `melt_seq=` with nothing after it, is the table of
-the build before the knob; `src/test/epd-meltseq-test.c` freezes the hash). A line replaces the whole set (it does not
-merge with the line before); an entry with no frames (`22b:`) is the default for that level and rail. A bad line is
+What is not named keeps the shipped default (no `melt_seq`, or `melt_seq=` with nothing after it, is the shipped table,
+`EPD_MELT_SEQ_DEFAULT` in `src/epd-melt.h`, below). `melt_seq=counts` is the pure own-curve counts, the table of the
+build before the knob (`src/test/epd-meltseq-test.c` freezes the hash of the counts and of the shipped table). A line
+is put on the shipped table (it does not merge with the line before); an entry with no frames (`22b:`) is the shipped
+sequence for that level and rail. A bad line is
 refused whole and the sequences stay as they were (the daemon says why on stderr); the control name is searched like
 the others, the value ends at the first blank. The table is rebuilt at the next run end: a melt that is running keeps
 the table it started with, the next melt update has the new one, and the replaced tables are freed once no update is
 left running. Everything else follows from the table: the frames are drawn as they are (the GPU draws the run's table like
 any run), the DC record counts them, the payback of `dc_pay_melt` / `dc_pay_white` is unchanged and sees the cells as before
 (a pixel from black pays before the first frame, a dark grey from white after the A2). `stats` shows `melt_seq=N`, the
-number of levels that are overridden. The eye-matching suites `meltmatch`, `meltmatch2` and `meltmatch3` (`docs/epdlab.md`) propose sequences, and its
+number of levels the line overrides (0 with no line; the shipped table is not counted). The eye-matching suites `meltmatch`, `meltmatch2` and `meltmatch3` (`docs/epdlab.md`) propose sequences, and its
 `key` prints the picks as a `melt_seq=` line.
 
 ### Rail frames and payback in the melt (`melt_rail`, `dc_pay_melt`)
@@ -273,7 +275,7 @@ Eye test of the melt in daily use: "white areas still flashing to black with gho
 greys behave differently: two systems at once". The melt replaced only the cells of a grey target, so the black and
 white targets kept the GC16's cells, and a white page flashes through black in them. Two knobs, both live:
 
-`melt_rail=N` (`0..8`, default `0`; `GLASSINE_MELT_RAIL`). `0` is the melt as above, bit for bit. With `N > 0` the
+`melt_rail=N` (`0..8`, default `4`; `GLASSINE_MELT_RAIL`). `0` is the melt as above, bit for bit. With `N > 0` the
 run end replaces the cells of a black or white target too, wherever the pixel starts on a rail:
 
 - white target on white, black target on black: `N` frames into the pixel's own rail (white frames on white, black
@@ -289,7 +291,7 @@ last exact update gets its frames, the pixels of the area no step touched get no
 length bits (`EPD_MODE_A2LEN(EPD_MELT, N)`), so the table cache, the merge of equal updates and the owed flash of
 pixels still in flight all keep `N`: such a flash is again a melt, not a GC16.
 
-`dc_pay_melt=N` (`0..16`, default `4`; `GLASSINE_DC_PAY_MELT`). The melt's DC payback, with the rule of the GC16's
+`dc_pay_melt=N` (`0..16`, default `0`; `GLASSINE_DC_PAY_MELT`). The melt's DC payback, with the rule of the GC16's
 (above): a pixel pays the largest of 1, 2, 4, ... `N` within min(its surplus, `N`) as extra black frames, where it
 already sits at black, so nothing shows. The surplus is the DC record **after the cell's own drive** (the engine
 decides when the claim has added the cell's net frames): a black pixel melted up to a light grey with 5 white
@@ -305,10 +307,10 @@ frames owes those 5, whether or not it had a surplus before. Where the extra fra
 | white on white, the A2 swings | no | white drive on white cannot pay |
 | cells that are the GC16's (`melt_rail = 0`: black/white targets, a grey from a grey) | as the GC16 | in its black stretch, with the melt's cap |
 
-`dc_pay_melt=0` gives the frames of the melt before the knob, bit for bit (`epd-meltrail-test` hash; the update is
-also not longer). With the default `4` the frames differ from that build wherever a melt leaves a surplus, which
+`dc_pay_melt=0` (the default) gives the frames of the melt before the knob, bit for bit (`epd-meltrail-test` hash; the
+update is also not longer). With `4` the frames differ from that build wherever a melt leaves a surplus, which
 it does for every pixel melted up from black. The update is as many frames longer as the largest class used (at
-most 4 with the default). The cap does not apply to `dc_pay_run` and the others: they stay as they were.
+most 4 with `4`). The cap does not apply to `dc_pay_run` and the others: they stay as they were.
 
 **White-ward debt of the rail frames.** A white pixel that gets `N` white frames on white gains `+N` in the record at
 every run end, and it cannot pay it back there: only a pixel on the black rail can absorb black frames unseen,
@@ -330,7 +332,7 @@ melt's (`dc_pay_melt`) paid only a white-ward surplus: black frames where a pixe
 pixel that was driven toward black more than toward white) was never paid there. Three live knobs, all off or bit for
 bit as before where noted.
 
-**`dc_pay_white=0|1`** (default `1`; `GLASSINE_DC_PAY_WHITE`). The melt run end pays a black-ward debt too: a pixel
+**`dc_pay_white=0|1`** (default `0`; `GLASSINE_DC_PAY_WHITE`). The melt run end pays a black-ward debt too: a pixel
 whose cell starts from white gets `min(debt, dc_pay_melt)` (the same 1, 2, 4, ... ladder) extra WHITE frames before
 frame 0, where it sits at white and white frames show nothing. Cells that can: every melt cell with the old level 30
 (`epd_melt_payw_cell`): a light or dark grey from white, white on white (`melt_rail > 0`), the A2 swing from white to
@@ -346,7 +348,7 @@ resting at the white rail with black-ward debt gets frames into white, one at th
 black, `N` frames a visit while the debt is at least 3. It runs inside the stagger drive (a motion run), so it
 never runs while the panel is idle: that is what `dc_pay_idle` is for.
 
-**`dc_pay_idle=N`** (`0..16`, default `0` = off, nothing changes; `GLASSINE_DC_PAY_IDLE`). Idle payback. While the
+**`dc_pay_idle=N`** (`0..16`, default `4`, `0` = off, nothing changes; `GLASSINE_DC_PAY_IDLE`). Idle payback. While the
 panel is idle (no run, nothing pending or owed, the stagger's lines all parked, the link up) and has been quiet for
 0.4 s, the drive loop takes 64 rows a visit, a visit at most every 250 ms, round robin over the panel
 (`epd_idle_pay_tick`). In those rows a pixel that rests at its rail (level = target = black or white, not busy) and
@@ -359,7 +361,7 @@ engine to be idle again. Visits never wake the panel: they happen only while the
 last activity), so a long-idle device is paid in the lingers only. Costs: a frame of about 12 ms a visit on the
 visited rows' lines, nothing when no pixel has a debt.
 
-**`dc_leak=N`** (`0..3600` seconds, default `0` = off: the integer record as before, bit for bit;
+**`dc_leak=N`** (`0..3600` seconds, default `20`, `0` = off: the integer record as before, bit for bit;
 `GLASSINE_DC_LEAK`). The record leaks: its magnitude halves every `N` seconds. Lazy: every row remembers when its
 record was last seen; a row's pixels are scaled by `2^(-dt / N)` (Q16, truncated toward 0) when something looks at the
 row and `dt >= N / 16` since the last time. Looked at = a payback pass over the row (the claim's) and the drive thread's
@@ -380,7 +382,7 @@ three knobs are designed against):
 
 - The residue of a one-sided drive decays to invisible in under 2 minutes: the record is not a permanent charge. So
   `dc_leak` is a real decay with a time constant of tens of seconds; the unit is the half-life in seconds, and the
-  documented starting value is **`dc_leak=20`** (default 0 only to keep the record bit for bit as before).
+  shipped value is **`dc_leak=20`**.
 - The black-ward side is at least as sensitive as the white-ward: payback in both directions is needed (`dc_pay_white`,
   the melt's, and `dc_pay_rest`'s, are two-way).
 - Neutral frames (a scan with the rails off, or a burst) do not drain a white-ward 256 or 1024 record at 2 min: nothing
@@ -389,3 +391,28 @@ three knobs are designed against):
 - Because the residue is gone within 2 minutes, `dc_pay_idle` is useful only in the seconds after motion (its
   window: the link's linger after the last activity), not minutes later; do not raise the visit rate to chase a debt that
   has already relaxed.
+
+## Shipped melt defaults (2026-12-08)
+
+The melt run end's settings the user chose after the eye tests are the defaults; an empty `eink.conf` line set gives them.
+`run_end=melt` was the default already, and `dc_wide` stays `0` (its default before; the debts stay inside the 8-bit
+record the eye tests ran with).
+
+| knob | default | why |
+|---|---|---|
+| `run_end` | `melt` | DBK, chosen by blind eye tests (above) |
+| `melt_rail` | `4` | white/black targets get 4 frames into their own rail instead of the GC16's flash (eye test `meltrail`) |
+| `melt_seq` | the table below | the user's blind picks against a GC16 reference bar, `meltmatch`, `meltmatch2`, `meltmatch3` (epd#73..#75); round 3 reached the eye's noise floor |
+| `dc_pay_melt` | `0` | payback inside the melt visibly darkened dark greys |
+| `dc_pay_white` | `0` | the same: no extra white frames in the melt |
+| `dc_leak` | `20` | the `dcleak` / `dcdrain` measurements (epd#70..#72): the residue is short-lived, in both polarities |
+| `dc_pay_idle` | `4` | the same measurements: payback in the seconds after motion, invisible on the rails |
+| `dc_pay_rest` | `2` | maintenance-visit payback of a resting pixel (stagger_ctl 4) |
+| `dc_pay_sep` | `1` | payback frames kept apart from the hammer's (stagger_ctl 4) |
+
+```
+melt_seq=26w:BBWBWW,24w:BBWBW,22b:W0WWWW,20b:WWWW,18b:WWWW,16b:W0WW,14b:WW0W,12b:WW,10b:W0W
+```
+
+Levels not in the table (2..8, 28) keep the own-curve counts. `melt_seq=counts` is the pure counts for every level.
+`src/test/epd-meltseq-test.c` freezes both hashes (the counts, and the engine's table with nothing set).

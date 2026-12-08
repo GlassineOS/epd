@@ -189,6 +189,7 @@ static void make_page(void)
 
 int main(int argc, char **argv)
 {
+    epd_dc_leak = 0;      /* (the leak reads the clock: the variants must hash the same, so it stays off here) */
     int effective = 0;
     for (int i = 1; i + 1 < argc; i++)                  /* (--effective N: out of the positional arguments) */
         if (!strcmp(argv[i], "--effective")) {

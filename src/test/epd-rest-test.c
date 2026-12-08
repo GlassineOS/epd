@@ -265,6 +265,7 @@ int main(int argc, char **argv)
     epd_stream_gpu = 1;
     epd_stream_stagger = 1;
     epd_stream_stag_ctl = 4;
+    epd_dc_leak = 0; epd_dc_pay_idle = 0;   /* (the shipped defaults 20 / 4 change the CPU record under the lanes' copies: the state check flags 2..6 states in the random scenes; docs/knobs.md "dc_leak") */
     epd_stream_stag_payrule = 1;
     epd_stream_stag_cap = 3;
     epd_stream_stag_stripe = 0;

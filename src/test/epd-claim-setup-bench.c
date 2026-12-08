@@ -314,6 +314,7 @@ static void cleanup_claim(epd_engine *e, epd_rect win, int reps, int nb, int *of
 
 int main(int argc, char **argv)
 {
+    epd_dc_leak = 0;      /* (the reference pay_pass has no leak: the shipped default 20 leaks the rows it looks at) */
     if (argc < 2) { fprintf(stderr, "usage: %s <wbf> [-r reps] [-t bands]\n", argv[0]); return 2; }
     int reps = 8, nb = 4;
     for (int i = 2; i + 1 < argc; i++) { if (!strcmp(argv[i], "-r")) reps = atoi(argv[i + 1]); if (!strcmp(argv[i], "-t")) nb = atoi(argv[i + 1]); }

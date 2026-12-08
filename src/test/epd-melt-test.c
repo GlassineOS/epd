@@ -8,6 +8,7 @@
  * run), the rest of the picture still melting.
  *   epd-melt-test WBF   (gen-test-wbf.py's synthetic waveform: A2 10 frames, GC16 28) */
 #include "epd-engine.h"
+#include "epd-test-pin.h"
 #include "epd-melt.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -80,6 +81,7 @@ static void to_rails(epd_engine *e, epd_rect a, epd_rect all)
 
 int main(int argc, char **argv)
 {
+    epd_test_pin_old();      /* (the frozen hashes and the counts are of the engine before the shipped melt defaults) */
     if (argc < 2) return 2;
     FILE *f = fopen(argv[1], "rb"); fseek(f, 0, 2); long n = ftell(f); rewind(f);
     uint8_t *w = malloc(n); if (fread(w, 1, n, f) != (size_t)n) return 2; fclose(f);

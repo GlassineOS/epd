@@ -184,13 +184,36 @@ static pthread_mutex_t melt_seq_mu = PTHREAD_MUTEX_INITIALIZER;
 static epd_melt_cfg melt_seq_cfg;
 static unsigned melt_seq_gen;
 
+/* The process's table is the shipped default (EPD_MELT_SEQ_DEFAULT) with the entries of the last melt_seq text on top;
+ * "counts" is no entries at all (the pure own-curve counts). epd_melt_seq_n counts the entries of the text. */
+static epd_melt_cfg melt_seq_def;
+static int melt_seq_ready;
+
+static void melt_seq_ready_locked(void)
+{
+    if (melt_seq_ready) return;
+    epd_melt_seq_parse(EPD_MELT_SEQ_DEFAULT, &melt_seq_def, NULL, 0);
+    melt_seq_cfg = melt_seq_def;
+    melt_seq_ready = 1;
+}
+
 int epd_melt_seq_set(const char *text, char *err, size_t errn)
 {
-    epd_melt_cfg c;
+    epd_melt_cfg c, m;
+    int counts = 0;                             /* "counts" or "counts,ENTRIES": the pure counts under the entries */
+    if (text && !strncmp(text, "counts", 6) && (!text[6] || text[6] == ',' || text[6] == ' ' || text[6] == '\t' || text[6] == '\n' || text[6] == '\r')) {
+        counts = 1;
+        text += text[6] == ',' ? 7 : 6;
+    }
     int n = epd_melt_seq_parse(text, &c, err, errn);
     if (n < 0) return -1;
     pthread_mutex_lock(&melt_seq_mu);
-    if (memcmp(&c, &melt_seq_cfg, sizeof c)) { melt_seq_cfg = c; melt_seq_gen++; }
+    melt_seq_ready_locked();
+    if (counts) memset(&m, 0, sizeof m); else m = melt_seq_def;
+    for (int r = 0; r < 2; r++) for (int x = 0; x < 16; x++) if (c.set[r][x]) {
+        m.set[r][x] = 1; m.n[r][x] = c.n[r][x]; memcpy(m.ph[r][x], c.ph[r][x], c.n[r][x]);
+    }
+    if (memcmp(&m, &melt_seq_cfg, sizeof m)) { melt_seq_cfg = m; melt_seq_gen++; }
     pthread_mutex_unlock(&melt_seq_mu);
     __atomic_store_n(&epd_melt_seq_n, n, __ATOMIC_RELAXED);
     return n;
@@ -200,6 +223,7 @@ int epd_melt_seq_get(char *out, size_t n)
 {
     epd_melt_cfg c;
     pthread_mutex_lock(&melt_seq_mu);
+    melt_seq_ready_locked();
     c = melt_seq_cfg;
     pthread_mutex_unlock(&melt_seq_mu);
     return epd_melt_seq_text(&c, out, n);
@@ -652,6 +676,7 @@ int epd_init(epd_engine *e, const uint8_t *wbf, size_t n, int celsius)
     if (epd_wbf_load(&e->wbf, wbf, n)) return -1;
     e->celsius = celsius;
     pthread_mutex_lock(&melt_seq_mu);
+    melt_seq_ready_locked();
     e->melt_cfg = melt_seq_cfg; e->melt_gen = melt_seq_gen;
     pthread_mutex_unlock(&melt_seq_mu);
     e->next_id = 1;

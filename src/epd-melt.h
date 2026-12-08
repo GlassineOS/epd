@@ -52,7 +52,12 @@ static inline int epd_own_n(int rail, int level)
  * white, index 0 / 1 here); a dark target (<= EPD_MELT_DARK_MAX) from white first goes to black with the panel's
  * A2 and then takes the "b" sequence, so a dark level has only "b"; a light level has both.
  * Text: "22b:WWBW,18b:W0WW,26w:BB" (see epd_melt_seq_parse); an entry with an empty sequence ("22b:") is the
- * default again, the empty text clears every override. */
+ * shipped default again (EPD_MELT_SEQ_DEFAULT), the empty text clears every override. The engine starts from that
+ * table; cfg NULL here is the pure counts (epdlab's "today's count", the tests' baseline). */
+/* The shipped melt_seq: the user's blind eye-match picks against a GC16 reference bar (epdlab meltmatch, rounds 1..3,
+ * epd#73..#75; round 3 reached the eye's noise floor). The engine's table when nothing is set; "melt_seq=counts" is the
+ * pure own-curve counts. */
+#define EPD_MELT_SEQ_DEFAULT "26w:BBWBWW,24w:BBWBW,22b:W0WWWW,20b:WWWW,18b:WWWW,16b:W0WW,14b:WW0W,12b:WW,10b:W0W"
 #define EPD_MELT_SEQMAX 12
 typedef struct {
     uint8_t set[2][16];                         /* [rail][level / 2]: 1 = overridden */

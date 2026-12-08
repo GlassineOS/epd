@@ -122,7 +122,7 @@
  * black/white targets as before; no dc_pay_run there / the GC16
  * (the frames of a build without the melt, bit for bit). Live
  * (a line may hold one word of each pair: separate lines)
- * melt_rail=N melt run end (0..8, default 0): 0 = black/white targets keep the
+ * melt_rail=N melt run end (0..8, default 4): 0 = black/white targets keep the
  * GC16's cells (as above); N > 0 = a pixel on a rail that stays on
  * it gets N frames into that rail (white on white white frames,
  * black on black black ones), the other rail the A2 swing, no GC16
@@ -130,27 +130,29 @@
  * The white-ward debt of the white frames is not paid there
  * (docs/knobs.md). Live
  * melt_seq=LIST the melt run end's frames per grey level and rail as explicit short
- * sequences instead of the own-curve counts: LIST = LEVELb:SEQ,
+ * sequences instead of the own-curve counts (the default is the shipped table
+ * EPD_MELT_SEQ_DEFAULT, the picks of the eye-match rounds): LIST = LEVELb:SEQ,
  * LEVELw:SEQ,... (LEVEL even 2..28; b = from black, w = from white,
  * a dark level 22 and below has b only: from white it goes to black
  * with the A2 first; SEQ = up to 12 frames of W (white), B (black),
  * 0 (idle)), e.g. melt_seq=22b:WWBW,18b:W0WW,26w:BB. Each line
- * replaces the whole set; an entry with no frames ("22b:") and the
- * empty "melt_seq=" give the counts again; a bad line is refused
+ * is put on the shipped table (what it does not name stays); an entry
+ * with no frames ("22b:") and the empty "melt_seq=" give the shipped
+ * table again, "melt_seq=counts" the pure own-curve counts; a bad line is refused
  * whole (stderr says why). From the next run end (a melt in flight
  * finishes on its table). GLASSINE_MELT_SEQ is the first value
- * dc_pay_white=0|1 melt run end (default 1): black-ward debts are paid too, with
+ * dc_pay_white=0|1 melt run end (default 0): black-ward debts are paid too, with
  * white frames before frame 0 of a cell that starts from white
  * (dc_pay_melt's cap and ladder); 0 = white-ward debts only. Live
- * dc_pay_idle=N idle payback (0..16, default 0 = off): while the panel is idle
+ * dc_pay_idle=N idle payback (0..16, default 4, 0 = off): while the panel is idle
  * and the link up, 64 rows a visit every 250 ms: a pixel resting at
  * its rail with a debt that rail pays (black: white-ward, white:
  * black-ward) of >= min(3, N) gets min(debt, N) frames into its own
  * rail, invisible; never a grey. Live
- * dc_leak=N the DC record leaks (0..3600 s half-life, default 0 = off): rows are
+ * dc_leak=N the DC record leaks (0..3600 s half-life, default 20, 0 = off): rows are
  * scaled by 2^(-dt/N) when looked at (a payback pass, the idle tick),
  * truncated toward 0. Live
- * dc_pay_melt=N DC payback cap (0..16, default 4, 0 = off: the frames of a build
+ * dc_pay_melt=N DC payback cap (0..16, default 0 = off: the frames of a build
  * without it) of the melt run end: extra black frames where a pixel
  * is at black (a grey melted up from black, a dark grey after the
  * A2, black on black with melt_rail), per pixel the largest of
@@ -432,12 +434,12 @@
  * dc_pay_flash=4 = the frames of a build without it. Live
  * dc_wide=0|1 stagger_ctl 4: the DC record 16 bits (saturating at +-32767)
  * instead of 8 (+-127). Default 0; next run
- * dc_pay_rest=N stagger_ctl 4 (0..3, default 0 = off): the maintenance visit
+ * dc_pay_rest=N stagger_ctl 4 (0..3, default 2, 0 = off): the maintenance visit
  * pays a pixel resting at its rail whose rail pays its debt
  * (white rail: black-ward, black rail: white-ward) N frames
  * into that rail, every visit while the debt is >= 3 frames.
  * Wants dc_wide=1 for debts above 127. Next run
- * dc_pay_sep=0|1 stagger_ctl 4 (default 0): payback frames owed in their own
+ * dc_pay_sep=0|1 stagger_ctl 4 (default 1): payback frames owed in their own
  * counter, not the hammer's: a new arrival does not replace
  * them (hammer frames are paid first). Next run
  * hammer_sat=M stagger_ctl 4 (0..7, default 4, 0 = off): hammer_idle pulses
