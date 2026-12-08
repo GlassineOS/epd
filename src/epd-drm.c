@@ -185,6 +185,7 @@ void (*epd_stream_host_flip)(uint32_t fb, const uint32_t *words, int lines);
 void (*epd_stream_host_applied)(uint32_t id, int kind, epd_rect r);
 int epd_stream_host_slow_sched_us;
 int epd_stream_host_mixed;
+int epd_stream_host_gpu_reset;
 #endif
 
 struct scan { uint32_t fb; uint8_t *map; uint32_t pitch; int dirty[2]; int dmabuf; size_t size; };
@@ -2190,6 +2191,13 @@ static void gpu_fd_scan(epd_stream *s)
  * dropped since the last look */
 static int gpu_reset_seen(epd_stream *s)
 {
+#ifdef EPD_HOST
+    /* the host's render node is no msm: a reset is made by the test (epd_stream_host_gpu_reset) */
+    if (__atomic_exchange_n(&epd_stream_host_gpu_reset, 0, __ATOMIC_ACQ_REL)) {
+        fprintf(stderr, "epd: GPU faults on fd -1: 0 -> 1 (host test)\n");
+        return 1;
+    }
+#endif
     double t = now();
     if (!s->rfd_scan || t - s->rfd_scan > 2.0) { s->rfd_scan = t; gpu_fd_scan(s); }
     int hit = 0;
