@@ -84,6 +84,9 @@
  *   meltmatch2 round 2 of meltmatch: nine rows (26 24 22 20 18 16 14 12 10), the candidates re-centred on round 1's blind
  *            picks (the real from-black curve after the motion history is far weaker than the photo curve), the
  *            same flow, judge and key. meltmatch2test: seconds long
+ *   meltmatch3 round 3 of meltmatch: five rows (26 22 18 14 10), eight cells each: the two reference ends round 2's picks
+ *            bracket, and six candidates between them (fractional steps by pull frames, idles and order); bigger cells.
+ *            Same flow, judge and key. meltmatch3test: seconds long
  *   dc       (the new one) from the calibrated white. C: nothing (4). Dn: a white-ward
  *            imbalance of n frames on a white pixel, as isolated single white pulses
  *            (one white frame, DC_GAP idle: the hammer's shape), n = 1000, 5000, 20000,
@@ -283,17 +286,25 @@ static int is_dcleak(const char *suite) { return !strncmp(suite, "dcleak", 6) ||
  * to them: mm_cur_black2). mm_use selects the suite; the plan, the picture, the judge and the key follow it. */
 static const int mm_lvl1[7] = { 26, 24, 22, 20, 18, 14, 10 };           /* the rows, top of the view first */
 static const int mm_lvl2[9] = { 26, 24, 22, 20, 18, 16, 14, 12, 10 };
+static const int mm_lvl3[5] = { 26, 22, 18, 14, 10 };
 static int mm_nr = 7, mm_var;
 static const int *mm_lvl = mm_lvl1;
 static int is_mm(const char *suite)
 {
-    return !strcmp(suite, "meltmatch") || !strcmp(suite, "meltmatchtest") || !strcmp(suite, "meltmatch2") || !strcmp(suite, "meltmatch2test");
+    return !strcmp(suite, "meltmatch") || !strcmp(suite, "meltmatchtest") || !strcmp(suite, "meltmatch2") || !strcmp(suite, "meltmatch2test") ||
+           !strcmp(suite, "meltmatch3") || !strcmp(suite, "meltmatch3test");
 }
+/* the picture's geometry follows the suite (the macros MM_CELL.. below read these): meltmatch / meltmatch2 112 px cells for 9 rows,
+ * meltmatch3 144 px cells for 5 */
+static int mm_cell = 112, mm_pitch = 120, mm_yp = 192;
 static void mm_use(const char *suite)
 {
-    mm_var = !strncmp(suite, "meltmatch2", 10);
-    mm_nr = mm_var ? 9 : 7;
-    mm_lvl = mm_var ? mm_lvl2 : mm_lvl1;
+    mm_var = !strncmp(suite, "meltmatch3", 10) ? 3 : !strncmp(suite, "meltmatch2", 10) ? 2 : 0;
+    mm_nr = mm_var == 3 ? 5 : mm_var ? 9 : 7;
+    mm_lvl = mm_var == 3 ? mm_lvl3 : mm_var ? mm_lvl2 : mm_lvl1;
+    mm_cell = mm_var == 3 ? 144 : 112;
+    mm_pitch = mm_var == 3 ? 152 : 120;
+    mm_yp = mm_var == 3 ? 272 : 192;
 }
 /* a light target (24 and up) is varied from the white rail ("w": it gets black frames), a dark one from black ("b":
  * white frames; a pixel on white goes to black with the A2 first, the DBK step) */
@@ -313,7 +324,7 @@ static int mm_rail(int lv) { return lv > EPD_MELT_DARK_MAX; }
 #define MM_BETA 0.5
 #define MM_MAXLEN 8
 #define MM_REACH 3.5
-typedef struct { char s[EPD_MELT_SEQMAX + 1]; double lvl; int pure, live; } mm_cand;
+typedef struct { char s[EPD_MELT_SEQMAX + 1]; double lvl; int pure, live, ref; } mm_cand;   /* ref (meltmatch3): 1 the darker, 2 the lighter reference end */
 
 /* meltmatch2: the from-black curve re-fitted to round 1's blind picks (panel, 23 C, from black after the DBK A2 and the
  * hammer's history): after the motion history the pixels start deeper in black than the photo curve's, and the real
@@ -323,15 +334,33 @@ typedef struct { char s[EPD_MELT_SEQMAX + 1]; double lvl; int pure, live; } mm_c
  * candidates of 22 and 20 have to test. The from-white curve is the photo's (BBWBW stayed the pick). */
 static const double mm_cur_black2[][2] = { { 0, 0 }, { 1, 5 }, { 2, 11.5 }, { 3, 17.5 }, { 4, 19.5 }, { 5, 21.5 }, { 6, 23 }, { 7, 24.5 }, { 8, 26 }, { 10, 28 } };
 #define MM_NCUR2 10
+
+/* meltmatch3: both curves re-fitted to round 2's blind eye results (panel, 24 C, from black after the DBK A2 / from white).
+ * From black (the levels the bars have): WW 12 (WBWW, WWWB, WWBW and W0W looked the same), W0WW 16, WWWW 20, 22 between
+ * WWWWWB / WWWWBW (4.5 white frames) and WWWW0W (4.8) and WWWWW (5), 18 between WWW and WWWW, 14 between WWBW / WWWB (2.5)
+ * and WW0W (2.8) / WWW, 10 between WWB / WBW (1.5) and WW / W0W (1.8..2). So the curve rises slowly to 2.5 frames
+ * (13), steeply to 3 (17), then about 3 levels a frame (20 at 4, 23 at 5), flattening; one idle frame takes back MM_IDLE of a
+ * frame (W0WW 16 against WWW 17), a pull frame half (as before). From white (the pushes are B): BBWBW (2 frames from white)
+ * matched 24 and BBWBWW (1.5) was a tad too light for 26, so 24.5 at 2 and 27 at 1.5. Order matters beyond this (a pause
+ * before the last white frame keeps more than a trailing pull): the model has no place for it, so the candidates of a row
+ * stand at the same model level in several orders. It only proposes. */
+#define MM_IDLE 0.2
+static const double mm_cur_black3[][2] = { { 0, 0 }, { 1, 5 }, { 1.5, 9 }, { 2, 11.5 }, { 2.5, 13 }, { 2.8, 16 }, { 3, 17 }, { 4, 20 }, { 5, 23 },
+                                           { 6, 25 }, { 7, 26.5 }, { 8, 28 }, { 10, 29.5 } };
+static const double mm_cur_white3[][2] = { { 0, 30 }, { 1, 30 }, { 1.5, 27 }, { 2, 24.5 }, { 3, 21 }, { 4, 17 }, { 6, 10 }, { 8, 7 } };
+static double mm_interp(const double (*c)[2], int n, double u)
+{
+    if (u <= c[0][0]) return c[0][1];
+    if (u >= c[n - 1][0]) return c[n - 1][1];
+    for (int i = 1; i < n; i++)
+        if (u <= c[i][0]) return c[i - 1][1] + (c[i][1] - c[i - 1][1]) * (u - c[i - 1][0]) / (c[i][0] - c[i - 1][0]);
+    return c[n - 1][1];
+}
 static double mm_levelf(int rail, double u)
 {
+    if (mm_var == 3) return rail ? mm_interp(mm_cur_white3, 8, u) : mm_interp(mm_cur_black3, 13, u);
     if (rail || !mm_var) return epd_own_levelf(rail, u);
-    const double (*c)[2] = mm_cur_black2;
-    if (u <= 0) return c[0][1];
-    if (u >= c[MM_NCUR2 - 1][0]) return c[MM_NCUR2 - 1][1];
-    for (int i = 1; i < MM_NCUR2; i++)
-        if (u <= c[i][0]) return c[i - 1][1] + (c[i][1] - c[i - 1][1]) * (u - c[i - 1][0]) / (c[i][0] - c[i - 1][0]);
-    return c[MM_NCUR2 - 1][1];
+    return mm_interp(mm_cur_black2, MM_NCUR2, u);
 }
 
 static double mm_model(int rail, const char *s)
@@ -341,6 +370,7 @@ static double mm_model(int rail, const char *s)
     for (; *s; s++) {
         if (*s == push) u += 1;
         else if (*s != '0') { u -= MM_BETA; if (u < 0) u = 0; }
+        else if (mm_var == 3) { u -= MM_IDLE; if (u < 0) u = 0; }
     }
     return mm_levelf(rail, u);
 }
@@ -357,6 +387,16 @@ static const struct { int lv; const char *s[MM_CMAX + 1]; } mm_list2[] = {
     { 14, { "WW", "WWBW", "WBWW", "WWWB", "WW0W", "WWW", "W0W", "WBW", 0 } },
     { 12, { "W", "WW", "W0W", "WWWBB", "WBWW", "WWBW", "WWWB", "WBW", 0 } },
     { 10, { "WW", "W", "WBW", "WWB", "W0W", "WBWW", "WWBW", "WWW", 0 } },
+};
+
+/* meltmatch3's rows: the darker and the lighter reference end first (the sequences round 2 bracketed the target with), then six
+ * candidates in between: fractional steps by pull frames, idles and order. Every one starts with a push frame. */
+static const struct { int lv; const char *s[MM_CMAX + 1]; } mm_list3[] = {
+    { 26, { "BBWBW", "BBWBWW", "B0BWBW", "BB0WBW", "BBW0BW", "BBWB0W", "BB0WB0W", "BBW0B0W", 0 } },
+    { 22, { "WWWWWB", "WWWW0W", "WWWW00W", "WW0WW0W", "WWW0WW", "W0WWWW", "WWBWWW", "WWWBWW", 0 } },
+    { 18, { "WWW", "WWWW", "WBW0W0W", "WWBW0W", "WBW0WW", "WBWWW", "WWWBW", "W0WW0W", 0 } },
+    { 14, { "WWBW", "WW0W", "WBWW", "WWWB", "W00WW", "W0W0W", "WW00W", "WBW0WBW", 0 } },
+    { 10, { "WWB", "W0W", "WBWBWB", "W00W", "WB00WBW", "WWBB00W", "WBW0WB", "W0WBBW", 0 } },
 };
 
 typedef struct { char s[MM_MAXLEN + 1]; double d; int len, nq; } mm_pool;
@@ -379,13 +419,17 @@ static int mm_cands(int lv, mm_cand *out, int max)
     const int n0 = epd_own_n(rail, lv);
     int n = 0;
     if (mm_var) {
-        for (size_t i = 0; i < sizeof mm_list2 / sizeof *mm_list2; i++) {
-            if (mm_list2[i].lv != lv) continue;
-            for (int k = 0; mm_list2[i].s[k] && n < max; k++, n++) {
+        const size_t nl = mm_var == 3 ? sizeof mm_list3 / sizeof *mm_list3 : sizeof mm_list2 / sizeof *mm_list2;
+        for (size_t i = 0; i < nl; i++) {
+            const int llv = mm_var == 3 ? mm_list3[i].lv : mm_list2[i].lv;
+            const char *const *ls = mm_var == 3 ? mm_list3[i].s : mm_list2[i].s;
+            if (llv != lv) continue;
+            for (int k = 0; ls[k] && n < max; k++, n++) {
                 memset(&out[n], 0, sizeof out[n]);
-                snprintf(out[n].s, sizeof out[n].s, "%s", mm_list2[i].s[k]);
+                snprintf(out[n].s, sizeof out[n].s, "%s", ls[k]);
                 out[n].lvl = mm_model(rail, out[n].s);
-                out[n].live = k == 0;                /* (the first: the one now live) */
+                if (mm_var == 3) out[n].ref = k < 2 ? k + 1 : 0;      /* (the first two: the reference ends, darker and lighter) */
+                else out[n].live = k == 0;                           /* (the first: the one now live) */
             }
         }
         return n;
@@ -1442,16 +1486,17 @@ static void label_image(uint8_t *g, const plan *p)
  *            candidate's sequence. From the pixel's rail: a dark row's cell from black the sequence, from white the
  *            panel's uncut A2 to black (the DBK step) and then the sequence; a light row's cell from white the
  *            sequence, from black today's count of white frames (the table of the engine, epd_melt_seq_of). */
-#define MM_CELL 112
-#define MM_PITCH 120
+#define MM_CELL mm_cell                 /* (variables, per suite: mm_use) */
+#define MM_PITCH mm_pitch
+#define MM_YP mm_yp
 #define MM_BAR 48
 #define MM_BLH (MM_BAR + MM_CELL)
 #define MM_BLW (7 * MM_PITCH + MM_CELL)
 #define MM_WPL (MM_BLH / 8)             /* words per line of a block (a line: one view x) */
 #define MM_NW ((size_t)MM_BLW * MM_WPL)
+#define MM_NWMAX ((size_t)(7 * 152 + 144) * ((48 + 144) / 8))      /* the biggest block: for the arrays */
 #define MM_X0 148
-#define MM_Y0 8
-#define MM_YP 192                       /* a multiple of 8: panel x = PW - view y */
+#define MM_Y0 8                         /* (MM_YP, the rows' pitch: a multiple of 8: panel x = PW - view y) */
 typedef struct { int steps, gap, rest, pre; } mm_cfg;
 static const mm_cfg mm_cfg_full = { 16, 6, 24, 12 }, mm_cfg_test = { 4, 2, 4, 3 };
 static struct {
@@ -1669,7 +1714,7 @@ static void melt_raw(uint32_t *words)
 
 static void mm_raw(uint32_t *words)
 {
-    static uint16_t img[MM_NW];
+    static uint16_t img[MM_NWMAX];
     const int line0 = EPD_DATA0 / EPD_LINE, col0 = EPD_DATA0 % EPD_LINE;
     for (int row = 0; row < mm_nr; row++) {
         if (!mm_row_frame(row, epdlab.f, img)) continue;
@@ -1991,7 +2036,7 @@ static void status_print(void)
 static int start(const char *suite, unsigned seed, int dry)
 {
     plan p;
-    if (plan_make(&p, suite, seed, dry)) { fprintf(stderr, "glassine-epdlab: suite: melt, melttest, melthist, melthisttest, meltshake, meltshaketest, meltstrength, meltstrengthtest, meltdark, meltdarktest, meltdark2, meltdark2test, meltrail, meltrailtest, meltmatch, meltmatchtest, meltmatch2, meltmatch2test, dcleak, dcleaktest, dcdrainoff, dcdrainburst, dcdrainscan (and ...test), dc, dctest, static, arrival, grey, grey2, topup or heal\n"); return 2; }
+    if (plan_make(&p, suite, seed, dry)) { fprintf(stderr, "glassine-epdlab: suite: melt, melttest, melthist, melthisttest, meltshake, meltshaketest, meltstrength, meltstrengthtest, meltdark, meltdarktest, meltdark2, meltdark2test, meltrail, meltrailtest, meltmatch, meltmatchtest, meltmatch2, meltmatch2test, meltmatch3, meltmatch3test, dcleak, dcleaktest, dcdrainoff, dcdrainburst, dcdrainscan (and ...test), dc, dctest, static, arrival, grey, grey2, topup or heal\n"); return 2; }
     if (access("/dev/ebc", F_OK) == 0) { fprintf(stderr, "glassine-epdlab: the stock kernel's /dev/ebc: mainline only\n"); return 1; }
     int bat = battery_percent();
     if (!dry && bat >= 0 && bat < MIN_BATTERY) {
@@ -2208,7 +2253,8 @@ static void mm_key(const plan *p)
         printf("\n%d, %s; today's count %s\n", lv, rl ? "light, varied from white (black-start pixels keep today's white frames)" : "dark, varied from black (white-start pixels go to black with the A2 first)", today);
         for (int pos = 0; pos < p->mm_n[r] && nc == p->mm_n[r]; pos++) {
             const mm_cand *q = &c[p->mm_perm[r][pos]];
-            printf("  c%-2d %-9s model %4.1f%s%s%s\n", pos + 1, q->s, q->lvl, q->pure ? "  pure count" : "", !strcmp(q->s, today) ? "  (today)" : "", q->live ? "  (live)" : "");
+            printf("  c%-2d %-9s model %4.1f%s%s%s%s\n", pos + 1, q->s, q->lvl, q->pure ? "  pure count" : "", !strcmp(q->s, today) ? "  (today)" : "", q->live ? "  (live)" : "",
+                   q->ref == 1 ? "  (reference: the darker end, round 2 saw it darker than the bar)" : q->ref == 2 ? "  (reference: the lighter end, round 2 saw it lighter than the bar)" : "");
         }
         if (pick[r] > 0 && pick[r] <= p->mm_n[r] && nc == p->mm_n[r]) {
             const mm_cand *q = &c[p->mm_perm[r][pick[r] - 1]];
@@ -2298,7 +2344,7 @@ int main(int argc, char **argv)
         sleep(1);
         return ctl_send("full\n") ? 1 : 0;
     }
-    fprintf(stderr, "usage: glassine-epdlab start melt|melthist|meltshake|meltstrength|meltdark|meltdark2|meltrail|meltmatch|meltmatch2|dcleak|dcdrainoff|dcdrainburst|dcdrainscan|dc|static|arrival|grey|grey2|topup|heal [SEED] [dry] | status | judge [t0|t10|mid|light] LABEL... | judge tLEVEL cN [tLEVEL cN ...] (meltmatch) | key | end\n");
+    fprintf(stderr, "usage: glassine-epdlab start melt|melthist|meltshake|meltstrength|meltdark|meltdark2|meltrail|meltmatch|meltmatch2|meltmatch3|dcleak|dcdrainoff|dcdrainburst|dcdrainscan|dc|static|arrival|grey|grey2|topup|heal [SEED] [dry] | status | judge [t0|t10|mid|light] LABEL... | judge tLEVEL cN [tLEVEL cN ...] (meltmatch) | key | end\n");
     return 2;
 }
 #endif
