@@ -1075,7 +1075,7 @@ static void pipeline_mm(const char *suite)
     if (rc) FAIL("pipeline: lab_run %d", rc);
     const int n = __atomic_load_n(&nflip, __ATOMIC_ACQUIRE), T = epdlab.total;
     static uint32_t want[FMAX][MM_NROWMAX];
-    static uint16_t img[MM_NW];
+    static uint16_t img[MM_NWMAX];
     for (int j = 0; j < T && j < FMAX; j++)
         for (int r = 0; r < mm_nr; r++) {
             uint32_t h = 2166136261u;
@@ -1307,7 +1307,7 @@ static long mm_driven;         /* the engine words compared that drive some pixe
 static long mm_engine_run(epd_engine *E, epd_rect r, int mode, int row, int nfr_min, int *nfr)
 {
     const int line0 = EPD_DATA0 / EPD_LINE, col0 = EPD_DATA0 % EPD_LINE;
-    static uint16_t img[MM_NW];
+    static uint16_t img[MM_NWMAX];
     const epd_rect b = mm_panel(row);
     long diff = 0;
     int f = 0, ed[2] = { 0, 0 };
@@ -1335,7 +1335,7 @@ static void meltmatch_suite_tests(const uint8_t *wbf, size_t wn, const char *su)
     char sut[32];
     snprintf(sut, sizeof sut, "%stest", su);
     mm_use(su);
-    const int v2 = mm_var;
+    const int v2 = mm_var == 2, v3 = mm_var == 3;
     /* the candidates */
     int total = 0;
     for (int r = 0; r < mm_nr; r++) {
@@ -1345,6 +1345,27 @@ static void meltmatch_suite_tests(const uint8_t *wbf, size_t wn, const char *su)
         int today = 0, uniq = 1;
         total += n;
         if (n < 4 || n > MM_CMAX) FAIL("meltmatch %d: %d candidates", lv, n);
+        if (v3) {       /* the listed rows: the two reference ends first (the darker, the lighter), then candidates strictly between by the model */
+            int uq = 1;
+            if (n < 6 || n > 8) FAIL("meltmatch3 %d: %d cells, want 6..8", lv, n);
+            if (c[0].ref != 1 || c[1].ref != 2) FAIL("meltmatch3 %d: the reference ends are not first", lv);
+            if (!(c[0].lvl < lv && lv < c[1].lvl)) FAIL("meltmatch3 %d: the reference ends %s (%.1f) and %s (%.1f) do not bracket the target", lv, c[0].s, c[0].lvl, c[1].s, c[1].lvl);
+            for (int i = 0; i < n; i++) {
+                const int len = (int)strlen(c[i].s);
+                if (len < 1 || len > MM_MAXLEN || len > EPD_MELT_SEQMAX) FAIL("meltmatch3 %d: %s has %d frames", lv, c[i].s, len);
+                if (c[i].s[0] != push) FAIL("meltmatch3 %d: %s does not start with a push frame", lv, c[i].s);
+                if (strspn(c[i].s, "WB0") != (size_t)len) FAIL("meltmatch3 %d: %s has a bad frame", lv, c[i].s);
+                if (fabs(mm_model(rl, c[i].s) - c[i].lvl) > 1e-9) FAIL("meltmatch3 %d: %s model level mismatch", lv, c[i].s);
+                if (i >= 2 && (c[i].ref || c[i].lvl < c[0].lvl - 1e-9 || c[i].lvl > c[1].lvl + 1e-9)) FAIL("meltmatch3 %d: %s (%.1f) is not between the reference ends (%.1f, %.1f)", lv, c[i].s, c[i].lvl, c[0].lvl, c[1].lvl);
+                for (int j = 0; j < i; j++) uq &= !!strcmp(c[i].s, c[j].s);
+                char e[64], er[96];
+                epd_melt_cfg cf;
+                snprintf(e, sizeof e, "%d%c:%s", lv, rl ? 'w' : 'b', c[i].s);
+                if (epd_melt_seq_parse(e, &cf, er, sizeof er) != 1) FAIL("meltmatch3 %d: melt_seq %s refused: %s", lv, e, er);
+            }
+            if (!uq) FAIL("meltmatch3 %d: a candidate twice", lv);
+            continue;
+        }
         if (v2) {       /* the listed candidates: a live one first, valid, unique, the model's level, up to 8 */
             int uq = 1, live = 0;
             if (n != 8) FAIL("meltmatch2 %d: %d candidates, want 8", lv, n);
@@ -1387,6 +1408,32 @@ static void meltmatch_suite_tests(const uint8_t *wbf, size_t wn, const char *su)
         for (int i = 0; i < n; i++) { lo += c[i].lvl < lv - 0.5; hi += c[i].lvl > lv + 0.5; }
         if (lv >= 14 && (!lo || !hi)) FAIL("meltmatch %d: the candidates do not bracket the target (%d below, %d above)", lv, lo, hi);
     }
+    if (v3) {
+        /* the round-2 fit: every observation of the eye is on the right side of its bar by the model */
+        static const struct { int rail, lv; const char *dark, *light; } ob[] = {
+            { 0, 22, "WWWW WWWWWB WWWWBW", "WWWWW WWWW0W WWWWWW WBWWWWW WWWWWWW" },
+            { 0, 14, "WWBW WWWB", "WW0W WWW" },
+            { 0, 10, "WWB WBW W", "WWW WWBW W0W WBWW WW" },
+            { 0, 18, "WWW", "WWWW" },
+            { 1, 26, "BBWBW", "BBWBWW" },
+        };
+        for (size_t i = 0; i < sizeof ob / sizeof *ob; i++) {
+            char t[128], *sv;
+            snprintf(t, sizeof t, "%s", ob[i].dark);
+            for (char *q = strtok_r(t, " ", &sv); q; q = strtok_r(NULL, " ", &sv)) if (mm_model(ob[i].rail, q) >= ob[i].lv) FAIL("meltmatch3: fit: %s (%.1f) should be darker than %d", q, mm_model(ob[i].rail, q), ob[i].lv);
+            snprintf(t, sizeof t, "%s", ob[i].light);
+            for (char *q = strtok_r(t, " ", &sv); q; q = strtok_r(NULL, " ", &sv)) if (mm_model(ob[i].rail, q) <= ob[i].lv) FAIL("meltmatch3: fit: %s (%.1f) should be lighter than %d", q, mm_model(ob[i].rail, q), ob[i].lv);
+        }
+        static const struct { int rail; const char *s; double lv; } ex[] = { { 0, "WW", 12 }, { 0, "WBWW", 12 }, { 0, "WWWB", 12 }, { 0, "WWBW", 12 }, { 0, "W0W", 12 }, { 0, "W0WW", 16 },
+                                                                            { 0, "WWWW", 20 }, { 1, "BBWBW", 24 } };
+        for (size_t i = 0; i < sizeof ex / sizeof *ex; i++)
+            if (fabs(mm_model(ex[i].rail, ex[i].s) - ex[i].lv) > 1.6) FAIL("meltmatch3: fit: %s %.1f, the eye matched %.0f", ex[i].s, mm_model(ex[i].rail, ex[i].s), ex[i].lv);
+        double prev = -1;
+        for (int u = 0; u <= 10; u++) { const double l = mm_model(0, "WWWWWWWWWW" + 10 - u); if (l < prev) FAIL("meltmatch3: the fitted curve falls at %d frames", u); prev = l; }
+        prev = 31;
+        for (int u = 0; u <= 6; u++) { const double l = mm_model(1, "BBBBBB" + 6 - u); if (l > prev) FAIL("meltmatch3: the white curve rises at %d frames", u); prev = l; }
+        printf("meltmatch3: %d rows of 2 reference ends + candidates between them by the model; unique, valid melt_seq entries, <= %d frames; the refitted curves put every round-2 observation on its side of its bar\n", mm_nr, MM_MAXLEN);
+    } else
     if (v2) {
         /* the re-fitted from-black curve: monotonic, and it reproduces round 1's picks (WW ~ 10..13, WWW ~ 18, WWWW under 20) */
         double prev = -1;
@@ -1492,7 +1539,7 @@ static void meltmatch_suite_tests(const uint8_t *wbf, size_t wn, const char *su)
         uint8_t *gc;
         epd_wbf_load(&w, wbf, wn);
         const int ng = epd_wbf_frames(&w, EPD_GC16, epd_wbf_temp_index(&w, 24), &gc);
-        static uint16_t img[MM_NW];
+        static uint16_t img[MM_NWMAX];
         long checked = 0;
         for (int r = 0; r < mm_nr; r++) {
             const int lv = mm_lvl[r], rl = mm_rail(lv);
@@ -1608,6 +1655,7 @@ static void meltmatch_tests(const uint8_t *wbf, size_t wn)
 {
     meltmatch_suite_tests(wbf, wn, "meltmatch");
     meltmatch_suite_tests(wbf, wn, "meltmatch2");
+    meltmatch_suite_tests(wbf, wn, "meltmatch3");
     mm_use("meltmatch");
 }
 
@@ -1847,6 +1895,7 @@ int main(int argc, char **argv)
     pipeline("meltrailtest");
     pipeline_mm("meltmatchtest");
     pipeline_mm("meltmatch2test");
+    pipeline_mm("meltmatch3test");
     printf(bad ? "epdlab: FAILED\n" : "epdlab: ok\n");
     return bad != 0;
 }

@@ -264,7 +264,7 @@ the table it started with, the next melt update has the new one, and the replace
 left running. Everything else follows from the table: the frames are drawn as they are (the GPU draws the run's table like
 any run), the DC record counts them, the payback of `dc_pay_melt` / `dc_pay_white` is unchanged and sees the cells as before
 (a pixel from black pays before the first frame, a dark grey from white after the A2). `stats` shows `melt_seq=N`, the
-number of levels that are overridden. The eye-matching suites `meltmatch` and `meltmatch2` (`docs/epdlab.md`) propose sequences, and its
+number of levels that are overridden. The eye-matching suites `meltmatch`, `meltmatch2` and `meltmatch3` (`docs/epdlab.md`) propose sequences, and its
 `key` prints the picks as a `melt_seq=` line.
 
 ### Rail frames and payback in the melt (`melt_rail`, `dc_pay_melt`)
