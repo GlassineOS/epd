@@ -1662,7 +1662,7 @@ static void meltmatch_tests(const uint8_t *wbf, size_t wn)
 
 int main(int argc, char **argv)
 {
-    epd_test_pin_old();      /* (the lab models the melt as counts with the old payback; the shipped defaults have their own tests) */
+    epd_test_pin_old();      /* (epdlab models the melt as counts with the old payback; the shipped defaults have their own tests) */
     if (argc < 2) { fprintf(stderr, "usage: %s <waveform.wbf (shake)>\n", argv[0]); return 2; }
     const int C = 24;
     wbf_path = argv[1];

@@ -53,7 +53,7 @@ static inline int epd_own_n(int rail, int level)
  * A2 and then takes the "b" sequence, so a dark level has only "b"; a light level has both.
  * Text: "22b:WWBW,18b:W0WW,26w:BB" (see epd_melt_seq_parse); an entry with an empty sequence ("22b:") is the
  * shipped default again (EPD_MELT_SEQ_DEFAULT), the empty text clears every override. The engine starts from that
- * table; cfg NULL here is the pure counts (the lab's "today's count", the tests' baseline). */
+ * table; cfg NULL here is the pure counts (epdlab's "today's count", the tests' baseline). */
 /* The shipped melt_seq: the user's blind eye-match picks against a GC16 reference bar (epdlab meltmatch, rounds 1..3,
  * epd#73..#75; round 3 reached the eye's noise floor). The engine's table when nothing is set; "melt_seq=counts" is the
  * pure own-curve counts. */
