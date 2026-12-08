@@ -389,6 +389,13 @@ r=0; $B/epd-rest-test "$WBF" > "$V/rest.log" 2>&1 || r=$?
 if [ $r = 77 ]; then echo "epd-rest: skipped ($(sed -n 's/^skip: //p' "$V/rest.log" | head -1))"
 elif [ $r = 0 ]; then grep '^epd-rest' "$V/rest.log"
 else grep '^epd-rest' "$V/rest.log" | tail -30; echo "epd-rest: FAIL"; false; fi
+# a GPU reset that drops one of our jobs (the fault count rose: gpu_reset, "a full flash follows"): in motion, quiet, behind a
+# running GC16, twice, with a clock ticking: one full flash each, the panel the plane's after it, every line parked, a normal update lands
+c -DEPD_HOST -DEPD_GPU -I/usr/include/libdrm -o $B/epd-gpureset-test ../epd-drm.c ../epd-engine.c ../epd-gpu.c ../epd-stagger.c epd-gpureset-test.c -lEGL -lpthread
+r=0; $B/epd-gpureset-test "$WBF" > "$V/gpureset.log" 2>&1 || r=$?
+if [ $r = 77 ]; then echo "epd-gpureset: skipped ($(sed -n 's/^skip: //p' "$V/gpureset.log" | head -1))"
+elif [ $r = 0 ]; then grep '^epd-gpureset' "$V/gpureset.log" | cut -c1-150
+else grep -e '^epd-gpureset' -e 'FAIL' "$V/gpureset.log" | tail -30; echo "epd-gpureset: FAIL"; false; fi
 # after motion every stale pixel gets an exact refresh (the policy driving the stream, per pattern, 5 s idle):
 # residue = a pixel no GC16 reached since a partial moved it (the lanes drive 16 px past a box)
 c -DEPD_HOST -DEPD_GPU -I/usr/include/libdrm -o $B/epd-resid-test ../epd-drm.c ../epd-engine.c ../epd-gpu.c ../epd-stagger.c ../epd-policy.c epd-resid-test.c -lEGL -lpthread -lm

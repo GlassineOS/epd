@@ -241,6 +241,9 @@ extern int epd_stream_host_slow_sched_us;
  * GPU's frame (the stagger check holds them equal to the twin's) OR the
  * engine's (epd_render_rows); -1 nobody (as a GPU that makes none) */
 extern int epd_stream_host_mixed;
+/* 1: the next GPU frame is taken as one that lost a job to a GPU reset (what the kernel's fault count says on the device;
+ * the host's render node has none): the stream's reset path runs, the flag goes back to 0 */
+extern int epd_stream_host_gpu_reset;
 #endif
 /* knobs; defaults = the old behaviour (see epd-drm.c) */
 /* epd_stream_nwork: 1..4 threads per frame's render/copy (default 4) */
