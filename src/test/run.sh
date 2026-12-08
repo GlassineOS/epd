@@ -131,6 +131,13 @@ for m in arrays packed check; do
     GLASSINE_CLAIM_STATE=$m $B/epd-meltrail-test "$WBF" hash > "$V/mhash.log" 2>&1 || { cat "$V/mhash.log"; echo "epd-meltrail hash ($m): FAIL"; false; }
 done
 echo "epd-meltrail: $(grep -c '^ok' "$V/mrail.log") checks ok (arrays, packed, check state); knobs off = the frames of run_end=melt before them ($(grep -o '[0-9a-f]\{16\}' "$V/mhash.log" | head -1))"
+# melt_seq (the melt's frames per level and rail as explicit sequences): the text, the table (the defaults == the build
+# before it, hash), the engine's melt by sequences, a change under a running melt, the three claim states
+c -I.. -o $B/epd-meltseq-test ../epd-engine.c epd-meltseq-test.c -lpthread -lm
+for m in arrays packed check; do
+    GLASSINE_CLAIM_STATE=$m $B/epd-meltseq-test "$WBF" > "$V/mseq.log" 2>&1 || { grep FAIL "$V/mseq.log"; echo "epd-meltseq ($m): FAIL"; false; }
+done
+echo "epd-meltseq: $(grep -c '^ok' "$V/mseq.log") checks ok (arrays, packed, check state); no sequences = the tables of the build before melt_seq"
 # the DC record's leak (dc_leak) and the idle payback (dc_pay_idle): exact numbers, invisible, the three claim states
 c -I.. -o $B/epd-dcleak-test ../epd-engine.c epd-dcleak-test.c -lpthread
 for m in arrays packed check; do

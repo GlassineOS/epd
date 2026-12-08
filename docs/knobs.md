@@ -237,6 +237,36 @@ has run, its pixels hold the step's levels and the rest of the picture its greys
 lanes do not carry it), so the frames are the CPU engine's by construction; `epd-melt-test` runs on
 both claim states, `epdlab-test` compares the table with the one the suites drove.
 
+### Frame sequences instead of counts (`melt_seq`)
+
+Eye test of the melt in daily use: "images come out a little too dark after the melt; during motion and after a
+GC16 they look lighter". The melt gives a grey level the own curve's count of one-way frames, rounded to a whole
+frame, and the counts land dark: the targets 14 / 18 / 22 from black get 1 / 2 / 3 white frames, which reach about
+12 / 17 / 21. A GC16 reaches its levels with mixed sequences (push, pull, pause), not with counts. `melt_seq`
+(live; `GLASSINE_MELT_SEQ` is the first value) sets an explicit short sequence per target level and rail instead:
+
+```
+melt_seq=22b:WWBW,18b:W0WW,14b:WBW,26w:B0B
+```
+
+| part | |
+|---|---|
+| `LEVEL` | the target, even `2..28` (30 is white) |
+| `b` / `w` | the pixel's rail when the run end starts: `b` black (the sequence is white-ward from black), `w` white. A dark level (22 and below) has `b` only: from white it first goes to black with the panel's own uncut A2 (the DBK step stays) and then takes its `b` sequence. A light level (24 and up) has both |
+| `SEQ` | up to 12 frames of `W` (a white frame), `B` (a black frame) and `0` (an idle frame); `w`, `b` also read |
+
+What is not named keeps today's count, bit for bit (no `melt_seq`, or `melt_seq=` with nothing after it, is the table of
+the build before the knob; `src/test/epd-meltseq-test.c` freezes the hash). A line replaces the whole set (it does not
+merge with the line before); an entry with no frames (`22b:`) is the default for that level and rail. A bad line is
+refused whole and the sequences stay as they were (the daemon says why on stderr); the control name is searched like
+the others, the value ends at the first blank. The table is rebuilt at the next run end: a melt that is running keeps
+the table it started with, the next melt update has the new one, and the replaced tables are freed once no update is
+left running. Everything else follows from the table: the frames are drawn as they are (the GPU draws the run's table like
+any run), the DC record counts them, the payback of `dc_pay_melt` / `dc_pay_white` is unchanged and sees the cells as before
+(a pixel from black pays before the first frame, a dark grey from white after the A2). `stats` shows `melt_seq=N`, the
+number of levels that are overridden. The eye-matching suite `meltmatch` (`docs/epdlab.md`) proposes sequences, and its
+`key` prints the picks as a `melt_seq=` line.
+
 ### Rail frames and payback in the melt (`melt_rail`, `dc_pay_melt`)
 
 Eye test of the melt in daily use: "white areas still flashing to black with ghosts of text that has scrolled by,

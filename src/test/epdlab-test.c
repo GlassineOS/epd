@@ -924,6 +924,7 @@ static void dcleak_judge_tests(void)
 #define FMAX 4096
 static uint8_t fsig[FMAX][NCELL], fsig2[FMAX][NCELL];
 static uint32_t fhash[FMAX][NCELL];           /* the melt suite: a hash of the cell's words */
+static uint32_t fmm[FMAX][MM_NROW];          /* meltmatch: a hash of each block's words */
 static int nflip;
 static void on_flip(uint32_t fb, const uint32_t *w, int lines)
 {
@@ -931,6 +932,19 @@ static void on_flip(uint32_t fb, const uint32_t *w, int lines)
     int j = __atomic_load_n(&nflip, __ATOMIC_ACQUIRE);
     if (j >= FMAX) return;
     const int line0 = EPD_DATA0 / EPD_LINE, col0 = EPD_DATA0 % EPD_LINE;
+    if (epdlab.mm) {
+        for (int r = 0; r < MM_NROW; r++) {
+            const epd_rect b = mm_panel(r);
+            uint32_t h = 2166136261u;
+            for (int ly = 0; ly < MM_BLW; ly++) {
+                const uint32_t *q = w + (size_t)(line0 + PH - 1 - (b.y + ly)) * EPD_LINE + col0 + b.x / 8;
+                for (int k = 0; k < MM_WPL; k++) h = (h ^ (q[k] & 0xFFFFu)) * 16777619u;
+            }
+            fmm[j][r] = h;
+        }
+        __atomic_store_n(&nflip, j + 1, __ATOMIC_RELEASE);
+        return;
+    }
     for (int i = 0; i < NCELL; i++) {
         epd_rect r = epdlab.r[i];
         int sig = -1;
@@ -1038,6 +1052,52 @@ static void pipeline(const char *suite)
     if (!valid) FAIL("pipeline: the log does not say valid");
     unlink(tmp);
     (void)start; (void)serve;
+}
+
+/* meltmatch: the dry run on the fake DRM device; every flipped frame's words of every block are what mm_row_frame says */
+static void pipeline_mm(const char *suite)
+{
+    char tmp[256];
+    snprintf(tmp, sizeof tmp, "%s/glassine-epdlab-test-XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+    int fd = mkstemp(tmp);
+    if (fd < 0) { FAIL("mkstemp"); return; }
+    close(fd);
+    status_path = tmp;
+    plan p;
+    plan_make(&p, suite, 11, 1);
+    epd_stream_qos = -2;
+    epd_stream_host_flip = on_flip;
+    setenv("GLASSINE_EPDLAB_NOSETTLE", "1", 1);
+    const char *bad = NULL;
+    nflip = 0;
+    if (lab_compile(&p, &bad)) { FAIL("pipeline: %s", bad); return; }
+    int rc = lab_run(&p, wbf_path, 24);
+    if (rc) FAIL("pipeline: lab_run %d", rc);
+    const int n = __atomic_load_n(&nflip, __ATOMIC_ACQUIRE), T = epdlab.total;
+    static uint32_t want[FMAX][MM_NROW];
+    static uint16_t img[MM_NW];
+    for (int j = 0; j < T && j < FMAX; j++)
+        for (int r = 0; r < MM_NROW; r++) {
+            uint32_t h = 2166136261u;
+            mm_row_frame(r, j, img);
+            for (size_t k = 0; k < MM_NW; k++) h = (h ^ img[k]) * 16777619u;
+            want[j][r] = h;
+        }
+    int at = -1;
+    for (int o = 0; o + T <= n && at < 0; o++) {
+        int ok = 1;
+        for (int q = 0; q < T && ok; q++) ok = !memcmp(fmm[o + q], want[q], sizeof want[q]);
+        if (ok) at = o;
+    }
+    if (at < 0) FAIL("pipeline %s: the %d program frames of %d blocks are not in the %d flipped frames", suite, T, MM_NROW, n);
+    else printf("pipeline %s (dry, fake DRM): %d flipped frames; the %d program frames of %d blocks found at flip %d\n", suite, n, T, MM_NROW, at);
+    FILE *f = fopen(tmp, "r");
+    char line[512];
+    int valid = 0;
+    while (f && fgets(line, sizeof line, f)) valid |= !!strstr(line, "valid: every frame");
+    if (f) fclose(f);
+    if (!valid) FAIL("pipeline: the log does not say valid");
+    unlink(tmp);
 }
 
 /* judge + key: two judgments recorded and scored per condition and time */
@@ -1237,6 +1297,271 @@ static void meltrail_tests(const uint8_t *wbf, size_t wn)
     }
 }
 
+/* ---- meltmatch: the candidates, the plan, the picture, the programs (== the engine's frames), the picks ---- */
+static uint8_t mm_cont[PW * PH];
+static uint32_t mm_wf[EPD_WORDS];
+static long mm_driven;         /* the engine words compared that drive some pixel */
+
+/* the engine runs the update of rect r (mode, content mm_cont) to its end; its frame k's words over r against the block's frame a0 + k of
+ * region (row, pos: MM_CMAX = the bar); the differing words (the frames up to nfr, beyond the engine's last the lab's must be idle) */
+static long mm_engine_run(epd_engine *E, epd_rect r, int mode, int row, int nfr_min, int *nfr)
+{
+    const int line0 = EPD_DATA0 / EPD_LINE, col0 = EPD_DATA0 % EPD_LINE;
+    static uint16_t img[MM_NW];
+    const epd_rect b = mm_panel(row);
+    long diff = 0;
+    int f = 0, ed[2] = { 0, 0 };
+    epd_submit(E, r, mode, 0);
+    for (;;) {
+        const int more = epd_schedule(E) || !epd_idle(E);
+        if (!more && f >= nfr_min) break;
+        memcpy(mm_wf, E->tpl, sizeof mm_wf);
+        if (E->nrun > 0) { epd_render(E, mm_wf, ed); epd_advance(E, NULL, NULL); }
+        mm_row_frame(row, mm.a0 + f, img);
+        for (int ly = r.y - b.y; ly < r.y - b.y + r.h; ly++)
+            for (int q = (r.x - b.x) / 8; q < (r.x - b.x + r.w) / 8; q++) {
+                uint32_t ew = mm_wf[(size_t)(line0 + PH - 1 - (b.y + ly)) * EPD_LINE + col0 + b.x / 8 + q] & 0xFFFFu, iw = img[(size_t)ly * MM_WPL + q];
+                diff += ew != iw;
+                mm_driven += ew != 0;
+            }
+        if (++f > 400) break;
+    }
+    *nfr = f;
+    return diff;
+}
+
+static void meltmatch_tests(const uint8_t *wbf, size_t wn)
+{
+    /* the candidates */
+    int total = 0;
+    for (int r = 0; r < MM_NROW; r++) {
+        mm_cand c[MM_CMAX];
+        const int lv = mm_lvl[r], rl = mm_rail(lv), n = mm_cands(lv, c, MM_CMAX), n0 = own_n(rl, lv);
+        const char push = rl ? 'B' : 'W';
+        int today = 0, uniq = 1;
+        total += n;
+        if (n < 4 || n > MM_CMAX) FAIL("meltmatch %d: %d candidates", lv, n);
+        for (int i = 0; i < n; i++) {
+            const int len = (int)strlen(c[i].s);
+            if (len < 1 || len > MM_MAXLEN || len > EPD_MELT_SEQMAX) FAIL("meltmatch %d: %s has %d frames", lv, c[i].s, len);
+            if (c[i].s[0] != push) FAIL("meltmatch %d: %s does not start with a push frame", lv, c[i].s);
+            if (strspn(c[i].s, "WB0") != (size_t)len) FAIL("meltmatch %d: %s has a bad frame", lv, c[i].s);
+            if (fabs(mm_model(rl, c[i].s) - c[i].lvl) > 1e-9) FAIL("meltmatch %d: %s model level %.2f, listed %.2f", lv, c[i].s, mm_model(rl, c[i].s), c[i].lvl);
+            if (c[i].pure) { for (int k = 0; k < len; k++) if (c[i].s[k] != push) FAIL("meltmatch %d: %s is no pure count", lv, c[i].s); today += len == n0; }
+            else if (fabs(c[i].lvl - lv) > MM_REACH + 1e-9) FAIL("meltmatch %d: %s model level %.1f is out of reach", lv, c[i].s, c[i].lvl);
+            for (int j = 0; j < i; j++) if (!strcmp(c[i].s, c[j].s)) uniq = 0;
+        }
+        if (!uniq) FAIL("meltmatch %d: a candidate twice", lv);
+        if (today != 1) FAIL("meltmatch %d: today's count (%d frames) is %d times in the candidates", lv, n0, today);
+        /* pure ones come first (n - 1, n, n + 1), the first pure one never leaves the pixel where it is */
+        for (int i = 0; i < n && c[i].pure; i++) if (fabs(own_level(rl, (int)strlen(c[i].s)) - own_level(rl, 0)) < 0.5) FAIL("meltmatch %d: %s does nothing", lv, c[i].s);
+        /* at least one candidate each side of the target in the model (the pure ones alone may not bracket it) */
+        int lo = 0, hi = 0;
+        for (int i = 0; i < n; i++) { lo += c[i].lvl < lv - 0.5; hi += c[i].lvl > lv + 0.5; }
+        if (lv >= 14 && (!lo || !hi)) FAIL("meltmatch %d: the candidates do not bracket the target (%d below, %d above)", lv, lo, hi);
+    }
+    printf("meltmatch: %d candidates in %d rows (%d at least each); unique, <= %d frames, today's count among them, within reach of the target by the model\n", total, MM_NROW, 4, MM_MAXLEN);
+
+    /* the geometry: whole words, inside the view, the rows apart, clear of the photo marks, the labels in the free part */
+    for (int r = 0; r < MM_NROW; r++) {
+        int vx, vy;
+        mm_view(r, &vx, &vy);
+        const epd_rect b = mm_panel(r);
+        if (b.x % 8 || b.w % 8 || (vy + MM_BLH) % 8) FAIL("meltmatch row %d: not whole words (panel x %d)", r, b.x);
+        if (vx + MM_BLW > VW - 40 || vy + MM_BLH + 40 > fid_xy[2][1] || vx < 100) FAIL("meltmatch row %d: outside the free part of the view", r);
+        if (r && vy < MM_Y0 + (r - 1) * MM_YP + MM_BLH + 8 + 21) FAIL("meltmatch row %d: overlaps the labels of the row above", r);
+        if (b.x < 0 || b.x + b.w > PW || b.y + b.h > PH) FAIL("meltmatch row %d: outside the panel", r);
+    }
+    if (MM_WPL * 8 != MM_BLH || MM_CELL % 8 || MM_BAR % 8) FAIL("meltmatch: the block is not whole words");
+
+    /* the plan: deterministic, a permutation per row, another seed another order, written and read back the same */
+    plan p1, p2, p3, p4;
+    plan_make(&p1, "meltmatch", 7, 0); plan_make(&p2, "meltmatch", 7, 0); plan_make(&p3, "meltmatch", 8, 0);
+    if (memcmp(&p1, &p2, sizeof p1)) FAIL("meltmatch: a seed is not deterministic");
+    if (!memcmp(p1.mm_perm, p3.mm_perm, sizeof p1.mm_perm)) FAIL("meltmatch: two seeds, one order");
+    for (int r = 0; r < MM_NROW; r++) {
+        int seen[MM_CMAX] = { 0 };
+        for (int i = 0; i < p1.mm_n[r]; i++) { if (p1.mm_perm[r][i] < 0 || p1.mm_perm[r][i] >= p1.mm_n[r] || seen[p1.mm_perm[r][i]]++) FAIL("meltmatch row %d: not a permutation", r); }
+    }
+    {
+        char pp[256], jp[256];
+        const char *td = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
+        snprintf(pp, sizeof pp, "%s/glassine-epdlab-plan-XXXXXX", td);
+        snprintf(jp, sizeof jp, "%s/glassine-epdlab-judge-XXXXXX", td);
+        int f1 = mkstemp(pp), f2 = mkstemp(jp);
+        if (f1 < 0 || f2 < 0) { FAIL("mkstemp"); return; }
+        close(f1); close(f2);
+        unlink(jp);
+        plan_path = pp; judge_path = jp;
+        plan_write(&p1);
+        if (plan_read(&p4) || strcmp(p4.suite, "meltmatch") || p4.seed != 7 || memcmp(p4.mm_n, p1.mm_n, sizeof p1.mm_n) || memcmp(p4.mm_perm, p1.mm_perm, sizeof p1.mm_perm)) FAIL("meltmatch: the plan does not read back");
+        /* the picks: judge writes them, the last pick of a row wins, a bad call records nothing */
+        char *j1[] = { "t22", "c3", "t18", "c5", "t26", "c0" }, *j2[] = { "t22", "c2" }, *bad1[] = { "t23", "c1" }, *bad2[] = { "t22", "c9" }, *bad3[] = { "t22" }, *bad4[] = { "c1", "t22" };
+        char *b10[] = { "t10", "c1" };
+        if (judge(6, j1) || judge(2, j2) || judge(2, b10)) FAIL("meltmatch judge: a good call is refused");
+        if (judge(2, bad1) != 2 || judge(2, bad2) != 2 || judge(1, bad3) != 2 || judge(2, bad4) != 2) FAIL("meltmatch judge: a bad call is taken");
+        int pick[MM_NROW];
+        mm_picks(&p1, pick);
+        if (pick[2] != 2 || pick[4] != 5 || pick[0] != 0 || pick[6] != 1 || pick[1] != -1 || pick[3] != -1 || pick[5] != -1) FAIL("meltmatch judge: picks %d %d %d %d %d %d %d", pick[0], pick[1], pick[2], pick[3], pick[4], pick[5], pick[6]);
+        char line[512];
+        mm_pick_text(&p1, pick, line, sizeof line);
+        epd_melt_cfg cfg;
+        char err[160];
+        int ne = epd_melt_seq_parse(line, &cfg, err, sizeof err);
+        mm_cand c22[MM_CMAX], c18[MM_CMAX], c10[MM_CMAX];
+        mm_cands(22, c22, MM_CMAX); mm_cands(18, c18, MM_CMAX); mm_cands(10, c10, MM_CMAX);
+        char want[512];
+        snprintf(want, sizeof want, "22b:%s,18b:%s,10b:%s", c22[p1.mm_perm[2][1]].s, c18[p1.mm_perm[4][4]].s, c10[p1.mm_perm[6][0]].s);
+        if (ne != 3 || (strcmp(line, want) && (printf("%s != %s\n", line, want), 1))) FAIL("meltmatch: the picks' melt_seq line %s (%d entries): %s", line, ne, err);
+        else printf("meltmatch judge: ok (picks recorded, the last of a row wins, a bad call refused); key line %s\n", line);
+        key();
+        unlink(pp); unlink(jp);
+        plan_path = PLAN; judge_path = JUDGE;
+    }
+
+    /* the label image: the level digits at the left of each row, a number under every candidate, nothing of the 5 x 7 grid's labels */
+    {
+        static uint8_t g[PW * PH];
+        label_image(g, &p1);
+        for (int r = 0; r < MM_NROW; r++) {
+            int vx, vy, ink = 0, cellink = 0;
+            mm_view(r, &vx, &vy);
+            for (int y = 0; y < 30; y++) for (int x = 30; x < 100; x++) { int px = PW - 1 - (vy + MM_BAR + MM_CELL / 2 - 10 + y), py = x; ink += g[(size_t)py * PW + px] == 0; }
+            for (int k = 0; k < p1.mm_n[r]; k++)
+                for (int y = 0; y < 21; y++) for (int x = 0; x < 15; x++) { int px = PW - 1 - (vy + MM_BLH + 8 + y), py = vx + k * MM_PITCH + MM_CELL / 2 - 7 + x; cellink += g[(size_t)py * PW + px] == 0; }
+            if (ink < 60 || cellink < 30 * p1.mm_n[r]) FAIL("meltmatch row %d: labels missing (%d, %d black pixels)", r, ink, cellink);
+            for (int y = 0; y < 21; y++) for (int x = 0; x < 15; x++) { int px = PW - 1 - (vy + MM_BLH + 8 + y), py = vx + p1.mm_n[r] * MM_PITCH + MM_CELL / 2 - 7 + x; if (p1.mm_n[r] < MM_CMAX && g[(size_t)py * PW + px] == 0) { FAIL("meltmatch row %d: a label under an empty position", r); y = 99; break; } }
+        }
+        /* the digits 0, 8, 9 draw (the first labels had only 1-7 and A-E) */
+        int ok = 1;
+        for (const char *d = "0189"; *d; d++) { int ink = 0; for (int y = 0; y < 7; y++) for (int x = 0; x < 5; x++) ink += glyph_ink(*d, x, y); ok &= ink > 8; }
+        if (!ok) FAIL("meltmatch: a digit has no glyph");
+    }
+
+    /* the programs: the timeline, every pixel's phases against an independent decode, one-way arms */
+    for (int cfg = 0; cfg < 2; cfg++) {
+        plan pp;
+        plan_make(&pp, cfg ? "meltmatch" : "meltmatchtest", 5, 0);
+        if (mm_compile(&pp)) { FAIL("meltmatch: compile"); return; }
+        const int S = mm.c.steps, A = a2_b2w.n, per = A + mm.c.gap;
+        if (mm.a0 != 2 * mm.c.pre + S * per + mm.c.rest || mm.per != per) FAIL("meltmatch: timeline");
+        if (cfg && mm.len + 3 > 700) FAIL("meltmatch: %d frames, the suite should be short", mm.len + 3);
+        epd_wbf w;
+        uint8_t *gc;
+        epd_wbf_load(&w, wbf, wn);
+        const int ng = epd_wbf_frames(&w, EPD_GC16, epd_wbf_temp_index(&w, 24), &gc);
+        static uint16_t img[MM_NW];
+        long checked = 0;
+        for (int r = 0; r < MM_NROW; r++) {
+            const int lv = mm_lvl[r], rl = mm_rail(lv);
+            const int gr = melt_gray(lv);
+            /* the dither's white share in the bar and the cells is the level's */
+            long wh = 0, tot = 0;
+            for (int ly = 0; ly < MM_BLW; ly += 3)
+                for (int lx = 0; lx < MM_BLH; lx += 3) {
+                    if (mm_region(r, ly, lx) < 0) continue;
+                    tot++; wh += mm.rail[r][(size_t)(S - 1) * MM_NW + (size_t)ly * MM_WPL + lx / 8] >> (14 - 2 * (lx % 8)) & 1;
+                }
+            if (fabs((double)wh / tot - gr / 255.0) > 0.04) FAIL("meltmatch row %d: %.3f white, want %.3f", r, (double)wh / tot, gr / 255.0);
+            /* positions past n and the gaps between cells are not drawn */
+            for (int ly = 0; ly < MM_BLW; ly += 5)
+                for (int lx = 0; lx < MM_BLH; lx += 7) {
+                    const int reg = mm_region(r, ly, lx), mem = mm.mem[r][(size_t)ly * MM_WPL + lx / 8] >> (14 - 2 * (lx % 8)) & 3;
+                    if ((reg >= 0) != (mem == 3) || (reg < 0 && mem)) { FAIL("meltmatch row %d: membership at %d,%d", r, ly, lx); ly = MM_BLW; break; }
+                }
+            /* every frame of the run, sampled pixels */
+            for (int f = 0; f < mm.len + 2; f++) {
+                mm_row_frame(r, f, img);
+                for (int ly = 1; ly < MM_BLW; ly += 11)
+                    for (int lx = 0; lx < MM_BLH; lx += 5) {
+                        const int reg = mm_region(r, ly, lx);
+                        const int got = img[(size_t)ly * MM_WPL + lx / 8] >> (14 - 2 * (lx % 8)) & 3;
+                        if (reg < 0) { if (got) { FAIL("meltmatch row %d: drives a pixel that is not in use at frame %d", r, f); f = mm.len; break; } continue; }
+                        int bits[32], want = 0;
+                        for (int st = 0; st < S; st++) {
+                            const int rank = epd_dither_rank(lx % MM_CELL + (S - 1 - st) * MELT_DX, ly % MM_PITCH, EPD_DITHER_BLUE) * 255 >> 12;
+                            bits[st] = gr > rank;
+                        }
+                        const int rail = bits[S - 1];
+                        if (f < 2 * mm.c.pre) want = f % 2 ? 0 : 2;
+                        else if (f < mm.a0 - mm.c.rest) {
+                            const int hf = f - 2 * mm.c.pre, st = hf / per, o = hf % per, prev = st ? bits[st - 1] : 1;
+                            if (o < A && prev != bits[st]) want = bits[st] ? a2_b2w.ph[o] : a2_w2b.ph[o];
+                        } else if (f >= mm.a0) {
+                            const int o = f - mm.a0;
+                            if (reg == 1 + 0 && 0) want = 0;
+                            if (lx >= MM_CELL) {                        /* the bar: the waveform's GC16 rail -> level */
+                                want = o < ng ? gc[o * 1024 + (lv << 5 | (rail ? 30 : 0))] & 3 : 0;
+                            } else {
+                                const char *cs = mm.cand[r][mm.perm[r][reg - 1]].s;
+                                const int len = (int)strlen(cs);
+                                if (!rl) {                              /* dark: black the sequence, white the A2 to black and the sequence */
+                                    const int oo = rail ? o - A : o;
+                                    if (rail && o < A) want = a2_w2b.ph[o];
+                                    else if (oo >= 0 && oo < len) want = cs[oo] == 'W' ? 2 : cs[oo] == 'B' ? 1 : 0;
+                                } else if (rail) want = o < len ? (cs[o] == 'W' ? 2 : cs[o] == 'B' ? 1 : 0) : 0;      /* light: white the sequence */
+                                else { uint8_t d[EPD_MELT_SEQMAX]; const int nd = epd_melt_seq_of(NULL, 0, lv, d); want = o < nd ? d[o] : 0; }   /* black: today's count */
+                            }
+                        }
+                        if (got != want) { FAIL("meltmatch row %d pixel (%d,%d) frame %d: phase %d, want %d", r, ly, lx, f, got, want); f = mm.len + 5; break; }
+                        checked++;
+                    }
+            }
+        }
+        free(gc);
+        printf("meltmatch %s: history %d steps of %d frames, pre %d pulses, rest %d, arm at frame %d, run %d frames; %ld sampled pixel programs ok\n",
+               cfg ? "meltmatch" : "meltmatchtest", S, per, mm.c.pre, mm.c.rest, mm.a0, mm.len, checked);
+    }
+
+    /* the engine's own frames: every candidate cell is the EPD_MELT update with melt_seq set to its sequence, the bar the GC16, frame for frame */
+    {
+        plan pp;
+        plan_make(&pp, "meltmatchtest", 9, 0);
+        if (mm_compile(&pp)) { FAIL("meltmatch: compile"); return; }
+        static epd_engine E;
+        long diff = 0;
+        int runs = 0;
+        for (int r = 0; r < MM_NROW; r++) {
+            const int lv = mm_lvl[r], rl = mm_rail(lv), S = mm.c.steps;
+            const epd_rect b = mm_panel(r);
+            for (int pos = 0; pos <= mm.n[r]; pos++) {
+                const int bar = pos == mm.n[r];
+                const epd_rect rg = bar ? (epd_rect){ b.x + MM_CELL, b.y, MM_BAR, MM_BLW } : (epd_rect){ b.x, b.y + pos * MM_PITCH, MM_CELL, MM_CELL };
+                if (epd_init(&E, wbf, wn, 24)) { FAIL("meltmatch: engine"); return; }
+                epd_assume(&E, 30);
+                memset(mm_cont, 255, sizeof mm_cont);
+                epd_set_content(&E, mm_cont, PW);
+                /* the pixels on their rails: the A2 from white to the final dither (only the black pixels drive) */
+                for (int ly = rg.y - b.y; ly < rg.y - b.y + rg.h; ly++)
+                    for (int lx = rg.x - b.x; lx < rg.x - b.x + rg.w; lx++)
+                        mm_cont[(size_t)(b.y + ly) * PW + b.x + lx] = mm.rail[r][(size_t)(S - 1) * MM_NW + (size_t)ly * MM_WPL + lx / 8] >> (14 - 2 * (lx % 8)) & 1 ? 255 : 0;
+                int nfr;
+                mm_engine_run(&E, rg, EPD_A2, r, 0, &nfr);
+                for (int ly = rg.y - b.y; ly < rg.y - b.y + rg.h; ly++)
+                    for (int lx = rg.x - b.x; lx < rg.x - b.x + rg.w; lx++) mm_cont[(size_t)(b.y + ly) * PW + b.x + lx] = (uint8_t)melt_gray(lv);
+                char sq[EPD_MELT_SEQMAX + 8];
+                snprintf(sq, sizeof sq, "%d%c:%s", lv, rl ? 'w' : 'b', bar ? "" : mm.cand[r][mm.perm[r][pos]].s);
+                if (epd_melt_seq_set(sq, NULL, 0) < 0) { FAIL("meltmatch: melt_seq %s refused", sq); return; }
+                /* (the engine's frames over the A2 are not compared: mm_row_frame(.., a0 + k) is the arm; the engine run starts at its first arm frame) */
+                int nf = 0;
+                long d = mm_engine_run(&E, rg, bar ? EPD_GC16 : EPD_MELT, r, 1, &nf);
+                (void)nf;
+                if (d) FAIL("meltmatch row %d %s: %ld words differ from the engine's frames", r, bar ? "bar" : sq, d);
+                diff += d; runs++;
+                epd_melt_seq_set("", NULL, 0);
+                for (int ly = rg.y - b.y; ly < rg.y - b.y + rg.h && !bar; ly += 37) {   /* (and the engine ends on the level) */
+                    for (int lx = rg.x - b.x; lx < rg.x - b.x + rg.w; lx += 29)
+                        if (epd_px_level(&E, (size_t)(b.y + ly) * PW + b.x + lx) != lv) { FAIL("meltmatch row %d %s: a pixel does not end on level %d", r, sq, lv); ly = 1 << 20; break; }
+                }
+                epd_free(&E);
+            }
+        }
+        printf("meltmatch vs engine: %d runs (every candidate cell as the engine's EPD_MELT with melt_seq set, every bar as its GC16), %ld words differ, %ld of the engine's words drive\n", runs, diff, mm_driven);
+        if (mm_driven < 100000) FAIL("meltmatch vs engine: only %ld driven words compared", mm_driven);
+    }
+    epd_melt_seq_set("", NULL, 0);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) { fprintf(stderr, "usage: %s <waveform.wbf (shake)>\n", argv[0]); return 2; }
@@ -1429,6 +1754,7 @@ int main(int argc, char **argv)
     dc_tests();
     dcleak_tests(wbf, n);
     melt_tests(wbf, n);
+    meltmatch_tests(wbf, n);
 
     /* 4: the plans: every suite fills all cells, by its counts, shuffled by the seed */
     const char *su[] = { "static", "arrival", "grey", "grey2", "topup", "heal", "dc", "dctest", "melt", "melttest", "melthist", "melthisttest", "meltshake", "meltshaketest", "meltstrength", "meltstrengthtest", "meltdark", "meltdarktest", "meltdark2", "meltdark2test", "meltrail", "meltrailtest", "dcleak", "dcleaktest", "dcdrainoff", "dcdrainburst", "dcdrainscan", "dcdrainofftest", "dcdrainbursttest", "dcdrainscantest" };
@@ -1470,6 +1796,7 @@ int main(int argc, char **argv)
     pipeline("meltdarktest");
     pipeline("meltdark2test");
     pipeline("meltrailtest");
+    pipeline_mm("meltmatchtest");
     printf(bad ? "epdlab: FAILED\n" : "epdlab: ok\n");
     return bad != 0;
 }

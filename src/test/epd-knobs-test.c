@@ -230,7 +230,7 @@ static int compare(const char *cmd, epd_stream *eng)
     lines++;
     int bad = ca != umin_calls || la != umin_last;
     for (int i = 0; i < NK; i++)
-        if (a[i] != b[i]) {
+        if (a[i] != b[i] && epd_ctl_knobs[i].p != &epd_melt_seq_n) {       /* (melt_seq's variable counts the process's override entries: epd_melt_seq_set, its own test) */
             if (!bad) FAIL("\"%s\"%s: %s %d (was %d), the table %d", cmd, eng ? " (stream open)" : "", epd_ctl_knobs[i].var, a[i], s0[i], b[i]);
             bad = 1;
         }

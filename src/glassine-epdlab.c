@@ -76,6 +76,11 @@
  *            cell's own history leaves). 5 cells each. Judge t0 only: do ghosts of the scrolled text remain,
  *            and does the cell look like one system?
  *   meltrailtest  the meltrail suite, seconds long (a pipeline check)
+ *   meltmatch which frame sequence lands a grey like the GC16 does? Per target level (26 24 22 20 18 14 10) a bar the
+ *            GC16 paints (from the same A2 history to the level) and under it a row of candidate cells, each melted by
+ *            its own short sequence of W / B / 0 frames (the engine's melt_seq). No grid of conditions: judge names the
+ *            candidate closest to its bar per target (`judge t22 c3 t18 c5`); the key prints the picks as melt_seq=
+ *   meltmatchtest the meltmatch suite, seconds long (a pipeline check)
  *   dc       (the new one) from the calibrated white. C: nothing (4). Dn: a white-ward
  *            imbalance of n frames on a white pixel, as isolated single white pulses
  *            (one white frame, DC_GAP idle: the hammer's shape), n = 1000, 5000, 20000,
@@ -260,6 +265,124 @@ static int is_melt(const char *suite)
 static int is_rail(const char *suite) { return !strncmp(suite, "meltrail", 8); }
 static int is_dcleak(const char *suite) { return !strncmp(suite, "dcleak", 6) || !strncmp(suite, "dcdrain", 7); }     /* (dcdrain: the same cells, below) */
 
+/* ---- the meltmatch suite's targets and candidates ---------------------------------- */
+
+/* The question: the melt's counts land too dark (from black 1 / 2 / 3 white frames reach about 12 / 17 / 21 for the
+ * targets 14 / 18 / 22), while the GC16 reaches its greys with mixed sequences. Which short sequence of W (white),
+ * B (black) and 0 (idle) frames lands a target like the GC16 does? One row per target level: a bar the GC16 paints
+ * (from the same history to the level: the daemon's run_end=gc16), and directly under it up to MM_CMAX candidate cells,
+ * each melted by a sequence of its own (the engine's melt_seq for that level and rail). The user names the candidate
+ * closest to its bar per row; the key prints the picks as the melt_seq= line. */
+#define MM_NROW 7
+#define MM_CMAX 8
+static const int mm_lvl[MM_NROW] = { 26, 24, 22, 20, 18, 14, 10 };      /* the rows, top of the view first */
+static int is_mm(const char *suite) { return !strcmp(suite, "meltmatch") || !strcmp(suite, "meltmatchtest"); }
+/* a light target (24 and up) is varied from the white rail ("w": it gets black frames), a dark one from black ("b":
+ * white frames; a pixel on white goes to black with the A2 first, the DBK step) */
+static int mm_rail(int lv) { return lv > EPD_MELT_DARK_MAX; }
+
+/* The candidates are proposed with a simple model of the own curves (epd-melt.h); it only proposes, the eye decides.
+ * Latent position u along the rail's own curve (frames from the rail): a push frame (W from black, B from white)
+ * adds 1, a pull frame (the other colour) takes back MM_BETA of one, an idle frame changes nothing, u >= 0; the
+ * level is the curve at u. Pure counts (n frames) are the curve itself, so today's count is its own candidate.
+ * The candidates of a target T from the rail:
+ *   1. the pure counts n - 1, n (today's: epd_own_n), n + 1, left out where one frame does nothing (the curve from
+ *      white is flat for the first frame: one black frame leaves the pixel white);
+ *   2. mixed sequences (a push first, up to MM_MAXLEN frames, at most 2 pulls, at most 1 idle, at most 6 pushes, never
+ *      two pulls in a row) whose model level is within MM_REACH of T, nearest first (then shorter, fewer pulls),
+ *      one for each shape: its counts (pushes / pulls / idles) and where the first pull or idle stands (early =
+ *      frame 1 or 2, late = the last frame, else middle); at most 3 on each side of T, at most 1 with an idle. */
+#define MM_BETA 0.5
+#define MM_MAXLEN 8
+#define MM_REACH 3.5
+typedef struct { char s[EPD_MELT_SEQMAX + 1]; double lvl; int pure; } mm_cand;
+
+static double mm_model(int rail, const char *s)
+{
+    const char push = rail ? 'B' : 'W';
+    double u = 0;
+    for (; *s; s++) {
+        if (*s == push) u += 1;
+        else if (*s != '0') { u -= MM_BETA; if (u < 0) u = 0; }
+    }
+    return epd_own_levelf(rail, u);
+}
+
+typedef struct { char s[MM_MAXLEN + 1]; double d; int len, nq; } mm_pool;
+static int mm_cmp(const void *a, const void *b)
+{
+    const mm_pool *x = a, *y = b;
+    if (x->d < y->d - 1e-9) return -1;
+    if (x->d > y->d + 1e-9) return 1;
+    if (x->len != y->len) return x->len - y->len;
+    if (x->nq != y->nq) return x->nq - y->nq;
+    return strcmp(x->s, y->s);
+}
+
+/* the candidates of level lv (even 2..28), at most max, into out; returns how many. The first of them with .pure and
+ * the count epd_own_n gives is today's */
+static int mm_cands(int lv, mm_cand *out, int max)
+{
+    const int rail = mm_rail(lv);
+    const char push = rail ? 'B' : 'W', pull = rail ? 'W' : 'B';
+    const int n0 = epd_own_n(rail, lv);
+    int n = 0;
+    for (int k = n0 - 1; k <= n0 + 1 && n < max; k++) {
+        if (k < 1 || fabs(epd_own_level(rail, k) - epd_own_level(rail, 0)) < 0.5) continue;
+        memset(&out[n], 0, sizeof out[n]);
+        memset(out[n].s, push, (size_t)k);
+        out[n].lvl = epd_own_level(rail, k);
+        out[n++].pure = 1;
+    }
+    static mm_pool pool[8000];
+    int np = 0;
+    for (int len = 2; len <= MM_MAXLEN; len++) {
+        int total = 1;
+        for (int i = 0; i < len; i++) total *= 3;
+        for (int code = 0; code < total; code++) {
+            char t[MM_MAXLEN + 1];
+            int c = code, npu = 0, nq = 0, ni = 0, bad = 0;
+            for (int i = 0; i < len; i++, c /= 3) {
+                const int d = c % 3;          /* 0 push, 1 pull, 2 idle */
+                t[i] = d == 0 ? push : d == 1 ? pull : '0';
+                npu += d == 0; nq += d == 1; ni += d == 2;
+                if (i && d == 1 && t[i - 1] == pull) bad = 1;
+            }
+            t[len] = 0;
+            if (bad || t[0] != push || t[len - 1] == '0' || nq > 2 || ni > 1 || npu > 6 || (!nq && !ni)) continue;
+            if (np >= (int)(sizeof pool / sizeof *pool)) break;
+            memcpy(pool[np].s, t, (size_t)len + 1);
+            pool[np].d = fabs(mm_model(rail, t) - lv);
+            pool[np].len = len; pool[np].nq = nq;
+            np++;
+        }
+    }
+    qsort(pool, (size_t)np, sizeof *pool, mm_cmp);
+    char seen[MM_MAXLEN + 1][3][2][3];
+    memset(seen, 0, sizeof seen);
+    int below = 0, above = 0, idle = 0;
+    for (int i = 0; i < np && n < max; i++) {
+        const mm_pool *q = &pool[i];
+        if (q->d > MM_REACH) break;
+        int j = 0, npu = 0, nq = 0, ni = 0;
+        for (const char *c = q->s; *c; c++) { npu += *c == push; nq += *c == pull; ni += *c == '0'; }
+        while (q->s[j] == push) j++;
+        const int pos = j <= 2 ? 0 : j >= q->len - 1 ? 2 : 1;
+        const double l = mm_model(rail, q->s);
+        if (ni && idle) continue;
+        if (l < lv - 0.05 && below >= 3) continue;
+        if (l > lv + 0.05 && above >= 3) continue;
+        if (seen[npu][nq][ni][pos]) continue;
+        seen[npu][nq][ni][pos] = 1;
+        below += l < lv - 0.05; above += l > lv + 0.05; idle += ni > 0;
+        memset(&out[n], 0, sizeof out[n]);
+        memcpy(out[n].s, q->s, (size_t)q->len + 1);
+        out[n].lvl = l;
+        n++;
+    }
+    return n;
+}
+
 /* ---- the plan --------------------------------------------------------------- */
 
 typedef struct {
@@ -267,6 +390,8 @@ typedef struct {
     unsigned seed;
     int dry;
     char cond[NCELL][8];        /* by cell: column-major index c * NROW + r */
+    int mm_n[MM_NROW];          /* meltmatch: the candidates of a target row, and the order they stand in (position -> candidate) */
+    int mm_perm[MM_NROW][MM_CMAX];
 } plan;
 
 static void label(int i, char out[3]) { out[0] = (char)('A' + i / NROW); out[1] = (char)('1' + i % NROW); out[2] = 0; }
@@ -281,10 +406,24 @@ static int label_index(const char *l)
 static int plan_make(plan *p, const char *suite, unsigned seed, int dry)
 {
     const cond *cs = suite_of(suite);
-    if (!cs) return -1;
+    if (!cs && !is_mm(suite)) return -1;
     memset(p, 0, sizeof *p);
     snprintf(p->suite, sizeof p->suite, "%s", suite);
     p->seed = seed; p->dry = dry;
+    if (!cs) {                  /* meltmatch: no cells of conditions; per target row the candidates in a shuffled order (blind) */
+        for (int i = 0; i < NCELL; i++) snprintf(p->cond[i], sizeof p->cond[0], "-");
+        srand(seed);
+        for (int r = 0; r < MM_NROW; r++) {
+            mm_cand c[MM_CMAX];
+            p->mm_n[r] = mm_cands(mm_lvl[r], c, MM_CMAX);
+            for (int i = 0; i < p->mm_n[r]; i++) p->mm_perm[r][i] = i;
+            for (int i = p->mm_n[r] - 1; i > 0; i--) {
+                int j = rand() % (i + 1), t = p->mm_perm[r][i];
+                p->mm_perm[r][i] = p->mm_perm[r][j]; p->mm_perm[r][j] = t;
+            }
+        }
+        return 0;
+    }
     int k = 0;
     for (const cond *c = cs; c->name; c++)
         for (int j = 0; j < c->n; j++) {
@@ -313,6 +452,12 @@ static int plan_write(const plan *p)
         fprintf(f, "\nbandpx %d\n", MELT_BAND);
     }
     for (int i = 0; i < NCELL; i++) { char l[3]; label(i, l); fprintf(f, "cell %s %s\n", l, p->cond[i]); }
+    if (is_mm(p->suite))        /* meltmatch: "mm ROW LEVEL N P0 P1 ...": the candidate standing at each position of the row */
+        for (int r = 0; r < MM_NROW; r++) {
+            fprintf(f, "mm %d %d %d", r, mm_lvl[r], p->mm_n[r]);
+            for (int i = 0; i < p->mm_n[r]; i++) fprintf(f, " %d", p->mm_perm[r][i]);
+            fprintf(f, "\n");
+        }
     return fclose(f);
 }
 
@@ -321,10 +466,18 @@ static int plan_read(plan *p)
     FILE *f = fopen(plan_path, "r");
     if (!f) return -1;
     memset(p, 0, sizeof *p);
-    char line[128], a[16], b[8];
-    int n = 0;
+    char line[160], a[16], b[8];
+    int n = 0, nmm = 0;
     while (fgets(line, sizeof line, f)) {
         if (sscanf(line, "suite %23s", p->suite) == 1) continue;
+        int mr, ml, mn, off = 0;
+        if (sscanf(line, "mm %d %d %d %n", &mr, &ml, &mn, &off) >= 3 && mr >= 0 && mr < MM_NROW && ml == mm_lvl[mr] && mn > 0 && mn <= MM_CMAX) {
+            const char *q = line + off;
+            int i = 0;
+            for (; i < mn; i++) { char *e; long v = strtol(q, &e, 10); if (e == q || v < 0 || v >= mn) break; p->mm_perm[mr][i] = (int)v; q = e; }
+            if (i == mn) { p->mm_n[mr] = mn; nmm++; }
+            continue;
+        }
         if (sscanf(line, "seed %u", &p->seed) == 1) continue;
         if (sscanf(line, "dry %d", &p->dry) == 1) continue;
         if (sscanf(line, "cell %15s %7s", a, b) == 2) {
@@ -333,7 +486,7 @@ static int plan_read(plan *p)
         }
     }
     fclose(f);
-    return n == NCELL ? 0 : -1;
+    return n == NCELL && (!is_mm(p->suite) || nmm == MM_NROW) ? 0 : -1;
 }
 
 /* ---- programs ----------------------------------------------------------------- */
@@ -722,6 +875,7 @@ static int m_rnet[2][MBX], m_rpay[2][MBX];      /* R4's cell: its net drive (whi
 static int dk_g0;                       /* DG16: the common start of the GC16 (frames after a0) */
 static int dk2_g0;                      /* meltdark2: the same for every GC16 arm there (>= dk_g0, so DG16 stays meltdark's unless a long A2 forces more) */
 static seq m_rset[2];                   /* R: the GC16 white -> the rail (0 black, 1 white) */
+static seq mm_bar_src[MM_NROW][2];      /* meltmatch: the GC16's rail -> the row's level, the bar's drive */
 static int melt_g;                      /* the GC16's length in frames */
 static int melt_ok;
 
@@ -753,6 +907,11 @@ static int melt_load(const epd_wbf *w, int temp)
     if (ng <= 0) return -1;
     melt_tab(g, ng, m_arm);
     melt_g = ng;
+    for (int r = 0; r < MM_NROW; r++)
+        for (int rail = 0; rail < 2; rail++) {
+            mm_bar_src[r][rail].n = 0;
+            for (int k = 0; k < ng; k++) put(&mm_bar_src[r][rail], g[k * 1024 + (mm_lvl[r] << 5 | (rail ? 30 : 0))] & 3, 1);
+        }
     for (int rail = 0; rail < 2; rail++) {
         m_rset[rail].n = 0;
         for (int k = 0; k < ng; k++) put(&m_rset[rail], g[k * 1024 + ((rail ? 30 : 0) << 5 | 30)] & 3, 1);
@@ -1045,6 +1204,8 @@ static const char *judge_ask(const char *suite)
 {
     if (is_dcleak(suite))
         return "rank the cells by how strong a patch each shows against the cells around it, strongest first, named after the time: `judge mid LABEL...` for the left halves (the mid grey), `judge light LABEL...` for the right halves (the light grey); a cell not named shows no patch";
+    if (is_mm(suite))
+        return "per target row (the level at its left) the candidate number under the cells whose grey is closest to the bar above it: `judge t22 c3 t18 c5 ...` (c0: none of them; a row not named is not judged)";
     if (is_rail(suite))
         return "the labels whose cells show a ghost of the scrolled text, a flash of the white or black areas, or two systems at once (the greys and the black/white behaving differently); a ranking from the calmest cell down helps";
     if (!strncmp(suite, "meltstrength", 12) || !strncmp(suite, "meltdark", 8))
@@ -1145,6 +1306,8 @@ static const struct { char c; uint8_t row[7]; } gl[] = {
     { '2', { 0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f } }, { '3', { 0x1f, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0e } },
     { '4', { 0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02 } }, { '5', { 0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e } },
     { '6', { 0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e } }, { '7', { 0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08 } },
+    { '0', { 0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e } }, { '8', { 0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e } },
+    { '9', { 0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c } },
 };
 
 static int glyph_ink(char c, int gx, int gy)
@@ -1172,6 +1335,7 @@ static void view_fill(uint8_t *g, int vx, int vy, int w, int h, uint8_t v)
         }
 }
 
+static void mm_labels(uint8_t *g, const plan *p);
 /* the label image (panel order): white, black labels 24 px below each cell,
  * the photo marks */
 static void label_image(uint8_t *g, const plan *p)
@@ -1180,6 +1344,7 @@ static void label_image(uint8_t *g, const plan *p)
     for (int k = 0; k < 4; k++) view_fill(g, fid_xy[k][0], fid_xy[k][1], FID, FID, 0);
     for (int k = 0; k < 16; k++) view_fill(g, STRIP_X + k * STRIP_W, STRIP_Y, STRIP_W, STRIP_H, (uint8_t)(255 - 17 * k));
     const int sc = 3;
+    if (p && is_mm(p->suite)) { mm_labels(g, p); return; }
     for (int i = 0; i < NCELL; i++) {
         char l[3];
         if (p && !strcmp(p->cond[i], "-")) continue;      /* (an empty cell: no label) */
@@ -1197,6 +1362,192 @@ static void label_image(uint8_t *g, const plan *p)
     }
 }
 
+/* ---- the meltmatch suite ------------------------------------------------------ */
+
+/* The picture: MM_NROW blocks down the view, one per target level (mm_lvl), each MM_BLW px wide (view x from MM_X0) and
+ * MM_BLH high: the reference bar on top (MM_BAR px, the whole width), directly under it the candidate cells (MM_CELL
+ * px square, MM_PITCH apart, the first n of the row). Every pixel of the bar and of the cells is the dithered picture of
+ * the row's level (epd-dither.h, blue noise, the daemon's default; block coordinates mod 64, a cell's own: the same
+ * pixels in every cell). The program, all rows in parallel frame by frame, is meltrail's preamble without the text:
+ *   pre      MM_PRE isolated white pulses on every pixel (one white frame, one idle: the hammer's shape);
+ *   history  MM_STEPS A2 drives, one per period (the A2's length + MM_GAP idle frames): step 0 from the calibrated
+ *            white to the dither, every next step the pattern shifted MELT_DX px (a scroll's A2 steps), ending on the
+ *            unshifted pattern: every pixel on its rail;
+ *   rest     MM_REST idle frames (~0.3 s);
+ *   arm      at the same frame for every cell and bar: the bar the waveform's GC16 rail -> level, a cell its
+ *            candidate's sequence. From the pixel's rail: a dark row's cell from black the sequence, from white the
+ *            panel's uncut A2 to black (the DBK step) and then the sequence; a light row's cell from white the
+ *            sequence, from black today's count of white frames (the table of the engine, epd_melt_seq_of). */
+#define MM_CELL 144
+#define MM_PITCH 152
+#define MM_BAR 48
+#define MM_BLH (MM_BAR + MM_CELL)
+#define MM_BLW (7 * MM_PITCH + MM_CELL)
+#define MM_WPL (MM_BLH / 8)             /* words per line of a block (a line: one view x) */
+#define MM_NW ((size_t)MM_BLW * MM_WPL)
+#define MM_X0 148
+#define MM_Y0 8
+#define MM_YP 248                       /* a multiple of 8: panel x = PW - view y */
+typedef struct { int steps, gap, rest, pre; } mm_cfg;
+static const mm_cfg mm_cfg_full = { 16, 6, 24, 12 }, mm_cfg_test = { 4, 2, 4, 3 };
+static struct {
+    mm_cfg c;
+    int per, a0, len;                   /* the history's period, the arm's first frame, the run's length (frames) */
+    int n[MM_NROW];                     /* candidates per row */
+    uint16_t *mem[MM_NROW];             /* the pixels in use (field mask 3), one word per MM_WPL words of a line */
+    uint16_t *rail[MM_NROW];            /* [step][..]: the pixels on the white rail after the step */
+    int nrail;                          /* steps allocated */
+    seq arm[MM_NROW][MM_CMAX + 1][2];   /* [row][position, MM_CMAX = the bar][rail of the pixel when the arm starts] */
+    mm_cand cand[MM_NROW][MM_CMAX];     /* the row's candidates (by candidate index; the plan says where each stands) */
+    int perm[MM_NROW][MM_CMAX];
+} mm;
+
+static void mm_view(int row, int *vx, int *vy) { *vx = MM_X0; *vy = MM_Y0 + row * MM_YP; }
+static epd_rect mm_panel(int row)       /* the block's panel rect: x = PW - (view y + MM_BLH), y = view x */
+{
+    int vx, vy;
+    mm_view(row, &vx, &vy);
+    return (epd_rect){ PW - (vy + MM_BLH), vx, MM_BLH, MM_BLW };
+}
+/* the pixel (ly: view x offset, lx: panel x offset) of a block: -1 outside, 0 the bar, 1 + k the candidate position k */
+static int mm_region(int row, int ly, int lx)
+{
+    if (lx >= MM_CELL) return 0;
+    const int k = ly / MM_PITCH;
+    return ly % MM_PITCH < MM_CELL && k < mm.n[row] ? 1 + k : -1;
+}
+static int mm_bit(int row, int ly, int lx, int s)       /* the dither's rail (1 white) of a pixel after history step s */
+{
+    const int rank = epd_dither_rank(lx % MM_CELL + (mm.c.steps - 1 - s) * MELT_DX, ly % MM_PITCH, EPD_DITHER_BLUE) * 255 >> 12;
+    return melt_gray(mm_lvl[row]) > rank;
+}
+static uint16_t mm_p(int ph) { return ph == 1 ? 0x5555 : ph == 2 ? 0xAAAA : 0; }
+static int mm_ph(const seq *q, int o) { return o >= 0 && o < q->n ? q->ph[o] : 0; }
+
+static void mm_free(void)
+{
+    for (int r = 0; r < MM_NROW; r++) { free(mm.mem[r]); free(mm.rail[r]); mm.mem[r] = mm.rail[r] = NULL; }
+}
+
+/* the picture's maps and the arms of a plan; 0, or -1 (no memory, or the waveform's tables are not loaded) */
+static int mm_compile(const plan *p)
+{
+    if (!melt_ok || a2_b2w.n <= 0 || a2_b2w.n != a2_w2b.n) return -1;
+    mm_free();
+    mm.c = !strcmp(p->suite, "meltmatchtest") ? mm_cfg_test : mm_cfg_full;
+    mm.per = a2_b2w.n + mm.c.gap;
+    mm.a0 = 2 * mm.c.pre + mm.c.steps * mm.per + mm.c.rest;
+    mm.len = 0;
+    for (int r = 0; r < MM_NROW; r++) {
+        const int lv = mm_lvl[r], rl = mm_rail(lv);
+        mm.n[r] = p->mm_n[r];
+        if (mm_cands(lv, mm.cand[r], MM_CMAX) != mm.n[r]) return -1;
+        memcpy(mm.perm[r], p->mm_perm[r], sizeof mm.perm[r]);
+        mm.mem[r] = calloc(MM_NW, sizeof(uint16_t));
+        mm.rail[r] = calloc(MM_NW * (size_t)mm.c.steps, sizeof(uint16_t));
+        if (!mm.mem[r] || !mm.rail[r]) { mm_free(); return -1; }
+        for (int ly = 0; ly < MM_BLW; ly++)
+            for (int lx = 0; lx < MM_BLH; lx++) {
+                if (mm_region(r, ly, lx) < 0) continue;
+                const size_t i = (size_t)ly * MM_WPL + lx / 8;
+                const uint16_t m = (uint16_t)(3 << (14 - 2 * (lx % 8)));
+                mm.mem[r][i] |= m;
+                for (int st = 0; st < mm.c.steps; st++) if (mm_bit(r, ly, lx, st)) mm.rail[r][(size_t)st * MM_NW + i] |= m;
+            }
+        for (int rail = 0; rail < 2; rail++) {
+            seq *q = &mm.arm[r][MM_CMAX][rail];     /* the bar: the GC16 */
+            q->n = 0;
+            cat(q, &mm_bar_src[r][rail]);
+            if (q->n > mm.len) mm.len = q->n;
+        }
+        for (int pos = 0; pos < mm.n[r]; pos++) {
+            seq t = { 0 };
+            for (const char *c = mm.cand[r][mm.perm[r][pos]].s; *c; c++) put(&t, *c == 'W' ? 2 : *c == 'B' ? 1 : 0, 1);
+            for (int rail = 0; rail < 2; rail++) {
+                seq *q = &mm.arm[r][pos][rail];
+                q->n = 0;
+                if (!rl) { if (rail) cat(q, &a2_w2b); cat(q, &t); }     /* dark: from black the sequence, from white the A2 to black first */
+                else if (rail) cat(q, &t);                              /* light: from white the sequence, from black today's count */
+                else { uint8_t def[EPD_MELT_SEQMAX]; const int nd = epd_melt_seq_of(NULL, 0, lv, def); for (int i = 0; i < nd; i++) put(q, def[i], 1); }
+                if (q->n > mm.len) mm.len = q->n;
+            }
+            free(t.ph);
+        }
+    }
+    mm.len += mm.a0;
+    return 0;
+}
+
+/* the words of a row's block at frame f (MM_BLW lines of MM_WPL words, pixel x at shift 14 - 2 * (x % 8)); 0 if it drives nothing */
+static int mm_row_frame(int row, int f, uint16_t *out)
+{
+    const uint16_t *mem = mm.mem[row];
+    int any = 0;
+    memset(out, 0, MM_NW * sizeof *out);
+    if (f < 0) return 0;
+    if (f < 2 * mm.c.pre) {                       /* the white pulses */
+        if (f & 1) return 0;
+        for (size_t i = 0; i < MM_NW; i++) out[i] = mem[i] & 0xAAAA;
+        return 1;
+    }
+    const int hf = f - 2 * mm.c.pre;
+    if (hf < mm.c.steps * mm.per) {               /* the A2 history */
+        const int st = hf / mm.per, o = hf % mm.per;
+        if (o >= a2_b2w.n) return 0;
+        const uint16_t up = mm_p(a2_b2w.ph[o]), dn = mm_p(a2_w2b.ph[o]);
+        const uint16_t *now = mm.rail[row] + (size_t)st * MM_NW, *prev = st ? now - MM_NW : NULL;
+        for (size_t i = 0; i < MM_NW; i++) {
+            const uint16_t pv = prev ? prev[i] : mem[i];
+            out[i] = (uint16_t)(((now[i] & ~pv & mem[i]) & up) | ((~now[i] & pv & mem[i]) & dn));
+            any |= out[i];
+        }
+        return any != 0;
+    }
+    if (f < mm.a0) return 0;
+    const int o = f - mm.a0;
+    const uint16_t *fin = mm.rail[row] + (size_t)(mm.c.steps - 1) * MM_NW;
+    for (int pos = 0; pos <= mm.n[row] && pos <= MM_CMAX; pos++) {
+        const int bar = pos == mm.n[row], sp = bar ? MM_CMAX : pos;
+        const uint16_t p1 = mm_p(mm_ph(&mm.arm[row][sp][1], o)), p0 = mm_p(mm_ph(&mm.arm[row][sp][0], o));
+        if (!p1 && !p0) continue;
+        const int l0 = bar ? 0 : pos * MM_PITCH, l1 = bar ? MM_BLW : l0 + MM_CELL, q0 = bar ? MM_CELL / 8 : 0, q1 = bar ? MM_WPL : MM_CELL / 8;
+        for (int ly = l0; ly < l1; ly++)
+            for (int q = q0; q < q1; q++) {
+                const size_t i = (size_t)ly * MM_WPL + q;
+                out[i] = (uint16_t)((fin[i] & p1) | (~fin[i] & mem[i] & p0));
+                any |= out[i];
+            }
+    }
+    return any != 0;
+}
+
+/* the label image's part: a level at the left of each row, the candidate numbers under the cells */
+static void draw_str(uint8_t *g, const char *t, int vx, int vy, int sc)
+{
+    for (int k = 0; t[k]; k++)
+        for (int y = 0; y < 7 * sc; y++)
+            for (int x = 0; x < 5 * sc; x++) {
+                if (!glyph_ink(t[k], x / sc, y / sc)) continue;
+                const int px = PW - 1 - (vy + y), py = vx + k * 6 * sc + x;
+                if (px >= 0 && px < PW && py >= 0 && py < PH) g[(size_t)py * PW + px] = 0;
+            }
+}
+static void mm_labels(uint8_t *g, const plan *p)
+{
+    const int sc = 3;
+    for (int r = 0; r < MM_NROW; r++) {
+        int vx, vy;
+        char t[16];
+        mm_view(r, &vx, &vy);
+        snprintf(t, sizeof t, "%d", mm_lvl[r]);
+        draw_str(g, t, 40, vy + MM_BAR + MM_CELL / 2 - 7 * sc / 2, sc);
+        for (int k = 0; k < p->mm_n[r]; k++) {
+            snprintf(t, sizeof t, "%d", k + 1);
+            draw_str(g, t, vx + k * MM_PITCH + MM_CELL / 2 - (5 * sc) / 2, vy + MM_BLH + 8, sc);
+        }
+    }
+}
+
 /* ---- the server (exec'd by glassine-epdd-desktop) ------------------------------------------ */
 
 static struct {
@@ -1210,6 +1561,7 @@ static struct {
     epd_rect r[NCELL];
     int f, total;
     int lo, hi;                 /* the wire lines the cells span */
+    int mm;                     /* the meltmatch suite: the blocks' pixels have programs of their own (mm_row_frame) */
     int melt;                   /* the melt suite: the cells' pixels have programs of their own (melt_ph), kind[] by cell (-1: empty) */
     int kind[NCELL];
 } epdlab;
@@ -1249,6 +1601,20 @@ static void melt_raw(uint32_t *words)
     }
 }
 
+static void mm_raw(uint32_t *words)
+{
+    static uint16_t img[MM_NW];
+    const int line0 = EPD_DATA0 / EPD_LINE, col0 = EPD_DATA0 % EPD_LINE;
+    for (int row = 0; row < MM_NROW; row++) {
+        if (!mm_row_frame(row, epdlab.f, img)) continue;
+        const epd_rect r = mm_panel(row);
+        for (int ly = 0; ly < MM_BLW; ly++) {
+            uint32_t *w = words + (size_t)(line0 + PH - 1 - (r.y + ly)) * EPD_LINE + col0 + r.x / 8;
+            for (int q = 0; q < MM_WPL; q++) w[q] |= img[(size_t)ly * MM_WPL + q];
+        }
+    }
+}
+
 static long battery_current_ua(void);
 static int raw_frame(void *arg, uint32_t *words, int dirty[2])
 {
@@ -1256,7 +1622,8 @@ static int raw_frame(void *arg, uint32_t *words, int dirty[2])
     if (epdlab.sample_f && epdlab.f == epdlab.sample_f) epdlab.cur = battery_current_ua();
     const int line0 = EPD_DATA0 / EPD_LINE, col0 = EPD_DATA0 % EPD_LINE;
     if (epdlab.melt) melt_raw(words);
-    for (int i = 0; i < NCELL && !epdlab.melt; i++)
+    if (epdlab.mm) mm_raw(words);
+    for (int i = 0; i < NCELL && !epdlab.melt && !epdlab.mm; i++)
         for (int h = 0; h < (epdlab.split ? 2 : 1); h++) {
             const seq *q = h ? &epdlab.s2[i] : &epdlab.s[i];
             int ph = epdlab.f < q->n ? q->ph[epdlab.f] : 0;
@@ -1372,6 +1739,18 @@ static int lab_compile(const plan *p, const char **bad)
     if (epdlab.split && !strncmp(p->suite, "dcdrain", 7) && !dcl_mode(p->suite)) epdlab.sample_f = dcl_t - dcl->w[0] / 2;       /* (scan: the current mid-wait) */
     epdlab.total = 0; epdlab.lo = EPD_LINES; epdlab.hi = 0;
     epdlab.melt = is_melt(p->suite);
+    epdlab.mm = is_mm(p->suite);
+    if (epdlab.mm) {
+        if (mm_compile(p)) { *bad = p->suite; return -1; }
+        for (int r = 0; r < MM_NROW; r++) {
+            epd_rect b = mm_panel(r);
+            int l0 = EPD_DATA0 / EPD_LINE + PH - b.y - b.h, l1 = EPD_DATA0 / EPD_LINE + PH - b.y;
+            if (l0 < epdlab.lo) epdlab.lo = l0;
+            if (l1 > epdlab.hi) epdlab.hi = l1;
+        }
+        epdlab.total = mm.len + 3;
+        return 0;
+    }
     if (epdlab.melt) {
         melt_select(p->suite);
         for (int j = 0; j < 2 * MELT_KMAX + 1; j++) mcache[j].f = -1;
@@ -1546,7 +1925,7 @@ static void status_print(void)
 static int start(const char *suite, unsigned seed, int dry)
 {
     plan p;
-    if (plan_make(&p, suite, seed, dry)) { fprintf(stderr, "glassine-epdlab: suite: melt, melttest, melthist, melthisttest, meltshake, meltshaketest, meltstrength, meltstrengthtest, meltdark, meltdarktest, meltdark2, meltdark2test, meltrail, meltrailtest, dcleak, dcleaktest, dcdrainoff, dcdrainburst, dcdrainscan (and ...test), dc, dctest, static, arrival, grey, grey2, topup or heal\n"); return 2; }
+    if (plan_make(&p, suite, seed, dry)) { fprintf(stderr, "glassine-epdlab: suite: melt, melttest, melthist, melthisttest, meltshake, meltshaketest, meltstrength, meltstrengthtest, meltdark, meltdarktest, meltdark2, meltdark2test, meltrail, meltrailtest, meltmatch, meltmatchtest, dcleak, dcleaktest, dcdrainoff, dcdrainburst, dcdrainscan (and ...test), dc, dctest, static, arrival, grey, grey2, topup or heal\n"); return 2; }
     if (access("/dev/ebc", F_OK) == 0) { fprintf(stderr, "glassine-epdlab: the stock kernel's /dev/ebc: mainline only\n"); return 1; }
     int bat = battery_percent();
     if (!dry && bat >= 0 && bat < MIN_BATTERY) {
@@ -1577,7 +1956,8 @@ static int start(const char *suite, unsigned seed, int dry)
     if (!status_has("T0 drive done")) { fprintf(stderr, "glassine-epdlab: the run did not finish\n"); return 1; }
     printf("\nT0 = the drive's end (above). Look at the panel now and judge:  glassine-epdlab judge t0 LABEL...\n"
            "(%s; none: judge t0)\n", judge_ask(suite));
-    if (is_dcleak(suite)) printf("One look only (t0 = mid, the left halves; t10 = light, the right halves; both are this one look). Then key, then end.\n");
+    if (is_mm(suite)) printf("One look only (judge per target row, then key, then end). The key prints the picks as a melt_seq= line.\n");
+    else if (is_dcleak(suite)) printf("One look only (t0 = mid, the left halves; t10 = light, the right halves; both are this one look). Then key, then end.\n");
     else if (is_rail(suite)) printf("Only t0 for this suite. Then key, then end.\n");
     else printf("Then once more ~10 minutes later: glassine-epdlab judge t10 LABEL...; then key, then end.\n");
     return 0;
@@ -1664,10 +2044,116 @@ static void score_print(const plan *p, int when, const int mark[NCELL])
     }
 }
 
+/* ---- meltmatch: the picks ------------------------------------------------------ */
+
+static int mm_row_of(const char *tok)
+{
+    if (tok[0] != 't' || tok[1] < '0' || tok[1] > '9') return -1;
+    const int v = atoi(tok + 1);
+    for (int r = 0; r < MM_NROW; r++) if (mm_lvl[r] == v) return r;
+    return -1;
+}
+
+/* "c3" -> 3, "c0" or "none" -> 0, a candidate number up to n; -1 otherwise */
+static int mm_pick_of(const char *tok, int n)
+{
+    if (!strcmp(tok, "none")) return 0;
+    if (tok[0] != 'c' || tok[1] < '0' || tok[1] > '9') return -1;
+    char *e;
+    long v = strtol(tok + 1, &e, 10);
+    return *e || v < 0 || v > n ? -1 : (int)v;
+}
+
+/* the picks recorded in JUDGE ("mm t22 c3 t18 c5" per call, the last pick of a row wins): pick[row] -1 not judged, 0 none, else the position 1.. */
+static void mm_picks(const plan *p, int pick[MM_NROW])
+{
+    FILE *f = fopen(judge_path, "r");
+    char line[512];
+    for (int r = 0; r < MM_NROW; r++) pick[r] = -1;
+    while (f && fgets(line, sizeof line, f)) {
+        char *tok = strtok(line, " \n");
+        if (!tok || strcmp(tok, "mm")) continue;
+        int r = -1;
+        while ((tok = strtok(NULL, " \n"))) {
+            if (r < 0) r = mm_row_of(tok);
+            else { pick[r] = mm_pick_of(tok, p->mm_n[r]); r = -1; }
+        }
+    }
+    if (f) fclose(f);
+}
+
+static int mm_judge(const plan *p, int n, char **lb)
+{
+    int row[2 * MM_NROW], pk[2 * MM_NROW], np = 0;
+    for (int i = 0; i < n; i += 2) {
+        const int r = mm_row_of(lb[i]);
+        const int k = r >= 0 && i + 1 < n ? mm_pick_of(lb[i + 1], p->mm_n[r]) : -1;
+        if (r < 0 || k < 0 || np >= 2 * MM_NROW) {
+            fprintf(stderr, "glassine-epdlab: %s: judge tLEVEL cN [tLEVEL cN ...] with LEVEL one of", i + 1 < n && r >= 0 ? lb[i + 1] : lb[i]);
+            for (int j = 0; j < MM_NROW; j++) fprintf(stderr, " %d", mm_lvl[j]);
+            fprintf(stderr, " and N the candidate's number under the cells (c0: none of them)\n");
+            return 2;
+        }
+        row[np] = r; pk[np++] = k;
+    }
+    FILE *f = fopen(judge_path, "a");
+    if (f) {
+        fprintf(f, "mm");
+        for (int i = 0; i < np; i++) fprintf(f, " t%d c%d", mm_lvl[row[i]], pk[i]);
+        fprintf(f, "\n");
+        fclose(f);
+    }
+    printf("suite %s, seed %u: %d pick%s recorded; the key decodes them\n", p->suite, p->seed, np, np == 1 ? "" : "s");
+    return 0;
+}
+
+/* the picks (mm_picks) as the daemon's melt_seq= text */
+static void mm_pick_text(const plan *p, const int pick[MM_NROW], char *out, size_t on)
+{
+    size_t o = 0;
+    if (on) out[0] = 0;
+    for (int r = 0; r < MM_NROW; r++) {
+        mm_cand c[MM_CMAX];
+        if (pick[r] <= 0 || pick[r] > p->mm_n[r] || mm_cands(mm_lvl[r], c, MM_CMAX) != p->mm_n[r]) continue;
+        o += (size_t)snprintf(out + o, on > o ? on - o : 0, "%s%d%c:%s", o ? "," : "", mm_lvl[r], mm_rail(mm_lvl[r]) ? 'w' : 'b', c[p->mm_perm[r][pick[r] - 1]].s);
+    }
+}
+
+static void mm_key(const plan *p)
+{
+    int pick[MM_NROW];
+    char all[512];
+    mm_picks(p, pick);
+    mm_pick_text(p, pick, all, sizeof all);
+    printf("suite %s, seed %u%s: one block per target level down the panel, the GC16's bar on top, the candidates c1.. left to right under it\n",
+           p->suite, p->seed, p->dry ? ", dry" : "");
+    for (int r = 0; r < MM_NROW; r++) {
+        const int lv = mm_lvl[r], rl = mm_rail(lv);
+        mm_cand c[MM_CMAX];
+        const int nc = mm_cands(lv, c, MM_CMAX);
+        uint8_t def[EPD_MELT_SEQMAX];
+        const int nd = epd_melt_seq_of(NULL, rl, lv, def);
+        char today[EPD_MELT_SEQMAX + 1] = "";
+        for (int i = 0; i < nd; i++) today[i] = def[i] == 2 ? 'W' : def[i] == 1 ? 'B' : '0';
+        printf("\n%d, %s; today's count %s\n", lv, rl ? "light, varied from white (black-start pixels keep today's white frames)" : "dark, varied from black (white-start pixels go to black with the A2 first)", today);
+        for (int pos = 0; pos < p->mm_n[r] && nc == p->mm_n[r]; pos++) {
+            const mm_cand *q = &c[p->mm_perm[r][pos]];
+            printf("  c%-2d %-9s model %4.1f%s%s\n", pos + 1, q->s, q->lvl, q->pure ? "  pure count" : "", !strcmp(q->s, today) ? "  (today)" : "");
+        }
+        if (pick[r] > 0 && pick[r] <= p->mm_n[r] && nc == p->mm_n[r]) {
+            const mm_cand *q = &c[p->mm_perm[r][pick[r] - 1]];
+            printf("  picked c%d = %s\n", pick[r], q->s);
+        } else if (pick[r] == 0) printf("  picked none: no candidate matched the bar\n");
+        else printf("  not judged\n");
+    }
+    printf("\nthe picks as the daemon's line (control FIFO, or eink.conf):\n  melt_seq=%s\n", all);
+}
+
 static int judge(int n, char **lb)
 {
     plan p;
     if (plan_read(&p)) { fprintf(stderr, "glassine-epdlab: no plan\n"); return 1; }
+    if (is_mm(p.suite)) return mm_judge(&p, n, lb);
     int when = 0;
     if (n > 0 && (!strcmp(lb[0], "t0") || !strcmp(lb[0], "t10") || (is_dcleak(p.suite) && (!strcmp(lb[0], "mid") || !strcmp(lb[0], "light"))))) {
         when = lb[0][1] == '1' || lb[0][0] == 'l';
@@ -1696,6 +2182,7 @@ static int key(void)
 {
     plan p;
     if (plan_read(&p)) { fprintf(stderr, "glassine-epdlab: no plan\n"); return 1; }
+    if (is_mm(p.suite)) { mm_key(&p); return 0; }
     printf("suite %s, seed %u%s (the labels on the panel name the cells)\n", p.suite, p.seed, p.dry ? ", dry" : "");
     if (!strncmp(p.suite, "dcdrain", 7)) { dcl_use(p.suite); printf("wait mode: %s\n", dcl_mode(p.suite) == 1 ? "off (the rails down for the whole wait)" : dcl_mode(p.suite) == 2 ? "burst (neutral frames right after the drive, then the rails down)" : "scan (neutral frames the whole wait, the rails up)"); }
     for (int r = 0; r < NROW; r++) {
@@ -1741,7 +2228,7 @@ int main(int argc, char **argv)
         sleep(1);
         return ctl_send("full\n") ? 1 : 0;
     }
-    fprintf(stderr, "usage: glassine-epdlab start melt|melthist|meltshake|meltstrength|meltdark|meltdark2|meltrail|dcleak|dcdrainoff|dcdrainburst|dcdrainscan|dc|static|arrival|grey|grey2|topup|heal [SEED] [dry] | status | judge [t0|t10|mid|light] LABEL... | key | end\n");
+    fprintf(stderr, "usage: glassine-epdlab start melt|melthist|meltshake|meltstrength|meltdark|meltdark2|meltrail|meltmatch|dcleak|dcdrainoff|dcdrainburst|dcdrainscan|dc|static|arrival|grey|grey2|topup|heal [SEED] [dry] | status | judge [t0|t10|mid|light] LABEL... | judge tLEVEL cN [tLEVEL cN ...] (meltmatch) | key | end\n");
     return 2;
 }
 #endif

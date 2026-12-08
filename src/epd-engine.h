@@ -30,7 +30,8 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include "epd-knobs.h"      /* the knobs' declarations (epd_claim_kernel, ...) */
+#include "epd-knobs.h"
+#include "epd-melt.h"      /* the knobs' declarations (epd_claim_kernel, ...) */
 
 #define EPD_W 1872
 #define EPD_H 1404
@@ -181,6 +182,10 @@ typedef struct {
     uint64_t pay_other;                     /* pixels with a surplus in that rect that the GC16 did not take (idle there, or busy in another run) */
     void *paytab[2][64];                    /* [full][temp]: the DC payback's GC16 variants (claim_start) */
     void *paymelt[2][64][EPD_LUT_CUTS];     /* [full][temp][melt_rail]: the same over the melt run end's table (EPD_MELT) */
+    epd_melt_cfg melt_cfg;                  /* the melt's frame sequences this engine builds its tables from (epd_melt_seq_set, taken in epd_schedule) */
+    unsigned melt_gen;                      /* ... the generation of the one the process holds that it took */
+    struct { void *p; int pay; } *melt_old; /* melt tables replaced while a run may still draw from them: freed once no run is left */
+    int nmelt_old, cmelt_old;
     void *payidle;                          /* the idle payback's table (epd_idle_pay) */
     uint64_t pay_idle_px;                   /* pixels the idle payback visited (stats) */
     int idle_row;                           /* the idle payback's next row (round robin) */
@@ -513,6 +518,14 @@ int epd_dc_load(epd_engine *e, const char *path);
  * (levels 0..30) with a stretch and in all, those to the same level apart. 0, or -1: no table */
 typedef struct { int pay[3], all[3], same_pay[3], same_all[3]; } epd_pay_stat;
 int epd_pay_table(epd_engine *e, int full, epd_pay_stat *o);
+/* melt_seq (epd-melt.h epd_melt_cfg): the melt run end's frames per target level and rail as explicit sequences.
+ * Parses text (up to the first whitespace; "" = the own-curve counts again) and, if it is good, keeps it for
+ * every engine of the process: each takes it at its next epd_schedule with no claim job out (a run that started
+ * keeps the table it started with, the next melt update has the new one). Returns the entries that override, or -1
+ * with the reason in err and nothing changed. Any thread */
+int epd_melt_seq_set(const char *text, char *err, size_t errn);
+/* the sequences the process holds, as text (the key of a run; "" for none) */
+int epd_melt_seq_get(char *out, size_t n);
 /* the payback's counters (pay_*) and the stretch tables of a partial (run) and a full-panel GC16 */
 typedef struct { uint64_t px, frames, none_rail, none_grey, other; epd_pay_stat run, full; } epd_pay_stats;
 /* busy 0, dc 0, stale 1 (a GPU state lost) */
