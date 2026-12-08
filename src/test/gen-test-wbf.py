@@ -64,6 +64,8 @@ def rle(data):
 
 def main():
     variant = sys.argv[2] if len(sys.argv) > 2 else ''   # '': the plain one; 'shake' / 'shake-nosame': see frame_shake
+    if len(sys.argv) > 3:                                # GC16's frames at the lowest range (a device's: 34 -> 38 at 24 C)
+        MODES[2] = int(sys.argv[3])
     temps = len(TEMPS) - 1
     head = bytearray(0x100)
     head[0x17] = FRAME_RATE

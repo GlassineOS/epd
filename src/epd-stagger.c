@@ -660,6 +660,8 @@ void epd_line_place(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_r
     o->dy0 = o->ty0 = EPD_H;
     int l0, l1;
     if (!ln_cols(pr, &l0, &l1)) return;
+    epd_runend_cx rcx;          /* (run_end_preempt: a line busy only in a run end's runs takes them) */
+    epd_runend_begin(&rcx);
     if (y0 < pr.y) y0 = pr.y;
     if (y1 > pr.y + pr.h) y1 = pr.y + pr.h;
     for (int y = y0; y < y1; y++) {
@@ -700,6 +702,16 @@ void epd_line_place(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_r
             uint32_t *d = k->D + q + x0;
             uint8_t nt[EPD_LN_PX];
             unsigned lo, hi, n = 0, ps = ln_parked_scan(t, w, d, gp, nt, &lo, &hi, &n);
+            if ((ps & PS_BUSY) && epd_runend_on(e)) {
+                uint8_t pl[EPD_LN_PX];
+                for (int i = 0; i < EPD_LN_PX; i++) pl[i] = (uint8_t)ln_lev(gp[i]);
+                if (epd_runend_line(e, &rcx, y, x0, EPD_LN_PX, pl, 1)) {
+                    o->wrote_w = 1;
+                    if (!o->cut_y1 || y < o->cut_y0) o->cut_y0 = y;
+                    if (y + 1 > o->cut_y1) o->cut_y1 = y + 1;
+                    ps = ln_parked_scan(t, w, d, gp, nt, &lo, &hi, &n);
+                }
+            }
             if (ps & PS_EV) {                   /* (in an evict's box, its words not acked yet: an arm would clear the request, the word never acks; placed after the takeover) */
                 epd_ln_put(&o->d, y, lr + lx, b | EPD_LN_WANT);
                 o->waiting++;
@@ -731,6 +743,7 @@ void epd_line_place(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_r
         if (rch) ln_rows(&o->ty0, &o->ty1, y);
         o->targeted += rtgt;
     }
+    epd_runend_end(e, &rcx);
 }
 
 epd_rect epd_line_mark(epd_lines *L, epd_rect r)

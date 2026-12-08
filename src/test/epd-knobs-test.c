@@ -82,6 +82,10 @@ static void ref_apply(const char *cmd, epd_stream *eng)
         if (!strncmp(v + 8, "gc16", 4)) __atomic_store_n(&epd_run_melt, 0, __ATOMIC_RELAXED);
         else if (!strncmp(v + 8, "melt", 4)) __atomic_store_n(&epd_run_melt, 1, __ATOMIC_RELAXED);
     }
+    if ((v = strstr(cmd, "run_end_preempt="))) {
+        if (!strncmp(v + 16, "off", 3)) __atomic_store_n(&epd_run_end_preempt, 0, __ATOMIC_RELAXED);
+        else if (!strncmp(v + 16, "on", 2)) __atomic_store_n(&epd_run_end_preempt, 1, __ATOMIC_RELAXED);
+    }
     if ((v = strstr(cmd, "dc_pay_sleep="))) { int n = atoi(v + 13); __atomic_store_n(&epd_dc_pay_sleep, n < 0 ? 0 : n > 96 ? 96 : n, __ATOMIC_RELAXED); }
     if (strstr(cmd, "drive_overlap=on")) __atomic_store_n(&epd_stream_drive_overlap, 1, __ATOMIC_RELAXED);
     if (strstr(cmd, "drive_overlap=off")) __atomic_store_n(&epd_stream_drive_overlap, 0, __ATOMIC_RELAXED);
@@ -197,6 +201,7 @@ static int ref_env(const char *var)
         n = v ? atoi(v) : 4;      /* (shipped default; was 0) */
         return n < 0 ? 0 : n > 8 ? 8 : n;
     }
+    if (!strcmp(var, "GLASSINE_RUN_END_PREEMPT")) return !(v && !strcmp(v, "off"));
     if (!strcmp(var, "GLASSINE_RUN_END")) return !(v && !strcmp(v, "gc16"));
     if (!strcmp(var, "GLASSINE_DC_PAY_SLEEP")) {
         n = v ? atoi(v) : 96;

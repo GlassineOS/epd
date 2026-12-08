@@ -62,6 +62,7 @@ __attribute__((weak)) uint32_t epd_stream_submit(epd_stream *s, epd_rect r, int 
     return s->id;
 }
 /* (a pen piece: the stub draws it as any update) */
+__attribute__((weak)) uint32_t epd_stream_submit_runend(epd_stream *s, epd_rect r, int mode, int full) { return epd_stream_submit(s, r, mode, full); }
 __attribute__((weak)) uint32_t epd_stream_submit_ink(epd_stream *s, epd_rect r, int mode, int full) { return epd_stream_submit(s, r, mode, full); }
 
 void epd_stream_cpu(epd_stream *s, double *drive_s, double *workers_s) { (void)s; *drive_s = *workers_s = 0; }

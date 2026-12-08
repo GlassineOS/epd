@@ -101,6 +101,7 @@ typedef struct {
     const uint8_t *lut;                     /* nframes * 1024, owned by the cache */
     uint32_t id;
     int payback;                            /* matched pixels longer than their step (epd_set_nonblock) */
+    int preempt;                            /* a run end's (or the idle payback's) run: a motion step takes its pixels at once (run_end_preempt, epd_runend_cut) */
 } epd_run;
 
 typedef struct {
@@ -119,6 +120,7 @@ typedef struct {
     int bvalid;
     int job;                                /* its claim is out as a job (epd_set_overlap): submit leaves it alone */
     int ink;                                /* a pen piece (epd_submit_ink) */
+    int runend;                             /* the update ends a motion run (epd_submit_runend, or the melt): its runs are preemptible */
     int lw;                                 /* waits for its lines (lines_busy; as of its submit or the last schedule) */
 } epd_pend;
 
@@ -159,6 +161,9 @@ typedef struct {
      * overlapping pending one / a pixel in flight elsewhere / no free run slot */
     uint64_t wait_order, wait_pixel, wait_slot;
     uint64_t ink_around;                    /* pen pieces started around busy pixels (epd_submit_ink) */
+    uint64_t runend_cut;                    /* pixels of a run end's (or the idle payback's) runs taken by a newer step (run_end_preempt) */
+    uint64_t runend_done;                   /* ... of those, pixels with no drive frame left: finished at once, as they would have */
+    epd_rect cutbox;                        /* the box of the pixels taken since the stream last uploaded the state (epd_gpu_state: a GPU without the shared W) */
     uint64_t wait_lines;                    /* exact updates that waited for their lines (lines_busy, fast first) */
     uint64_t lines_cut;                     /* exact updates claimed without edges whose lines were not quiet */
     uint64_t owed_dup;                      /* owed boxes dropped: inside a pending GC16 or GL16 (lines_busy set) */
@@ -756,6 +761,9 @@ uint32_t epd_submit(epd_engine *e, epd_rect r, int mode, int full);
  * would make the ink wait for it) nor merged but with another piece. With no
  * piece submitted the engine is unchanged */
 uint32_t epd_submit_ink(epd_engine *e, epd_rect r, int mode, int full);
+/* the update that ends a motion run (the policy's cleanup GC16 or the melt): epd_submit, and its pixels'
+ * runs are preemptible (epd_run.preempt) while run_end_preempt is on */
+uint32_t epd_submit_runend(epd_engine *e, epd_rect r, int mode, int full);
 /* Start what can start. Returns the number of running updates (0 = nothing
  * to send). */
 int epd_schedule(epd_engine *e);
@@ -794,6 +802,32 @@ void epd_dc_stats(const epd_engine *e, int limit, int *max_abs, long *over);
 long epd_idle_pay(epd_engine *e, int y0, int y1, int cap);
 /* ... the next `rows` rows, round robin (the drive thread's idle tick) */
 long epd_idle_pay_tick(epd_engine *e, int rows, int cap);
+
+/* run_end_preempt (docs/knobs.md "Run end"): a run end's update (epd_submit_runend, the melt) and the idle payback
+ * start runs with epd_run.preempt. A black/white partial update over pixels such a run still drives takes them at the
+ * next frame boundary (epd_schedule; the lanes' lines: epd_line_place) instead of waiting for the table's end: each
+ * taken pixel leaves its run (busy 0) and
+ *   - with no drive frame left in its cell: finishes now, level := target, nothing else (as the run's end would);
+ *   - else: the DC record gets the cell's frames still to come credited back (the record = the frames really driven),
+ *     the panel model (op) = a walk from the pixel's level over the frames driven so far, saturating at black and
+ *     white on every frame (tables reverse: the GC16 shake), the level the rail the update needs (its target when the
+ *     model is there, else the other rail: the step's claim drives the model's distance), stale = 1. The pixels taken
+ *     but not claimed (greys of the plane, a line's unchanged pixels) are owed to a GC16 as any pixel whose level
+ *     differs from the plane's.
+ * Off, or without the panel model (op_ready): nothing is taken, the runs are as before. */
+int epd_runend_on(const epd_engine *e);
+/* a run whose pixels a step takes: the pacing (epd_frames_until_free, the stream's view) leaves it out like a payback run */
+int epd_run_preemptible(const epd_engine *e, const epd_run *u);
+typedef struct { void *t[EPD_MAX_UPD]; epd_rect box; uint64_t cut, done; } epd_runend_cx;
+void epd_runend_begin(epd_runend_cx *cx);
+/* pixels [x0, x0 + n) of panel row y, plane levels (the update's content) in plane[0..n): the preemptible runs' pixels
+ * taken. lane = 0: the pixels whose plane level differs from the level they head to (what would block the update);
+ * 1: every one of the line's pixels in such a run, if no other run holds one and some black/white plane pixel
+ * differs from where its pixel is or heads (the line arms then). Returns the pixels taken. In the window only; the
+ * rows of W opened by the caller when it runs parts side by side (epd_line_place) */
+int epd_runend_line(epd_engine *e, epd_runend_cx *cx, int y, int x0, int n, const uint8_t *plane, int lane);
+/* the tables freed, the counters and the box into the engine (atomic: parts) */
+void epd_runend_end(epd_engine *e, epd_runend_cx *cx);
 
 /* The DC record's leakage (dc_leak = the half-life in seconds, 0 = off: the record is the integer count of frames, as
  * before): rows y0..y1-1 are decayed to the elapsed time since they were last seen, |dc| * 2^(-dt / half-life) truncated
