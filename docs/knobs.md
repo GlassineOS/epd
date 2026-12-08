@@ -228,14 +228,39 @@ The update is as long as GC16 (the other cells need it), and its pixels stop dri
 sequence ends. `gc16` gives the frames of the build before the knob, bit for bit: the daemon then submits
 `EPD_GC16` exactly as before (`src/test/unified-ref.txt` and the pay-test hash are unchanged).
 
-A new motion step over pixels still melting waits for them like for any GC16 in flight: the engine has no
-pre-emption of a table-driven run (only of the payback runs of cut A2 steps). The pixels it does not
-overlap keep melting; the step starts when the pixels it needs are free, at most the run's length
-(28 frames for the synthetic test waveform, the device's GC16 for a real one) after the run end. When it
-has run, its pixels hold the step's levels and the rest of the picture its greys
-(`src/test/epd-melt-test.c`). The GPU engine renders the run's table like any running update (the
-lanes do not carry it), so the frames are the CPU engine's by construction; `epd-melt-test` runs on
-both claim states, `epdlab-test` compares the table with the one the suites drove.
+A new motion step over pixels still melting: see `run_end_preempt` below.
+
+### A new step during the run end (`run_end_preempt`)
+
+`run_end_preempt=on|off` (default `on`, live; `GLASSINE_RUN_END_PREEMPT`). Measured on the engine (`epd-runend-test WBF measure`,
+synthetic waveform with a 38-frame GC16): without it a motion step over pixels a run end still drives waits for the whole
+rest of the table (37 of 38 frames when it comes one frame after the run end, about 0.4 s on the device), for the melt and
+the GC16 alike (the table is as long as GC16's; `dc_pay_melt` adds its payback frames to it). The idle payback
+(`dc_pay_idle`) is a run of at most 5 frames over the resting rail pixels; a step waited for what was left of it.
+
+Why the melt feels worse than the GC16: the policy's GC16 run end is a partial update, which claims only the pixels
+whose level changes; when the A2 run already left the content's rails (text) it claims nothing (0 % of the area busy, the next
+step waits 0). `melt_rail=N` sends the run end as a flash of the stale pixels, so every pixel the A2 run touched stays
+busy for the whole table (43 % of the test area, every step over it waits).
+
+With `on`, a black/white partial update (A2, A2_OR_DU, DU, a pen piece) and a lane's line (stagger: a PARKED line with a busy
+pixel waited for it, I5) take the pixels of the run end's runs (the melt, the GC16 sent with `epd_submit_runend`, their
+payback class runs, the idle payback) at the next frame boundary; the other pixels finish. The pacing (`epd_frames_until_free`,
+the stream's view, so the policy's `eng_wait`) leaves these runs out like payback runs. A taken pixel leaves its run:
+- with no drive frame left in its cell it finishes now (level := target), exactly as the run would;
+- otherwise the DC record gets the frames still to come credited back (DC = the frames really driven), the panel model
+  (`op`) = a walk from the old level over the frames driven so far, saturating at black and white on every frame (the GC16
+  shake reverses), stale = 1. Its level is the rail the update needs (the plane's rail if the model is there, else the
+  other rail, so the step's claim drives the model's distance), where it was if nothing was driven, else the nearer rail
+  for a grey plane level (a grey that differs from its pixel is owed to a GC16 as always).
+- a lane line is taken whole (it cannot arm with a busy pixel) only if no other run holds a pixel in it and some black/white
+  plane pixel differs from its pixel's level or target.
+
+It needs the panel model (`model=panel`, the default) and `payback=preempt`; a plain GC16 (a popup's, a page's) is not a run end
+and is waited for. Risk to look for in the eye test: a faint ghost where a run end was cut and the step did not drive the
+pixel (a grey plane pixel left owed, a line's unchanged pixels): the next run end or the owed GC16 repaints them.
+Tests: `src/test/epd-runend-test.c` (a step at every frame of each run end kind: starts at once, content reached, same
+levels as without the knob; DC / model / level of the taken pixels against the tables; three claim states identical).
 
 ### Frame sequences instead of counts (`melt_seq`)
 

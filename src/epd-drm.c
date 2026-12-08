@@ -197,7 +197,7 @@ struct inmsg {
     int kind;
     epd_rect r;
     int mode, full;
-    int ink;                    /* IN_SUBMIT: a pen piece (epd_stream_submit_ink) */
+    int ink;                    /* IN_SUBMIT: bit 0 a pen piece (epd_stream_submit_ink), bit 1 a run end (epd_stream_submit_runend) */
     int a, b;
     long long ns;               /* IN_KEEPALIVE: hold the link until (CLOCK_MONOTONIC ns) */
     double lock_ms;             /* the submitter's wait (stats) */
@@ -2275,6 +2275,7 @@ static int gpu_frame(epd_stream *s, int nb, const uint32_t *was)
     epd_rect st[2 * EPD_MAX_UPD];           /* started now: their pixels' state */
     int nst = epd_gpu_starts(s->gpu, &s->e, was, st);
     for (int k = 0; k < nst; k++) gpu_state(s, st[k]);
+    if (s->e.cutbox.w > 0 && s->e.cutbox.h > 0) { gpu_state(s, s->e.cutbox); s->e.cutbox = (epd_rect){ 0, 0, 0, 0 }; }    /* (pixels a step took from a run end's runs) */
     double t0 = now();
     PADD(s, DF_UPLOAD, (t0 - tu) * 1e3);
     epd_gpu_render(s->gpu, &s->e, s->gtarget[nb]);
@@ -2473,6 +2474,10 @@ static void lane_place(epd_stream *s, epd_rect pr, int mark)
         epd_ln_count_add(&s->stg.L.c, &q->d);
         dn += q->dy1 > q->dy0;
         wr |= q->wrote_w;
+        if (q->cut_y1 > q->cut_y0) {        /* (run_end_preempt: pixels taken from a run end's runs; a GPU without the shared W takes the state again) */
+            epd_rect cb = { pr.x, q->cut_y0, pr.w, q->cut_y1 - q->cut_y0 };
+            rect_union(&e->cutbox, cb);
+        }
         armed += q->armed;
         if (q->ty1 > q->ty0) { if (q->ty0 < ty0) ty0 = q->ty0; if (q->ty1 > ty1) ty1 = q->ty1; }
         s->st.stag_lane_finarmed += q->finarmed;
@@ -3393,7 +3398,7 @@ static void view_publish(epd_stream *s)
     v->nrun = 0;
     for (int k = 0; k < EPD_MAX_UPD; k++) {
         const epd_run *u = &e->run[k];
-        if (!u->nframes || u->payback) continue;
+        if (!u->nframes || u->payback || epd_run_preemptible(e, u)) continue;
         v->run[v->nrun].r = u->r;
         v->run[v->nrun].left = u->nframes - u->frame;
         v->nrun++;
@@ -3531,9 +3536,9 @@ static uint32_t apply_msg(epd_stream *s, struct inmsg *m)
             else s->st.stag_joined++;
             id = stag_id(s);
         }
-        if (m->ink && s->stg.L.l) epd_line_touch(&s->stg.L, m->r);     /* (ink: its lines' age 0; quiet counts from it, I11) */
+        if ((m->ink & 1) && s->stg.L.l) epd_line_touch(&s->stg.L, m->r);     /* (ink: its lines' age 0; quiet counts from it, I11) */
 #endif
-        if (!id) id = m->ink ? epd_submit_ink(&s->e, m->r, m->mode, m->full) : epd_submit(&s->e, m->r, m->mode, m->full);
+        if (!id) id = (m->ink & 1) ? epd_submit_ink(&s->e, m->r, m->mode, m->full) : (m->ink & 2) ? epd_submit_runend(&s->e, m->r, m->mode, m->full) : epd_submit(&s->e, m->r, m->mode, m->full);
         break;
     case IN_CUT: epd_set_cut(&s->e, m->a); break;
     case IN_TEMP: set_temp_now(s, m->a); break;
@@ -4290,6 +4295,7 @@ void epd_stream_set_content(epd_stream *s, const uint8_t *grey, int stride)
 static uint32_t stream_submit(epd_stream *s, epd_rect r, int mode, int full, int ink);
 uint32_t epd_stream_submit(epd_stream *s, epd_rect r, int mode, int full) { return stream_submit(s, r, mode, full, 0); }
 uint32_t epd_stream_submit_ink(epd_stream *s, epd_rect r, int mode, int full) { return stream_submit(s, r, mode, full, 1); }
+uint32_t epd_stream_submit_runend(epd_stream *s, epd_rect r, int mode, int full) { return stream_submit(s, r, mode, full, 2); }
 #define FLASH_PAD 16     /* px (stream_submit, full 2) */
 static uint32_t stream_submit(epd_stream *s, epd_rect r, int mode, int full, int ink)
 {

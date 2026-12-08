@@ -436,7 +436,8 @@ static inline void epd_ln_count_add(epd_ln_count *c, const epd_ln_count *d)
 typedef struct {
     int dy0, dy1;               /* D rows to clean (fresh arms; every row of the bands asked for with dbands) */
     int ty0, ty1;               /* T rows written */
-    int wrote_w;                /* a FIN word resolved (W written: epd_pk_w_sync) */
+    int wrote_w;                /* a FIN word resolved, or pixels of a run end's runs taken (W written: epd_pk_w_sync) */
+    int cut_y0, cut_y1;         /* the rows where pixels of a run end's runs were taken (run_end_preempt; cut_y1 > cut_y0) */
     int ob[4];                  /* the owed box x0, y0, x1, y1 (owed > 0) */
     uint64_t owed;              /* pixels owed */
     long armed, targeted, waiting, busy;    /* lines: armed now, targets written, left with WANT (an evict not acked, EVICTING), busy in W */

@@ -138,6 +138,17 @@ for m in arrays packed check; do
     GLASSINE_CLAIM_STATE=$m $B/epd-meltseq-test "$WBF" > "$V/mseq.log" 2>&1 || { grep FAIL "$V/mseq.log"; echo "epd-meltseq ($m): FAIL"; false; }
 done
 echo "epd-meltseq: $(grep -c '^ok' "$V/mseq.log") checks ok (arrays, packed, check state); the pure counts = the tables of the build before melt_seq, the shipped melt_seq frozen"
+# run_end_preempt: a motion step takes the pixels of a run end's runs (melt, GC16 run end) and of the idle payback at the next
+# frame boundary: no wait, the content reached, the DC record = the frames driven, the model = the saturating walk, three claim states
+c -I.. -o $B/epd-runend-test ../epd-engine.c epd-runend-test.c -lpthread -lm
+rh=
+for m in arrays packed check; do
+    GLASSINE_CLAIM_STATE=$m $B/epd-runend-test "$WBF" > "$V/runend.log" 2>&1 || { grep FAIL "$V/runend.log"; echo "epd-runend ($m): FAIL"; false; }
+    h=$(GLASSINE_CLAIM_STATE=$m $B/epd-runend-test "$WBF" hash | grep -o 'runend-hash [0-9a-f]*')
+    [ -z "$rh" ] && rh=$h
+    [ "$h" = "$rh" ] || { echo "epd-runend: the claim states differ ($m: $h, first: $rh)"; false; }
+done
+echo "epd-runend: $(grep -c '^ok' "$V/runend.log") checks ok; arrays, packed and check states end in identical state ($rh)"
 # the DC record's leak (dc_leak) and the idle payback (dc_pay_idle): exact numbers, invisible, the three claim states
 c -I.. -o $B/epd-dcleak-test ../epd-engine.c epd-dcleak-test.c -lpthread
 for m in arrays packed check; do

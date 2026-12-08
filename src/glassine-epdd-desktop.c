@@ -115,6 +115,8 @@
  * run_fold=N motion runs: DU updates per burst (default 1)
  * run_end=partial|flash end of a run: partial GC16 (~0.5 s, no flash) unless its area
  * is ghosted (then a local flash, ~1 s) / always the local flash
+ * run_end_preempt=on|off (default on) a new motion step takes the pixels of a run end (melt or GC16) and of the
+ * idle payback at the next frame boundary instead of waiting for them (docs/knobs.md "Run end"). Live
  * run_end=melt|gc16 how a run's end is painted (the area the line above picks): melt (default)
  * = DBK: each pixel of the A2 dither melts to its grey with the
  * T3x1 melt (a one-way partial drive, no flash); the dark greys
@@ -1170,6 +1172,7 @@ static void eng_update(const struct onyx_epdc_update *u)
     if (full == 1 && send_sleep) full = 3;
     if ((send_gcf & SEND_WFLASH) && (full == 0 || full == 2)) full += EPD_FULL_WIN;   /* (dc_pay_flash) */
     if (send_ink) epd_stream_submit_ink(eng, r, mode, full);
+    else if (send_gcf & SEND_MELT) epd_stream_submit_runend(eng, r, mode, full);     /* (a run's end, melt or GC16: run_end_preempt) */
     else epd_stream_submit(eng, r, mode, full);
     tm.submit += tsec() - t0;
     tm.sub++;

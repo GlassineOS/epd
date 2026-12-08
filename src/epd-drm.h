@@ -128,6 +128,8 @@ uint32_t epd_stream_submit(epd_stream *s, epd_rect r, int mode, int full);
  * waits behind no other update's rect, never folds with one); on
  * the lanes' lines it rides them as any black/white partial */
 uint32_t epd_stream_submit_ink(epd_stream *s, epd_rect r, int mode, int full);
+/* the update that ends a motion run (epd_submit_runend): preemptible by a new step while run_end_preempt is on */
+uint32_t epd_stream_submit_runend(epd_stream *s, epd_rect r, int mode, int full);
 /* ms until an update submitted over r now could start (what runs and waits
  * over r finishes; 0 = at once): glassine-epdd-desktop reads a motion run's next frame
  * just in time for it instead of every run_ms */
