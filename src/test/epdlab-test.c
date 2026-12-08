@@ -1303,7 +1303,7 @@ static uint32_t mm_wf[EPD_WORDS];
 static long mm_driven;         /* the engine words compared that drive some pixel */
 
 /* the engine runs the update of rect r (mode, content mm_cont) to its end; its frame k's words over r against the block's frame a0 + k of
- * region (row, pos: MM_CMAX = the bar); the differing words (the frames up to nfr, beyond the engine's last the lab's must be idle) */
+ * region (row, pos: MM_CMAX = the bar); the differing words (the frames up to nfr, beyond the engine's last the suite's must be idle) */
 static long mm_engine_run(epd_engine *E, epd_rect r, int mode, int row, int nfr_min, int *nfr)
 {
     const int line0 = EPD_DATA0 / EPD_LINE, col0 = EPD_DATA0 % EPD_LINE;
