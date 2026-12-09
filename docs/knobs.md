@@ -392,9 +392,10 @@ record was last seen; a row's pixels are scaled by `2^(-dt / N)` (Q16, truncated
 row and `dt >= N / 16` since the last time. Looked at = a payback pass over the row (the claim's) and the drive thread's
 idle tick (32 rows a wake). The scale truncates, so a record of a few frames falls to 0 at the first visit with a factor
 below 1 (the film saturates and relaxes; an integer record is only an estimate of the charge). The record stays
-`int16`; `dc_wide` is the stagger's own saturation and is not changed. The stagger's GPU lanes keep their own copy of a
-pixel while it is loaded (it is written back, evicted, with the record it had): those pixels are not decayed during the
-load and are at the next visit after it. 
+`int16`; `dc_wide` is the stagger's own saturation and is not changed. A row the stagger's GPU lanes hold (armed or evicting) is not decayed: the GPU reads, changes and writes the
+pixels' D itself while it holds the line, so a store from the engine would be lost or land on top of its final D. Such a
+row is skipped and not stamped; the first visit after the hand-back decays it by the whole time since its last decay (the
+factor is exact in the elapsed time). The idle payback visits only while no line is armed or evicting.
 **Measured on the panel** (blind reveal tests `dcleak` and `dcdrain`, the user, 2026-12-07; these are the numbers the
 three knobs are designed against):
 
