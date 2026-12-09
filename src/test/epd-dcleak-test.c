@@ -45,6 +45,8 @@ static void page(epd_engine *e)
     epd_submit(e, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 1);
     drain(e);
 }
+/* (a stand-in for the stream's lines_busy: rows 95..99 are armed lanes) */
+static int held_rows(void *ctx, epd_rect r, int exact, epd_rect *c) { (void)ctx; (void)exact; (void)c; return r.y >= 95 && r.y < 100 ? 2 : 0; }
 static int dcpat(int x, int y) { return ((x * 7 + y * 3) % 31) - 15; }
 
 int main(int argc, char **argv)
@@ -104,6 +106,29 @@ int main(int argc, char **argv)
         bad = 0;
         for (int y = 200; y < 210; y++) for (int x = 0; x < EPD_W; x++) bad += epd_px_dc(e, (size_t)y * EPD_W + x) != far[(y - 200) * EPD_W + x];
         CHECK(!bad, "rows not asked for are not touched (%d off)", bad);
+        /* rows the lanes hold (lines_busy: 2) are left as they are and not stamped; the visit after the hand-back
+         * decays them by the whole time (the stagger's copy of the record is the lanes' while they hold the line) */
+        e->lines_busy = held_rows; e->lines_busy_ctx = NULL;
+        int before[20];
+        for (int y = 90; y < 110; y++) before[y - 90] = epd_px_dc(e, (size_t)y * EPD_W + 7);
+        epd_leak_now_ms = 55500;
+        epd_dc_leak_rows(e, 90, 110);
+        bad = 0;
+        for (int y = 90; y < 110; y++) {
+            const int held = y >= 95 && y < 100, d = epd_px_dc(e, (size_t)y * EPD_W + 7);
+            bad += held ? d != before[y - 90] : (d != before[y - 90] && before[y - 90] == 0);
+            bad += !held && abs(d) > abs(before[y - 90]);
+        }
+        CHECK(!bad, "dc_leak 10: rows the lanes hold keep their record (%d off)", bad);
+        e->lines_busy = NULL;
+        epd_leak_now_ms = 55600;
+        epd_dc_leak_rows(e, 90, 110);                /* (the hand-back: caught up by the whole 20 s) */
+        bad = 0;
+        for (int y = 95; y < 100; y++) {
+            const int a = abs(before[y - 90]), want = (int)(((uint32_t)a * epd_leak_factor(20100, 10)) >> 16);
+            bad += abs(epd_px_dc(e, (size_t)y * EPD_W + 7)) != want;
+        }
+        CHECK(!bad, "dc_leak 10: after the hand-back a held row is decayed by the whole time (%d off)", bad);
         epd_leak_now_ms = 0; epd_dc_leak = 0;
         epd_free(e); free(e);
     }

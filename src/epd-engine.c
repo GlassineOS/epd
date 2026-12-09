@@ -4160,6 +4160,11 @@ void epd_dc_leak_rows(epd_engine *e, int y0, int y1)
         if (!t) { e->leak_ms[y] = now; continue; }
         const int64_t dt = now - t;
         if (dt < minstep) continue;
+        /* a row the lanes hold (armed or evicting) keeps its record in their copy: the GPU reads, changes and writes D
+         * itself, so a store here is lost, or lands on top of its final D and is wrong against the lane's own state
+         * (epd-rest-test, stagger=check: the hand-back D differs by the leak's step). Left as it is, with leak_ms
+         * untouched: the next visit after the hand-back decays it by the whole time (the factor is exact in dt) */
+        if (e->lines_busy && e->lines_busy(e->lines_busy_ctx, (epd_rect){ 0, y, EPD_W, 1 }, 0, NULL)) continue;
         const uint32_t fq = epd_leak_factor(dt, hl);
         e->leak_ms[y] = now;
         for (int x = 0; x < EPD_W; x++) {
