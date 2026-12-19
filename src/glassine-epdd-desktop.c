@@ -585,6 +585,7 @@
 #include "epd-dither.h"
 #include "epd-dizzy.h"
 #include "epd-brush.h"
+#include "epd-penstyle.h"
 #include "epd-inkarea.h"
 #include "epd-profpath.h"
 #include "epd-group.h"
@@ -655,6 +656,8 @@ static int boost_ms;                /* boost=N: CPU clocks up to N ms after inpu
 static int boost_run;               /* boost_run=on: the boost lasts while a motion run does, see boost_tick */
 #define ENG_LEVELS "/run/glassine-epdd-desktop.levels"
 static volatile sig_atomic_t quit_sig;
+static ps_style user_pen;           /* the user's default pen ink (glassine-settings > Pen; epd-penstyle.h) */
+static void ink_rebuild(void);
 static int ink_mode = 1;            /* 0 off, 1 the ink areas (sway: the ink=on apps' visible windows) */
 static int ptr_mode = 1;            /* pointer=on|off (sway: the mouse pointer, see ptr_cb) */
 static policy pol;
@@ -938,6 +941,7 @@ static void apply_cmd(const char *cmd)
     if (strstr(cmd, "grey=luminance")) { grey_lum = 1; ingest_lut(); }
     if (strstr(cmd, "grey=luma")) { grey_lum = 0; ingest_lut(); }
     if ((v = strstr(cmd, "flash_full="))) flash_full = atof(v + 11);
+    if (ps_apply(&user_pen, cmd)) ink_rebuild();    /* pen=, pen_width=...: the default ink (epd-penstyle.h) */
     if (strstr(cmd, "ink=off")) ink_mode = 0;
     if (strstr(cmd, "ink=apps")) ink_mode = 1;
     if (strstr(cmd, "ink_halo=on")) ink_halo_set(1);
@@ -2836,23 +2840,55 @@ static void ink_init(void)
         snprintf(ink_disc_h[e].id, sizeof ink_disc_h[e].id, e ? "disc-eraser" : "disc");
     }
 }
+/* the cache entry of id: *hit = its handle if cached (NULL when that id is bad), else
+ * *fr = a free handle to fill (an LRU one is let go first); returns 1 on a hit */
+static int bh_find(const char *id, int64_t now, inkbh **hit, inkbh **fr)
+{
+    inkbh *lru = NULL;
+    int ncached = 0;
+    *hit = *fr = NULL;
+    for (int i = 0; i < INK_NBH; i++) {
+        inkbh *h = &ink_bh[i];
+        if (h->cached && !strcmp(h->id, id)) { h->used = now; *hit = h->b ? h : NULL; return 1; }
+        if (h->cached) { ncached++; if (!lru || h->used < lru->used) lru = h; }
+        else if (!*fr && !h->id[0]) *fr = h;
+    }
+    /* (evicted: freed by the next bh_sweep once no slot/stroke holds it; no
+     * sweep here: ink_rebuild may hold an unreffed handle from this call) */
+    if (ncached >= INK_NCACHE && lru) lru->cached = 0;
+    return 0;
+}
+static inkbh *bh_fill(inkbh *fr, const char *id, epd_brush *b, int64_t now)
+{
+    memset(fr, 0, sizeof *fr);
+    snprintf(fr->id, sizeof fr->id, "%s", id);
+    fr->b = b;
+    fr->cached = 1;
+    fr->used = now;
+    return b ? fr : NULL;
+}
+/* a brush from bytes made here (the user's default pen), cached under its id like a file's.
+ * Main thread only; NULL when it will not load (the caller's disc then). */
+static inkbh *bh_put(const char *id, const uint8_t *buf, size_t len, float taper)
+{
+    int64_t now = now_ms();
+    inkbh *h, *fr;
+    if (bh_find(id, now, &h, &fr)) return h;
+    if (!fr) { vlog("ink brush %s: no free handle, disc\n", id); return NULL; }
+    char err[96] = "";
+    epd_brush *b = epdb_load(buf, len, err, sizeof err);
+    if (!b) vlog("ink brush %s: %s (the line's disc instead)\n", id, err[0] ? err : "rejected");
+    else epdb_set_taper(b, taper);
+    return bh_fill(fr, id, b, now);
+}
 /* the brush file of a valid id: cached, else read + prepared (main thread
  * only, at "ink end"); NULL when missing or bad (that id then falls back to
  * the line's disc, logged once while it stays cached) */
 static inkbh *bh_get(const char *id)
 {
     int64_t now = now_ms();
-    inkbh *fr = NULL, *lru = NULL;
-    int ncached = 0;
-    for (int i = 0; i < INK_NBH; i++) {
-        inkbh *h = &ink_bh[i];
-        if (h->cached && !strcmp(h->id, id)) { h->used = now; return h->b ? h : NULL; }
-        if (h->cached) { ncached++; if (!lru || h->used < lru->used) lru = h; }
-        else if (!fr && !h->id[0]) fr = h;
-    }
-    /* (evicted: freed by the next bh_sweep once no slot/stroke holds it; no
-     * sweep here: ink_rebuild may hold an unreffed handle from this call) */
-    if (ncached >= INK_NCACHE && lru) lru->cached = 0;
+    inkbh *hit, *fr;
+    if (bh_find(id, now, &hit, &fr)) return hit;
     if (!fr) { vlog("ink brush %s: no free handle, disc\n", id); return NULL; }
     char path[64], err[96] = "";
     snprintf(path, sizeof path, NB_DIR "/%s.brush", id);
@@ -2881,12 +2917,7 @@ static inkbh *bh_get(const char *id)
     }
     if (!b) vlog("ink brush %s: %s (the line's disc instead)\n", id, err[0] ? err : "rejected");
     else vlog("ink brush %s: loaded (%zu bytes, kind %d)\n", id, len, epdb_kind(b));
-    memset(fr, 0, sizeof *fr);
-    snprintf(fr->id, sizeof fr->id, "%s", id);
-    fr->b = b;
-    fr->cached = 1;
-    fr->used = now;
-    return b ? fr : NULL;
+    return bh_fill(fr, id, b, now);
 }
 
 /* ---- direct pen ink --------------------------------------------------------
@@ -2994,6 +3025,12 @@ static void pen_scan(void)
  * diameter in panel px (~9 px/mm), WMIN without pressure to WMAX at
  * full, pressure^EXP between (default 3-7^1); an app's own brush
  * (glassine_ink_v1 set_brush) wins over it
+ * @pen=pen|brush|charcoal|calligraphy|default  (+ @pen_width=MM @pen_soft=PCT @pen_density=PCT @pen_nib=PCT @pen_angle=DEG)
+ * the user's default pen ink, glassine-settings > Pen (epd-penstyle.h): the
+ * brush where neither the app (glassine_ink_v1) nor its own eink.conf line
+ * (brush=) names one. Applies to the next stroke, no restart. Without
+ * @pen= (or @pen=default) the built-in 3-7 disc. The '*' line's brush= gives way to it.
+ * @pen_width is in mm: the adapter's panel_width_mm gives the panel's pixels per mm (else the Note Air's, 9)
  * eraser=W | eraser=WMIN-WMAX[^EXP] | eraser=none the pen's eraser end:
  * whitens at that width (default none: the app's frame shows it)
  * paint=LO-HI | paint=STEP the app's own run range (mmin=/mmax= names, e.g.
@@ -3352,16 +3389,58 @@ static int ink_cur;                     /* the pen thread's mask (atomic) */
 static int ink_hz;                      /* the pen thread's hazard: mask + 1 (0: none; atomic) */
 static int ink_areas;                   /* sway sent areas: the mask decides (else ink_window) */
 
-/* a rect's brush: sway's (the app set it), else its profile's brush=/eraser=,
- * else the default; per end. *tid / *rid: sway's brush file of that end when
- * sway's end won ("" none) */
+/* the output's turn (glassine-rotd's /run/glassine-rotation), read when ink areas are rebuilt */
+static int panel_rot(void)
+{
+    int r = 0;
+    FILE *f = fopen("/run/glassine-rotation", "r");
+    if (f) {
+        if (fscanf(f, "%d", &r) != 1) r = 0;
+        fclose(f);
+    }
+    r %= 360;
+    return r < 0 ? r + 360 : r / 90 * 90;
+}
+/* the user's default pen (epd-penstyle.h) as a tip: *id = its brush file's id ("" a plain disc) */
+static brush user_pen_tip(char id[17])
+{
+    static char kept[17];
+    ps_brush pb;
+    ps_build(&user_pen, (float)epd_adapter_px_per_mm(&adapter), panel_rot(), &pb);
+    id[0] = 0;
+    if (pb.custom) {
+        static uint8_t buf[NB_HDR + 64 * 64 * 16];
+        size_t n = epdb_encode(&pb.desc, buf);
+        if (n) {
+            /* the id names the file; a taper is not in the file, so it goes into the hash (an app's
+             * brush of the same bytes must not come out tapered) */
+            uint8_t hb[sizeof buf + 4];
+            memcpy(hb, buf, n);
+            memcpy(hb + n, &pb.taper, 4);
+            epdb_id(hb, n + (pb.taper > 0 ? 4 : 0), kept);
+            if (bh_put(kept, buf, n, pb.taper)) memcpy(id, kept, 17);     /* (cached now: the loop's ink_end finds it) */
+        }
+    }
+    return (brush){ BR_PEN, pb.dmin, pb.dmax, pb.exp };
+}
+
+/* a rect's brush, per end: sway's (the app set it), else its own app line's brush=/eraser=,
+ * else the user's default pen (glassine-settings > Pen; the '*' line's brush= gives way to it),
+ * else the built-in disc. *tid / *rid: the brush file of that end when it has one ("" none) */
 static inkbrush ink_brush_for(int sbr, const char *app, const char **tid, const char **rid)
 {
     static const swbrush none;
+    static char uid[17];
     const swbrush *sw = sbr > 0 && sbr <= INK_MAXB ? &ink_b[sbr] : &none;
-    inkbrush d = BRUSH_DEFAULT, p = profile_for(app)->br, s = sw->v;
+    const profile *pf = profile_for(app);
+    inkbrush d = BRUSH_DEFAULT, p = pf->br, s = sw->v;
     *tid = *rid = "";
-    if (p.tip.kind) d.tip = p.tip;
+    if (user_pen.active) {
+        d.tip = user_pen_tip(uid);
+        *tid = uid;
+        if (pf == &defprof) p.tip = (brush){ 0 };
+    }
+    if (p.tip.kind) { d.tip = p.tip; *tid = ""; }
     if (p.rub.kind) d.rub = p.rub;
     if (s.tip.kind) { d.tip = s.tip; *tid = sw->tip; }
     if (s.rub.kind) { d.rub = s.rub; *rid = sw->rub; }

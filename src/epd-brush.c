@@ -36,6 +36,7 @@ struct epd_brush {
     int round_hard;                     /* hard disc: the span path when round */
     float hardness, spacing, elong, angle;  /* angle in radians */
     float pj, sj, oj;
+    float taper;                        /* start taper, in widths of dmax (0: none; not in the file) */
     uint8_t curve[NB_NCURVE][16];
     uint16_t prof[NPROF];               /* disc coverage 0..256 */
     uint8_t *tip;                       /* tsize^2 * tvar (NULL: disc) */
@@ -495,6 +496,16 @@ static void stamp(const epd_brush *b, ctx *c, const dab *k)
     }
 }
 
+float epdb_taper_gain(float u)
+{
+    u = clampf(u, 0, 1);
+    return 0.1f + 0.9f * (1 - (1 - u) * (1 - u));
+}
+void epdb_set_taper(epd_brush *b, float widths)
+{
+    if (b) b->taper = widths > 0 && widths < 32 ? widths : 0;
+}
+
 /* ---- the stroke ------------------------------------------------------------- */
 static uint32_t rnd(epdb_stroke *s)
 {
@@ -538,6 +549,8 @@ epdb_box epdb_segment(const epd_brush *b, float dmin, float dmax, float pexp,
     if (L > 0.5f || (s->n == 1 && L > 1e-3f)) s->dir = atan2f(dy, dx);
     float sx = s->lx, sy = s->ly;
     int first = s->n == 1;
+    float run0 = s->run;
+    if (L < 1e5f) s->run += L;
     s->lx = p->x; s->ly = p->y; s->lt = p->t;
     if (s->n < 1 << 30) s->n++;
     if (!b || b->kind == NB_NONE || !t || !t->grey) return c.box;
@@ -589,6 +602,10 @@ epdb_box epdb_segment(const epd_brush *b, float dmin, float dmax, float pexp,
         k.cx = sx + dx * f;
         k.cy = sy + dy * f;
         k.d = D;
+        if (b->taper > 0 && dmax > 0) {            /* the start: a fine point growing along the path */
+            float tl = b->taper * dmax, at = run0 + pos;
+            if (at < tl) k.d = D * epdb_taper_gain(at / tl);
+        }
         k.a = (int)op;
         k.var = b->tvar > 1 ? (int)(rnd(s) % b->tvar) : 0;
         stamp(b, &c, &k);

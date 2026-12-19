@@ -92,6 +92,14 @@ epd_brush *epdb_disc(int erase);
 epd_brush *epdb_ref(epd_brush *b);
 void epdb_unref(epd_brush *b);
 int epdb_kind(const epd_brush *b);     /* NB_INK / NB_ERASE / NB_NONE */
+/* The start taper of a brush made here (the user's default pen; not part of the file, a brush
+ * from an app has none): the first dabs of a stroke are a fine point that grows to the size the
+ * pressure gives over `widths` x the line's dmax of path, along epdb_taper_gain. 0 = none. Set
+ * before the brush is shared (main thread, right after epdb_load). */
+void epdb_set_taper(epd_brush *b, float widths);
+/* the size factor at u = distance run / taper length (0..1): 0.1 at 0 to 1 at 1, ease-out
+ * (1 - (1-u)^2 of the span), the same function the painters of finished strokes use */
+float epdb_taper_gain(float u);
 
 /* ---- drawing (pen thread) ---------------------------------------------- */
 /* one pen report, in panel buffer px (the frame ink_disc writes) */
@@ -111,6 +119,7 @@ typedef struct {
     float dist;                         /* distance walked since the last dab */
     float vel;                          /* smoothed speed, panel px/s (curve range 0..4000 = ~0..450 mm/s) */
     float dir;                          /* stroke direction, radians */
+    float run;                          /* path length walked so far, panel px (the taper's distance) */
     int n;                              /* points so far */
 } epdb_stroke;
 
