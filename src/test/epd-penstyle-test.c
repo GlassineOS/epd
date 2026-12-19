@@ -79,8 +79,9 @@ static void t_build(void)
     CHECK(b.custom && b.desc.hardness == 1 && b.dmin < b.dmax, "firm brush");
     s.soft = 1;
     ps_build(&s, 9, 0, &b);
-    CHECK(NEAR(b.desc.hardness, 0.15f, 1e-4f) && (b.desc.curves_present & (1 << NB_CURVE_P_OPACITY)), "softest brush, pressure -> opacity");
-    CHECK(b.desc.curve[NB_CURVE_P_OPACITY][0] < b.desc.curve[NB_CURVE_P_OPACITY][15] && b.desc.curve[NB_CURVE_P_OPACITY][15] == 255, "light touch = lighter");
+    CHECK(NEAR(b.desc.hardness, 0.15f, 1e-4f), "softest brush");
+    CHECK(b.desc.opacity == 255 && !(b.desc.curves_present & (1 << NB_CURVE_P_OPACITY)),
+          "every dab at full ink (dabs darken, never add up: a part-opacity dab = a grey line = dots on the panel)");
     uint8_t buf[NB_HDR + 64 * 64 * 16];
     CHECK(epdb_encode(&b.desc, buf) == NB_HDR, "encodes");
     s.kind = PS_CALLIGRAPHY; s.nib = 0.3f; s.angle = 40;
@@ -164,7 +165,7 @@ static void t_draw(void)
     CHECK(NEAR(pb.desc.angle_deg, ps_panel_angle(40, 90), 1e-3f), "rot 90 angle");
     epdb_desc_default(&pb.desc);
     epdb_unref(b);
-    /* brush: soft edge falls off; light pressure is thinner and lighter than hard */
+    /* brush: soft edge falls off; light pressure is thinner */
     s.kind = PS_BRUSH; s.soft = 1; s.width_mm = 1.5f;
     ps_build(&s, 9, 0, &pb);
     b = mk(&pb.desc);
@@ -189,6 +190,18 @@ static void t_draw(void)
         CHECK(mid > 2 * mid0, "a soft edge is wider than a firm one: %d vs %d graded px", mid, mid0);
         s.soft = 1;
         ps_build(&s, 9, 0, &pb);
+    }
+    for (float pr = 0.15f; pr <= 1; pr += 0.425f) {     /* the line's middle is ink at any pressure, also soft */
+        clear();
+        draw_page(b, &pb, 300, 380, 0, 160, pr);
+        int on = 0, n = 0;
+        for (float u = -64; u <= 64; u += 1) {
+            float bx, by;
+            page_to_buf(300 + u, 380, &bx, &by);
+            on += grey[(int)lrintf(by) * W + (int)lrintf(bx)] < 64;
+            n++;
+        }
+        CHECK(on == n, "soft brush at pressure %.2f: the middle is ink all along (%d of %d px)", pr, on, n);
     }
     clear();
     draw_page(b, &pb, 300, 380, 0, 160, 0.15f);

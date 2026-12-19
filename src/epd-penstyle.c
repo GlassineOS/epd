@@ -80,17 +80,15 @@ void ps_build(const ps_style *s, float ppmm, int rot, ps_brush *o)
     epdb_desc_default(&o->desc);
     switch (s->kind) {
     case PS_BRUSH: {
-        /* a soft round dab, close together, each a part of full ink; light pressure = thinner and lighter */
+        /* a soft round dab: full ink at its core, the edge falls off with the softness; light pressure = thinner.
+         * Every dab is at full opacity: dabs darken (the darkest wins, they never add up), so a part-opacity
+         * dab would leave the whole line grey, and a grey pen line is dots on the panel (the preview is dithered) */
         epdb_desc *d = &o->desc;
         o->custom = 1;
         o->dmin = clampf(W * 0.35f, 1.5f, W);
         o->dmax = W;
         d->hardness = 1 - 0.85f * clampf(s->soft, 0, 1);
         d->spacing = 0.12f;
-        d->opacity = 115;                   /* ~45 % a dab: the dabs build up to a full core and a graded edge */
-        d->curves_present = 1 << NB_CURVE_P_OPACITY;
-        for (int i = 0; i < 16; i++)        /* 35 % at a touch, full from 60 % pressure */
-            d->curve[NB_CURVE_P_OPACITY][i] = (uint8_t)lrintf(255 * clampf(0.35f + 0.65f * (i / 15.0f) / 0.6f, 0, 1));
         break;
     }
     case PS_CALLIGRAPHY: {
