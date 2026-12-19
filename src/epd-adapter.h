@@ -11,6 +11,9 @@
  * blanks). Unknown keys are ignored: other tools read their own from the
  * same file. The keys:
  *   panel_width, panel_height  the panel's native size (the engine's, so far)
+ *   panel_width_mm  the panel's width in mm (0 = not given): the pen's default width
+ *                 (epd-penstyle.h) and the shell's interface size read it; no key,
+ *                 the density of the Note Air's panel (EPD_AD_PX_PER_MM)
  *   rotation      the portrait surface -> the panel: ccw (default), cw or none
  *   waveform      the waveform file; the last one wins, and an empty one (or
  *                 one too long to keep) is the default. glassine-epdd-desktop
@@ -50,12 +53,14 @@
 
 #define EPD_ADAPTER_CONF "/etc/glassine/epd.conf"
 #define EPD_AD_N 4                      /* entries of a list key */
+#define EPD_AD_PX_PER_MM 9              /* the Note Air's panel: ~227 dpi */
 #define EPD_AD_CELSIUS 24               /* when no temperature file reads */
 
 enum { EPD_ROT_NONE, EPD_ROT_CCW, EPD_ROT_CW };
 
 typedef struct {
     int width, height, rot, temp_scale;
+    double width_mm;                    /* 0: not given */
     char waveform[256];
     char temp[EPD_AD_N][256];           /* a list ends at its first empty entry */
     char light[EPD_AD_N][256];
@@ -110,6 +115,7 @@ static inline void epd_adapter_parse(epd_adapter *a, FILE *f)
         for (char *e = v + strlen(v); e > v && (e[-1] == ' ' || e[-1] == '\t');) *--e = 0;
         if (!strcmp(l, "panel_width")) a->width = atoi(v);
         else if (!strcmp(l, "panel_height")) a->height = atoi(v);
+        else if (!strcmp(l, "panel_width_mm")) a->width_mm = atof(v) > 0 ? atof(v) : 0;
         else if (!strcmp(l, "rotation")) a->rot = !strcmp(v, "cw") ? EPD_ROT_CW : !strcmp(v, "none") ? EPD_ROT_NONE : EPD_ROT_CCW;
         else if (!strcmp(l, "waveform"))
             snprintf(a->waveform, sizeof a->waveform, "%s", *v && strlen(v) < sizeof a->waveform ? v : EPD_AD_WAVEFORM);
@@ -140,6 +146,13 @@ static inline int epd_adapter_load(epd_adapter *a, const char *path)
     epd_adapter_parse(a, f);
     fclose(f);
     return 0;
+}
+
+/* the panel's pixels per mm: width / panel_width_mm when the file gives it (and it is plausible), else the Note Air's */
+static inline double epd_adapter_px_per_mm(const epd_adapter *a)
+{
+    double d = a->width_mm > 0 && a->width > 0 ? a->width / a->width_mm : 0;
+    return d >= 2 && d <= 60 ? d : EPD_AD_PX_PER_MM;
 }
 
 /* the temperature in C: the first temperature file that reads, divided by
