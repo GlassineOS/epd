@@ -15,7 +15,14 @@ jobs:
             make all
             GLASSINE_UPD_NOFLIPS=1 make check
             make DESTDIR=/tmp/d install && find /tmp/d -type f | sort
+            mkdir -p dist && cp -a /tmp/d/. dist/
             make clean'
+      - name: keep the arm64 programs for download (test copies on a device)
+        uses: actions/upload-artifact@v7
+        with:
+          name: epd-arm64-${{ github.sha }}
+          path: dist/
+          retention-days: 14
   generic:
     runs-on: ubuntu-24.04
     steps:
