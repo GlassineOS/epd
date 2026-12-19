@@ -2869,7 +2869,7 @@ static inkbh *bh_fill(inkbh *fr, const char *id, epd_brush *b, int64_t now)
 }
 /* a brush from bytes made here (the user's default pen), cached under its id like a file's.
  * Main thread only; NULL when it will not load (the caller's disc then). */
-static inkbh *bh_put(const char *id, const uint8_t *buf, size_t len)
+static inkbh *bh_put(const char *id, const uint8_t *buf, size_t len, float taper)
 {
     int64_t now = now_ms();
     inkbh *h, *fr;
@@ -2878,6 +2878,7 @@ static inkbh *bh_put(const char *id, const uint8_t *buf, size_t len)
     char err[96] = "";
     epd_brush *b = epdb_load(buf, len, err, sizeof err);
     if (!b) vlog("ink brush %s: %s (the line's disc instead)\n", id, err[0] ? err : "rejected");
+    else epdb_set_taper(b, taper);
     return bh_fill(fr, id, b, now);
 }
 /* the brush file of a valid id: cached, else read + prepared (main thread
@@ -3024,7 +3025,7 @@ static void pen_scan(void)
  * diameter in panel px (~9 px/mm), WMIN without pressure to WMAX at
  * full, pressure^EXP between (default 3-7^1); an app's own brush
  * (glassine_ink_v1 set_brush) wins over it
- * @pen=pen|brush|calligraphy|default  (+ @pen_width=MM @pen_soft=PCT @pen_nib=PCT @pen_angle=DEG)
+ * @pen=pen|brush|charcoal|calligraphy|default  (+ @pen_width=MM @pen_soft=PCT @pen_density=PCT @pen_nib=PCT @pen_angle=DEG)
  * the user's default pen ink, glassine-settings > Pen (epd-penstyle.h): the
  * brush where neither the app (glassine_ink_v1) nor its own eink.conf line
  * (brush=) names one. Applies to the next stroke, no restart. Without
@@ -3411,8 +3412,13 @@ static brush user_pen_tip(char id[17])
         static uint8_t buf[NB_HDR + 64 * 64 * 16];
         size_t n = epdb_encode(&pb.desc, buf);
         if (n) {
-            epdb_id(buf, n, kept);
-            if (bh_put(kept, buf, n)) memcpy(id, kept, 17);     /* (cached now: the loop's ink_end finds it) */
+            /* the id names the file; a taper is not in the file, so it goes into the hash (an app's
+             * brush of the same bytes must not come out tapered) */
+            uint8_t hb[sizeof buf + 4];
+            memcpy(hb, buf, n);
+            memcpy(hb + n, &pb.taper, 4);
+            epdb_id(hb, n + (pb.taper > 0 ? 4 : 0), kept);
+            if (bh_put(kept, buf, n, pb.taper)) memcpy(id, kept, 17);     /* (cached now: the loop's ink_end finds it) */
         }
     }
     return (brush){ BR_PEN, pb.dmin, pb.dmax, pb.exp };

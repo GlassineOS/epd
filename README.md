@@ -20,7 +20,7 @@ track of what the panel shows.
 | `src/epd-policy.c`, `src/epd-motion.c` | the refresh policy: which mode, when to clean up, motion |
 | `src/epd-ingest.c`, `src/epd-wl.c`, `src/epd-comp.c` | frame ingest: from the Wayland compositor's e-ink output backend, or as the X compositing manager |
 | `src/epd-brush.c` | pen preview brushes |
-| `src/epd-penstyle.c` | the user's default pen ink: the `@pen*` globals of `eink.conf` -> a brush |
+| `src/epd-penstyle.c` | the user's default pen ink: the `@pen*` globals of `eink.conf` -> a brush (a brush that tapers at the start of a stroke, charcoal's mask of full-ink specks) |
 | `src/epd-knobs.h`, `src/epd-knobs-ctl.h` | the one list of the engine's, drive's, GPU's and ingest's runtime knobs (their globals, first values, control names, `GLASSINE_*` variables) and the daemon's parser over it |
 | `src/epd-adapter.h` | the device adapter (`/etc/glassine/epd.conf`): its parser and defaults, the temperature reader, the pen and touch names; `conf/epd.conf.onyx-noteair` is the Note Air's |
 | `src/glassine-epdd.c` | **glassine-epdd**: the recovery's panel daemon (CPU engine, static, no GPU) |
@@ -62,7 +62,7 @@ Other components depend on these names; changing one is a coordinated change.
 | `/run/glassine-epdd-desktop.ctl` | control FIFO of the desktop daemon (settings, shell, tests); root:video 0660 (the panel group), so its writers must be in it. The commands are in [`docs/control-fifo.md`](docs/control-fifo.md) and, in full, in the help comment at the top of `src/glassine-epdd-desktop.c` (from "FIFO commands"); the knobs' control names are in `src/epd-knobs.h` |
 | `/run/glassine-epdd-desktop.levels`, `.classes`, `-frames.csv` | status files of the desktop daemon |
 | `/run/glassine-epdd-prof/` | the only place a control line (`main_prof_csv=`, `drive_prof_csv=`) may write to, and where `shot`, `dcmap` and `srccheck` put their PGMs: root-owned, 0750 the panel group, files 0640. A path outside it is refused |
-| `/etc/glassine/eink.conf` | per-application refresh profiles, and the globals; among them the default pen ink (`@pen=pen\|brush\|calligraphy\|default`, `@pen_width=MM`, `@pen_soft=PCT`, `@pen_nib=PCT`, `@pen_angle=DEG`; `src/epd-penstyle.h`), written by Settings' Pen page: the preview brush where neither the app nor its own profile line names one |
+| `/etc/glassine/eink.conf` | per-application refresh profiles, and the globals; among them the default pen ink (`@pen=pen\|brush\|charcoal\|calligraphy\|default`, `@pen_width=MM`, `@pen_soft=PCT`, `@pen_density=PCT`, `@pen_nib=PCT`, `@pen_angle=DEG`; `src/epd-penstyle.h`), written by Settings' Pen page: the preview brush where neither the app nor its own profile line names one |
 | `/etc/glassine/epd.conf` | the device adapter (`panel_width_mm`, optional: the pen width's px per mm) |
 | `GLASSINE_EPD_GROUP` | the panel group named in the rows above (default `video`): the group of the socket, the control FIFO, the profile directory and `eink.conf`, and the members the socket accepts. Empty or unknown: root only (`src/epd-group.h`) |
 | `GLASSINE_*` environment variables | tuning switches of the engine, the drive, the GPU, the ingest, the daemons and the tests. `src/epd-knobs.h` (the rows' `env` column) is the list of the knobs' variables; `GLASSINE_EPDD_WBF` (the waveform file) is in `src/epd-adapter.h`; see [`docs/knobs.md`](docs/knobs.md) |

@@ -13,7 +13,7 @@ static float clampf(float v, float lo, float hi) { return !(v >= lo) ? lo : v > 
 
 void ps_init(ps_style *s)
 {
-    *s = (ps_style){ 0, PS_PEN, 0.8f, 0.5f, 0.35f, 45 };
+    *s = (ps_style){ 0, PS_PEN, 0.8f, 0.5f, 0.35f, 45, 1 };
 }
 
 /* the value of whole-word key in cmd (word starts at the line's start, after
@@ -47,14 +47,54 @@ int ps_apply(ps_style *s, const char *cmd)
     if ((v = word(cmd, "pen"))) {
         if (!strncmp(v, "pen", 3)) { s->active = 1; s->kind = PS_PEN; }
         else if (!strncmp(v, "brush", 5)) { s->active = 1; s->kind = PS_BRUSH; }
+        else if (!strncmp(v, "charcoal", 8)) { s->active = 1; s->kind = PS_CHARCOAL; }
         else if (!strncmp(v, "calligraphy", 11)) { s->active = 1; s->kind = PS_CALLIGRAPHY; }
         else if (!strncmp(v, "default", 7)) s->active = 0;
     }
     if ((v = word(cmd, "pen_width")) && num(v, 0.3f, 3, &f)) s->width_mm = f;
     if ((v = word(cmd, "pen_soft")) && num(v, 0, 100, &f)) s->soft = f / 100;
+    if ((v = word(cmd, "pen_density")) && num(v, 20, 100, &f)) s->density = f / 100;
     if ((v = word(cmd, "pen_nib")) && num(v, 10, 100, &f)) s->nib = f / 100;
     if ((v = word(cmd, "pen_angle")) && num(v, 0, 180, &f)) s->angle = f;
     return memcmp(&o, s, sizeof o) != 0;
+}
+
+static float edge(float r, float soft)
+{
+    float rc = 1 - 0.85f * soft;
+    return r <= rc ? 1 : r >= 1 ? 0 : (1 - r) / (1 - rc);
+}
+
+/* pd for a target density at the centre of a line: the dabs that lay over a point there are the ones whose centre is
+ * within +-1 mask radius along the line, one every 2 * spacing radii; the point is at mask offset u from each, ink with
+ * probability pd * edge(|u|); the union is 1 - prod(1 - pd edge). Solved by bisection */
+float ps_grain_pd(float density, float soft, float spacing)
+{
+    if (density >= 0.999f) return 1;
+    float lo = 0, hi = 1;
+    int n = (int)(1 / spacing + 0.5f);
+    for (int it = 0; it < 30; it++) {
+        float pd = (lo + hi) / 2, none = 1;
+        for (int i = 0; i < n; i++) {
+            float u = fabsf((i + 0.5f) / n * 2 - 1);
+            none *= 1 - pd * edge(u, soft);
+        }
+        if (1 - none < density) lo = pd; else hi = pd;
+    }
+    return (lo + hi) / 2;
+}
+
+void ps_grain(uint8_t *out, int S, int V, float pd, float soft)
+{
+    uint32_t x = PS_GRAIN_SEED;
+    for (int v = 0; v < V; v++)
+        for (int j = 0; j < S; j++)
+            for (int i = 0; i < S; i++) {
+                float u = (i + 0.5f) / S * 2 - 1, w = (j + 0.5f) / S * 2 - 1, r = sqrtf(u * u + w * w);
+                x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+                float q = (x >> 8) * (1.0f / 16777216);
+                out[((size_t)v * S + j) * S + i] = r < 1 && q < pd * edge(r, soft) ? 255 : 0;
+            }
 }
 
 /* the same turn as sway's panel_angle (glassine-ink-area.c): layout angle (clockwise, y down)
@@ -80,15 +120,33 @@ void ps_build(const ps_style *s, float ppmm, int rot, ps_brush *o)
     epdb_desc_default(&o->desc);
     switch (s->kind) {
     case PS_BRUSH: {
-        /* a soft round dab: full ink at its core, the edge falls off with the softness; light pressure = thinner.
-         * Every dab is at full opacity: dabs darken (the darkest wins, they never add up), so a part-opacity
-         * dab would leave the whole line grey, and a grey pen line is dots on the panel (the preview is dithered) */
+        /* a round, crisp dab that starts as a fine point: the taper (epdb_set_taper) is the hairs touching the paper,
+         * the pressure the hairs bending; light pressure = a seventh of the width. Every dab is full ink: dabs darken
+         * (the darkest wins, they never add up), so a part-opacity dab would leave the line grey, and a grey pen
+         * line is dots on the panel (the preview is dithered) */
         epdb_desc *d = &o->desc;
+        o->custom = 1;
+        o->dmin = clampf(W / 7, 1.5f, W);
+        o->dmax = W;
+        d->hardness = 1;
+        d->spacing = 0.1f;
+        o->taper = PS_TAPER;
+        break;
+    }
+    case PS_CHARCOAL: {
+        /* grain: a mask of full-ink specks (255 or nothing), the edge's specks thinning out with the softness,
+         * the body of the density chosen. light pressure = thinner (0.35) */
+        epdb_desc *d = &o->desc;
+        float sp = 0.2f, soft = clampf(s->soft, 0, 1);
         o->custom = 1;
         o->dmin = clampf(W * 0.35f, 1.5f, W);
         o->dmax = W;
-        d->hardness = 1 - 0.85f * clampf(s->soft, 0, 1);
-        d->spacing = 0.12f;
+        d->hardness = 1;
+        d->spacing = sp;
+        d->tip_size = PS_GRAIN_S;
+        d->tip_variants = PS_GRAIN_V;
+        d->tip = o->grain;
+        ps_grain(o->grain, PS_GRAIN_S, PS_GRAIN_V, ps_grain_pd(clampf(s->density, 0.2f, 1), soft, sp), soft);
         break;
     }
     case PS_CALLIGRAPHY: {
