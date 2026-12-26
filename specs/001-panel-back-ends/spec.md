@@ -2,7 +2,7 @@
 
 **Feature Branch**: `epd-backends`
 **Created**: 2026-12-26
-**Status**: Draft
+**Status**: Approved 2026-12-26
 **Input**: "I would appreciate if we would modularize and reuse instead of double-maintaining a side channel"
 
 ## Context
@@ -79,9 +79,21 @@ running. It tries again at a bounded rate and never leaves the panel's high volt
   The shared part MUST decide from that report, never from the name of a device.
 - **FR-004**: After the last update has finished, the panel MUST show what the shared part
   believes it shows. A back end that can't be sure MUST say so, and the area is then
-  repainted cleanly.
+  repainted cleanly. After a start or a failure nothing is certain, so the first update is a
+  full clean one.
 - **FR-005**: Which back ends a build contains MUST be a build choice. Which one runs
   MUST follow from the device's settings.
+
+### What is known about the panel
+
+- **FR-004a**: The picture the panel should show, and the estimate of how worn each area
+  looks after fast refreshes, are shared: every back end gets them. The estimate MUST work
+  at any panel size, and its weights MUST be adjustable per device.
+- **FR-004b**: How far each pixel really got, and whether its drive is balanced, belongs to
+  a back end that can cut a drive short. The Note Air's engine MUST keep this record, and
+  the repairs based on it, unchanged.
+- **FR-004c**: A back end whose controller always plays a drive to its end keeps no such
+  record. It cleans by area, and the balance rests on the maker's waveform.
 
 ### Size and settings
 
