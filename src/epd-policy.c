@@ -169,7 +169,7 @@ static int cut_rest(const policy *p) { return p->cut_auto ? 0 : p->cut_fixed; }
 /* forget everything pending (full refresh, pause, sleep) */
 static void forget(policy *p)
 {
-    p->dirty.n = 0; p->inked.n = 0; p->ink_rec.n = 0; p->ink_held = 0;
+    p->dirty.n = 0; p->calm.n = 0; p->inked.n = 0; p->ink_rec.n = 0; p->ink_held = 0;
     p->inkd.n = 0; p->inkr.n = 0; p->ink_debt.n = 0;
     memset(p->ink_tile, 0, sizeof p->ink_tile); p->ink_tiles = 0;
     p->cand.n = 0; p->stale.n = 0; p->popup.n = 0; p->ptr_dirty.n = 0;
@@ -611,6 +611,19 @@ static int ghosted(const policy *p, box b)
     return 0;
 }
 
+/* settle=melt: a calm paint's melt over b, never an area flash: one drives the
+ * greys that did not change through black. Its tiles stay one DU short of
+ * their ghost clear (what a melt leaves is the refresher's: epd-refresh.h) */
+static void calm_settle(policy *p, actions *out, box b, int who, int64_t now)
+{
+    send_gc16n(p, out, b, M_PART, who, SEND_MELT | SEND_CALM, now);
+    for (int ty = b.y0 / GTILE; ty <= (b.y1 - 1) / GTILE && ty < GTH; ty++)
+        for (int tx = b.x0 / GTILE; tx <= (b.x1 - 1) / GTILE && tx < GTW; tx++)
+            if (p->ghost[ty * GTW + tx] >= GHOST_MAX) {
+                p->ghost[ty * GTW + tx] = GHOST_MAX - 1;
+            }
+}
+
 /* the least time between two bursts right now: run_ms in a motion run; with no
  * input (touch, pen ink) for quiet_after ms, quiet_ms — whatever repaints on its
  * own (clock, htop, a progress bar) then collects into one update per quiet_ms
@@ -748,7 +761,7 @@ static void cleanup(policy *p, int64_t now, actions *out)
     if (single(p)) {
         if (p->log) p->log("single mode: cleanup dropped (%d dirty, %d stale)\n", p->dirty.n, p->stale.n);
         p->stale.n = 0;
-        p->dirty.n = 0; p->ink_held = 0; p->inkd.n = 0; p->inkr.n = 0; p->ptr_dirty.n = 0;
+        p->dirty.n = 0; p->calm.n = 0; p->ink_held = 0; p->inkd.n = 0; p->inkr.n = 0; p->ptr_dirty.n = 0;
         p->run_bursts = 0; p->run_box = (box){0}; p->run_win = (box){0};
         p->run_cut = 0; p->run_always = 0; p->run_said = 0;
         p->m_w = 0; p->m_level = LV_GC16; p->m_down_since = 0;
@@ -766,9 +779,11 @@ static void cleanup(policy *p, int64_t now, actions *out)
             if (p->log) p->log("stale flash %d,%d-%d,%d\n", b.x0, b.y0, b.x1, b.y1);
             grab(out, b);
             list_drop_inside(&p->dirty, b);
+            list_drop_inside(&p->calm, b);
             list_drop_inside(&p->ptr_dirty, b);
             if (box_inside(p->run_box, b)) { p->run_bursts = 0; p->run_box = (box){0}; }
-            send_gc16(p, out, b, M_AREA, who, now);
+            if (p->melt) calm_settle(p, out, b, who, now);      /* (no flash: what stands in black and white melts, the rest is exact) */
+            else send_gc16(p, out, b, M_AREA, who, now);
         }
         p->stale.n = 0;
     }
@@ -806,7 +821,11 @@ static void cleanup(policy *p, int64_t now, actions *out)
             list_drop_inside(&p->dirty, rb);
         }
         grab(out, rb);
-        send_gc16n(p, out, rb, flash ? M_AREA : M_PART, who, SEND_MELT, now);   /* (the daemon: run_end=melt paints the DBK melt, gc16 this GC16) */
+        if (p->melt) {                  /* (never an area flash: calm_settle; its own melt, darker greys by way of black) */
+            calm_settle(p, out, rb, who, now);
+            out->a[out->n - 1].n &= ~SEND_CALM;
+        } else send_gc16n(p, out, rb, flash ? M_AREA : M_PART, who, SEND_MELT, now);   /* (the daemon: settle=melt paints the DBK melt, gc16 this GC16) */
+        list_drop_inside(&p->calm, rb);
         list_drop_inside(&p->ptr_dirty, rb);
     }
     /* ink_clean=damage: the strokes' cleanup is a DU of the app's content (it
@@ -828,9 +847,22 @@ static void cleanup(policy *p, int64_t now, actions *out)
         list_fold(&p->dirty, 2);
         for (int i = 0; i < p->dirty.n; i++) {
             grab(out, p->dirty.b[i]);
-            send_gc16(p, out, p->dirty.b[i], p->clean_full || p->run_cut ? M_AREA : M_PART, who, now);
+            if (p->melt) calm_settle(p, out, p->dirty.b[i], who, now);
+            else send_gc16(p, out, p->dirty.b[i], p->clean_full || p->run_cut ? M_AREA : M_PART, who, now);
             list_drop_inside(&p->ptr_dirty, p->dirty.b[i]);
         }
+    }
+    /* the calm paints (settle=melt): black and white already, they melt into
+     * their greys */
+    if (p->calm.n) {
+        list_fold(&p->calm, 3);
+        for (int i = 0; i < p->calm.n; i++) {
+            box b = p->calm.b[i];
+            grab(out, b);
+            calm_settle(p, out, b, who, now);
+            list_drop_inside(&p->ptr_dirty, b);
+        }
+        p->calm.n = 0;
     }
     /* tiles DU'd often since their last flash: clear the ghosting there only */
     boxlist gh = {0};
@@ -843,7 +875,8 @@ static void cleanup(policy *p, int64_t now, actions *out)
     for (int i = 0; i < gh.n; i++) {
         if (p->log) p->log("ghost clear %d,%d-%d,%d\n", gh.b[i].x0, gh.b[i].y0, gh.b[i].x1, gh.b[i].y1);
         grab(out, gh.b[i]);
-        send_gc16(p, out, gh.b[i], M_AREA, who, now);
+        if (p->melt) calm_settle(p, out, gh.b[i], who, now);
+        else send_gc16(p, out, gh.b[i], M_AREA, who, now);
         list_drop_inside(&p->ptr_dirty, gh.b[i]);
     }
     /* the pointer's paints (pol_pointer): ONE GC16 partial where it went, the
@@ -882,10 +915,11 @@ static int small_motion(policy *p, int64_t now, int w)
             for (int k = 0; k < p->mv_n[i]; k++) mv[n++] = p->mv_b[i][k];
     long ma = union_area(mv, n);
     if (!ma) return 0;
-    box debt[MAXBOX * 2 + 1];
+    box debt[MAXBOX * 3 + 1];
     int nd = 0;
     debt[nd++] = p->run_box;
     for (int i = 0; i < p->dirty.n; i++) debt[nd++] = p->dirty.b[i];
+    for (int i = 0; i < p->calm.n; i++) debt[nd++] = p->calm.b[i];
     for (int i = 0; i < p->stale.n; i++) debt[nd++] = p->stale.b[i];
     long da = union_area(debt, nd);
     if ((double)da < p->clean_motion * ma) return 0;
@@ -942,7 +976,7 @@ static void ink_debt_clean(policy *p, int64_t now, actions *out)
 /* the idle cleanup has work (pol_step runs it, pol_timeout wakes for it) */
 static int clean_waits(const policy *p)
 {
-    return p->dirty.n || p->inkd.n || p->inkr.n || p->run_bursts || p->stale.n || p->ptr_dirty.n;
+    return p->dirty.n || p->calm.n || p->inkd.n || p->inkr.n || p->run_bursts || p->stale.n || p->ptr_dirty.n;
 }
 /* the pen is up and nothing of its strokes waits (previews, their cleanup, a re-render) */
 static int pen_quiet(const policy *p, int inking) { return !inking && !p->inked.n && !p->inkd.n && !p->inkr.n; }
@@ -1049,7 +1083,7 @@ int pol_step(policy *p, int64_t now, int inking, int pend_n, int64_t first_dmg, 
 static void gc16_cleans(policy *p, const boxlist *ch)
 {
     for (int i = 0; i < ch->n; i++) {
-        list_drop_inside(&p->dirty, ch->b[i]); list_drop_inside(&p->ptr_dirty, ch->b[i]);
+        list_drop_inside(&p->dirty, ch->b[i]); list_drop_inside(&p->calm, ch->b[i]); list_drop_inside(&p->ptr_dirty, ch->b[i]);
     }
     if (p->state == S_CLEANUP && !clean_waits(p) && !p->inked.n)
         to(p, S_IDLE);                      /* (nothing left to clean) */
@@ -1110,6 +1144,14 @@ static int in_run_win(const policy *p, const boxlist *ch)
     for (int i = 0; i < ch->n; i++) if (!box_empty(box_clip(ch->b[i], p->run_win))) return 1;
     return 0;
 }
+/* settle=melt: a still repaint (the rows after the runs and presses in classify:
+ * the shell's, an app's, a window's new content) is painted without a flash,
+ * black and white first, then the melt. Not a quality app's, a reader's pages
+ * (pages=) or one mode for everything */
+static int calm_melt(const policy *p, const burst_in *in)
+{
+    return p->melt && p->burst_auto && in->pm != PM_QUALITY && !in->pages && !single(p);
+}
 static int pages_every(const burst_in *in) { return in->pages > 0 ? in->pages : PAGES_FLASH; }
 
 /* which row a burst is: pure, no state changes */
@@ -1133,10 +1175,11 @@ static int classify(const policy *p, const burst_in *in, const boxlist *ch, cons
      * a page elsewhere is one GC16 partial */
     if (p->state == S_RUN && in_run_win(p, ch) && !single(p) &&
         (said(p, in, CONTENT_PAGE) || (p->run_said && in->content != CONTENT_MOTION && !in->calm && auto_paint(p, pm)))) return R_SAID_END;
-    if (said(p, in, CONTENT_PAGE)) return R_SAID_PAGE;
+    if (said(p, in, CONTENT_PAGE)) return calm_melt(p, in) ? (f->flash || f->wide ? R_CALM_LARGE : R_DU) : R_SAID_PAGE;
     if (!in->calm && auto_paint(p, pm) &&
         (in->always || pm == PM_FAST || p->c.drag || in->moving || said(p, in, CONTENT_MOTION) ||
-         (!restacked(p, t) && (((f->gc16_busy || f->busy) && !f->tail) || p->state == S_RUN)))) return R_RUN;
+         (!restacked(p, t) && !(p->melt && p->state != S_RUN && hinted(p, t)) &&       /* (a popup opened or closed over a melt still going: no motion) */
+          (((f->gc16_busy || f->busy) && !f->tail) || p->state == S_RUN)))) return R_RUN;
     /* finger down: fast like a run, so the first scroll step shows at once —
      * a GC16 here (the first repaint of a scroll is large) queued every later
      * DU behind it for ~0.5-1 s */
@@ -1146,6 +1189,7 @@ static int classify(const policy *p, const burst_in *in, const boxlist *ch, cons
      * that one mode for everything never DUs) */
     if (!in->calm && p->still_range && p->adaptive && p->has_engine && auto_paint(p, pm) &&
         (p->m_min != LV_GC16 || (single(p) && !f->flash))) return R_STILL_FLOOR;
+    if (calm_melt(p, in)) return f->flash || f->wide ? R_CALM_LARGE : R_DU;
     if (p->burst_auto && f->flash && f->tail) return R_TAIL_LARGE;       /* the run end just flashed: no second flash */
     if (p->burst_auto && f->flash && in->pages && (p->pages_n + 1) % (unsigned)in->pages) return R_PAGE;   /* a page change, no flash */
     if (in->calm && f->flash) return R_CALM_LARGE;                       /* a large shell change, no flash */
@@ -1154,31 +1198,34 @@ static int classify(const policy *p, const burst_in *in, const boxlist *ch, cons
     return R_DU;
 }
 
-/* DU of each (folded) rect, left for the cleanup */
-static void du_dirty(policy *p, actions *out, boxlist *ch, int fold, int64_t t)
+/* DU of each (folded) rect, left for the cleanup (wait: p->dirty, or p->calm) */
+static void du_wait(policy *p, actions *out, boxlist *ch, int fold, boxlist *wait, int64_t t)
 {
     list_fold(ch, fold);
     for (int i = 0; i < ch->n; i++) {
-        send(p, out, ch->b[i], WF_DU, M_PART, t);
-        list_add(&p->dirty, ch->b[i]);
+        send_n(p, out, ch->b[i], WF_DU, M_PART, wait == &p->calm ? DU_DIRECT : 0, t);
+        list_add(wait, ch->b[i]);
     }
     pending(p);
 }
+static void du_dirty(policy *p, actions *out, boxlist *ch, int fold, int64_t t) { du_wait(p, out, ch, fold, &p->dirty, t); }
 
 /* a still change shown black/white first (the dithered or
  * thresholded commit, a DU of every box), the grab and the GC16 partial of the
  * exact greys right behind. Nothing is held and the engine is not asked: the
  * daemon's grab waits for the DU's claim, the GC16 in the engine for lines the
- * lanes have left (and for the pen's, where it just inked). Returns the commit */
+ * lanes have left (and for the pen's, where it just inked). settle=melt: the
+ * melt behind it instead, no flash. Returns the commit */
 static int fast_exact(policy *p, actions *out, boxlist *ch, int64_t t)
 {
     list_fold(ch, 3);
-    for (int i = 0; i < ch->n; i++) send(p, out, ch->b[i], WF_DU, M_PART, t);
+    for (int i = 0; i < ch->n; i++) send_n(p, out, ch->b[i], WF_DU, M_PART, p->melt ? DU_DIRECT : 0, t);
     for (int i = 0; i < ch->n; i++) {
         grab(out, ch->b[i]);
-        send_gc16(p, out, ch->b[i], M_PART, G_FOREIGN, t);
+        if (p->melt) calm_settle(p, out, ch->b[i], G_FOREIGN, t);
+        else send_gc16(p, out, ch->b[i], M_PART, G_FOREIGN, t);
     }
-    if (p->log) p->log("still: DU + GC16\n");
+    if (p->log) p->log("still: DU + %s\n", p->melt ? "melt" : "GC16");
     return p->popup_dither ? C_DITHER : C_THRESH;
 }
 
@@ -1316,10 +1363,14 @@ static int burst(policy *p, const burst_in *in, actions *out)
     /* the run's end picture: its pixels go in exact, and the run's cleanup, now,
      * takes them with what the run left (one refresh, the cleanup's own rules) */
     case R_SAID_END:
-        for (int i = 0; i < ch.n; i++) list_add(&p->dirty, ch.b[i]);
+        if (p->melt) list_fold(&ch, 3);
+        for (int i = 0; i < ch.n; i++) {        /* (settle=melt: to black and white first, the cleanup's melt takes it from there) */
+            if (p->melt) send_n(p, out, ch.b[i], WF_DU, M_PART, DU_DIRECT, t);
+            list_add(&p->dirty, ch.b[i]);
+        }
         if (p->log) p->log("run end: a frame that is no step of it (%s)\n", in->content == CONTENT_PAGE ? "said: page" : "nothing said");
         cleanup(p, t, out);
-        return C_ALL;
+        return !p->melt ? C_ALL : p->popup_dither ? C_DITHER : C_THRESH;
     case R_RUN:
         to(p, S_RUN);
             /* its end flash is clipped to the window it happens in (the union
@@ -1391,11 +1442,15 @@ static int burst(policy *p, const burst_in *in, actions *out)
     }
     case R_CALM_LARGE:
     case R_GC16:
-        if (hinted(p, t) && pm != PM_QUALITY && !single(p)) how = fast_exact(p, out, &ch, t);
+        if ((hinted(p, t) || calm_melt(p, in)) && pm != PM_QUALITY && !single(p)) how = fast_exact(p, out, &ch, t);
         else send_gc16n(p, out, all, M_PART, G_FOREIGN, SEND_WFLASH, t);
         gc16_cleans(p, &ch);
         return how;
     default:                                    /* R_DU */
+        if (calm_melt(p, in)) {                 /* (the greys too in black and white: the melt starts from there) */
+            du_wait(p, out, &ch, 3, &p->calm, t);
+            return p->popup_dither ? C_DITHER : C_THRESH;
+        }
         du_dirty(p, out, &ch, 3, t);
         return how;
     }
@@ -1416,7 +1471,8 @@ int pol_burst(policy *p, const burst_in *in, actions *out)
         /* dithered or binary (a run's step that carries it, a press, a small
          * one): its exact half right behind */
         grab(out, b);
-        send_gc16(p, out, b, M_PART, G_FOREIGN, in->now);
+        if (p->melt) calm_settle(p, out, b, G_FOREIGN, in->now);
+        else send_gc16(p, out, b, M_PART, G_FOREIGN, in->now);
         boxlist cl = { { b }, 1 };
         gc16_cleans(p, &cl);
         if (p->log) p->log("popup: grab + GC16 behind its first paint\n");

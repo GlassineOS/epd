@@ -101,11 +101,11 @@ without the knob, bit for bit (`epd-pay-test` hash `5c83c8d235e46182`, and the w
 pass picks its cap (`pay_pass`), the one place the CPU and the GPU engines share (the GPU renders the
 run's frames from the same tables; the lanes carry no GC16).
 
-**The run end under `run_end=melt`.** The default run end is not a GC16 (see "Run end" below), so it has no
+**The run end under `settle=melt`.** The default run end is not a GC16 (see "Run end" below), so it has no
 black stretch of its own and `dc_pay_run` is not applied to it. The A2 to black and the melt frames count in
 the DC record like any drive (the record moves by each table cell's net drive). Its payback is `dc_pay_melt`
 (default 0 since the shipped melt defaults, below, "Rail frames and payback in the melt"): extra black frames where
-a melted pixel already sits at black. With `run_end=gc16` the run end pays `dc_pay_run` as before.
+a melted pixel already sits at black. With `settle=gc16` the run end pays `dc_pay_run` as before.
 
 The record survives a reexec or a restart of the daemon within one boot: `/run/glassine-epdd-desktop.levels.dc`
 is saved and loaded beside the levels file (same writer, same reader, same lifetime). It does not survive
@@ -205,9 +205,10 @@ defaults" below). The daily `hammer_idle=8 hammer_top=2` are defaults as well.
 
 ## Run end
 
-`run_end=melt|gc16` (default `melt`, live; the environment variable is `GLASSINE_RUN_END`). The refresh
-policy's own words `run_end=partial|flash` (which area mode the run end uses) are separate and unchanged:
-a line holds one word of each pair, on separate lines.
+`settle=melt|gc16` (default `melt`, live; the environment variable is `GLASSINE_SETTLE`; "Soft refresh" in the
+settings app) says how a picture that stands in black and white settles into its greys. It covers two cases: the end
+of a motion run (this section) and the calm paints ("Calm paints" below). The refresh policy's own
+`run_end=partial|flash` is separate: which area mode the run end uses.
 
 A motion run of A2 steps ends with one refresh of the area it touched. With `gc16` that is a GC16: a partial
 one, or an area flash where the area is ghosted or `run_end=flash`. With `melt` the policy sends the same
@@ -229,6 +230,47 @@ sequence ends. `gc16` gives the frames of the build before the knob, bit for bit
 `EPD_GC16` exactly as before (`src/test/unified-ref.txt` and the pay-test hash are unchanged).
 
 A new motion step over pixels still melting: see `run_end_preempt` below.
+
+### Calm paints
+
+A calm paint is one that is never motion: the shell's own surfaces (the bar, its popups), and the first paint where a
+popup just opened or closed. With `settle=gc16` a small one (no rect over `du_max`) is a black/white DU whose greys
+wait for a partial GC16 at the cleanup (`idle_ms`), and a large one a partial GC16. Every pixel the GC16 drives swings
+through black on its way, which is what one sees as a black flash of the bar.
+
+The melt has no such swing, but only for a pixel that starts on a rail; a pixel that starts at a grey keeps the GC16's
+cells. So with `settle=melt` a calm paint always goes to pure black and white first (`popupdu=dither`, the default: greys as dots; `popupdu=bw`: greys cut at mid grey), and the melt brings the greys from there:
+
+- a small one melts at the cleanup, a large one right behind its black/white paint;
+- a spot repainted often (`GHOST_MAX`), whose cleanup would be a flash, melts over its whole area, as a ghosted run end (the refresher counts it: "Full refresh");
+- the rail frames, payback and preemption of the run end's melt apply as they are.
+
+The price is the GC16's cleaning: a faint trace of what stood there can stay until the next full refresh (below). An app's own
+still paints are not calm paints and keep their GC16.
+
+### Full refresh (`refresh`, `refresh_gap`, `ghost_limit`)
+
+No record of the panel is right about every pixel, and a melt does not clear a ghost for good: now and then the whole panel
+needs a full GC16. The paints do not decide that. The refresher (`src/epd-refresh.h`) does, and it only chooses when the
+refresh disturbs least:
+
+1. **A moment**: the person did something that interrupts them anyway. `glassine-swayd` says so on the control FIFO
+   (`moment start|close|switch`: an app's window appeared or went, another workspace). The paints wait until the new screen
+   has settled, then it is drawn once, as the full refresh. At most one every `refresh_gap` ms (default `5000`). Home and
+   popups are no moments.
+2. **Worn, and no moment came**: the next change of half the screen or more that is no movement (a page, a tab) is drawn as
+   the full refresh.
+3. **Very worn**: the next 5 s without input.
+
+Every full refresh, whoever asked for it, starts the count over, so a moment postpones the other two. `refresh=all` (default),
+`moments` (only 1) or `off`.
+
+Worn is measured by the ghost score (`src/epd-ghost.h`): one sample per 4x4 pixels; a fast step that changes it adds 1
+(uncut) to 3 (cut to two frames), a melt that drives it takes a quarter off, a GC16 that drives it clears it. A 32x32 tile's
+score is the mean of its samples, weighted by how well a ghost shows there (flat white and light grey 4, other flat ground 2,
+text and pictures 1). A tile is worn at `ghost_limit` (default `60`) and very worn at twice that; the panel is when 130 tiles
+(5 %) are. The weights and limits are estimates. The score is optical only: the DC record has no part in it. `stats` shows the
+refreshes by reason and the score; each refresh is logged with its reason.
 
 ### A new step during the run end (`run_end_preempt`)
 
@@ -421,12 +463,12 @@ three knobs are designed against):
 ## Shipped melt defaults (2026-12-08)
 
 The melt run end's settings the user chose after the eye tests are the defaults; an empty `eink.conf` line set gives them.
-`run_end=melt` was the default already, and `dc_wide` stays `0` (its default before; the debts stay inside the 8-bit
+`settle=melt` was the default already, and `dc_wide` stays `0` (its default before; the debts stay inside the 8-bit
 record the eye tests ran with).
 
 | knob | default | why |
 |---|---|---|
-| `run_end` | `melt` | DBK, chosen by blind eye tests (above) |
+| `settle` | `melt` | DBK, chosen by blind eye tests (above) |
 | `melt_rail` | `4` | white/black targets get 4 frames into their own rail instead of the GC16's flash (eye test `meltrail`) |
 | `melt_seq` | the table below | the user's blind picks against a GC16 reference bar, `meltmatch`, `meltmatch2`, `meltmatch3` (epd#73..#75); round 3 reached the eye's noise floor |
 | `dc_pay_melt` | `0` | payback inside the melt visibly darkened dark greys |

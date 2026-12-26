@@ -117,13 +117,14 @@
  * is ghosted (then a local flash, ~1 s) / always the local flash
  * run_end_preempt=on|off (default on) a new motion step takes the pixels of a run end (melt or GC16) and of the
  * idle payback at the next frame boundary instead of waiting for them (docs/knobs.md "Run end"). Live
- * run_end=melt|gc16 how a run's end is painted (the area the line above picks): melt (default)
+ * settle=melt|gc16 how black and white settles into greys: a run's end (the area run_end= picks) and the calm
+ * paints (the shell's bar and popups, a popup opening or closing). melt (default)
  * = DBK: each pixel of the A2 dither melts to its grey with the
  * T3x1 melt (a one-way partial drive, no flash); the dark greys
  * (level <= 22) on white go to black first with the uncut A2;
  * black/white targets as before; no dc_pay_run there / the GC16
- * (the frames of a build without the melt, bit for bit). Live
- * (a line may hold one word of each pair: separate lines)
+ * (the frames of a build without the melt, bit for bit). Live. A calm
+ * paint under melt is all black and white first (popupdu=), the melt behind it
  * melt_rail=N melt run end (0..8, default 4): 0 = black/white targets keep the
  * GC16's cells (as above); N > 0 = a pixel on a rail that stays on
  * it gets N frames into that rail (white on white white frames,
@@ -454,7 +455,7 @@
  * dither=on|off motion runs: ordered-dither greys to black/white for DU (default
  * on) instead of leaving them for the cleanup; the run's end
  * GC16 restores real greys
- * popupdu=dither|bw the DU ahead of an exact refresh: greys ordered-dithered (default) or thresholded
+ * popupdu=dither|bw the DU ahead of an exact refresh, and of a calm paint's melt: greys ordered-dithered (default) or thresholded
  * to black/white (the GC16 behind swings only the true greys)
  * dither_pattern=blue|bayer|dizzy the dither of dither= / popupdu=dither (C_DITHER)
  * and DU4 (C_Q4), CPU and GPU alike: 64 x 64 blue noise
@@ -571,6 +572,8 @@
 #include <pthread.h>
 #include <sys/syscall.h>
 #include "epd-policy.h"
+#include "epd-ghost.h"
+#include "epd-refresh.h"
 #include "epd-motion.h"
 #include "epd-drm.h"
 #include "epd-adapter.h"
@@ -1158,12 +1161,13 @@ static void eng_update(const struct onyx_epdc_update *u)
         eng_temp_ms = now_ms();
         epd_stream_set_temp(eng, temp_override > -100 ? temp_override : epd_adapter_celsius(&adapter, NULL));
     }
-    const int melt = u->waveform_mode != WF_DU4 && u->waveform_mode != WF_DU && (send_gcf & SEND_MELT) && __atomic_load_n(&epd_run_melt, __ATOMIC_RELAXED);
+    const int melt = u->waveform_mode != WF_DU4 && u->waveform_mode != WF_DU && (send_gcf & SEND_MELT) && __atomic_load_n(&epd_settle_melt, __ATOMIC_RELAXED);
     int rail_n = melt ? __atomic_load_n(&epd_melt_rail, __ATOMIC_RELAXED) : 0;      /* melt_rail: N frames into the own rail for black/white targets (0: the GC16's cells) */
     if (rail_n < 0) rail_n = 0;
     if (rail_n > 8) rail_n = 8;
     int mode = u->waveform_mode == WF_DU4 ? EPD_DU4 : u->waveform_mode != WF_DU ?
-               (melt ? EPD_MODE_A2LEN(EPD_MELT, rail_n) : EPD_GC16) :
+               (melt ? EPD_MODE_A2LEN(EPD_MELT, rail_n) | (send_gcf & SEND_CALM ? EPD_MODE_DIRECT : 0) : EPD_GC16) :
+               send_a2len == DU_DIRECT ? EPD_DU | EPD_MODE_DIRECT :
                eng_a2 || send_a2len ? EPD_MODE_A2LEN(EPD_A2_OR_DU, send_a2len) : EPD_DU;
     /* update_mode 2 (engine only): a flash of just the pixels that need one (epd_submit full 2) */
     epd_rect r = { u->x, u->y, u->width, u->height };
@@ -4315,6 +4319,41 @@ static void vlog(const char *fmt, ...)
     va_end(ap);
 }
 
+/* the refresher (epd-refresh.h) and what it goes by, the ghost score (epd-ghost.h): the main thread's, the score under
+ * buf_mu (the shadow). refresh=off|moments|all, refresh_gap=MS, ghost_limit=N */
+static epd_ghost ghost;
+static refresher rf;
+static int rf_why;                      /* what the next full GC16 is for */
+static int ghost_limit = GH_LIMIT;
+static struct { int64_t look; unsigned long notes; double ms, max; gh_debt d; } gst;
+static void refresh_note(const action *a)
+{
+    if (!eng) return;
+    double t0 = tsec();
+    int64_t now = now_ms();
+    gh_box b = { PW - a->b.y1, a->b.x0, PW - a->b.y0, a->b.x1 };
+    if (a->mode == M_SCREEN) b = (gh_box){ 0, 0, PW, PH };
+    int kind = a->wf != WF_GC16 ? GH_FAST : (a->n & SEND_MELT) && __atomic_load_n(&epd_settle_melt, __ATOMIC_RELAXED) ? GH_MELT :
+               a->mode == M_PART ? GH_GC16 : GH_ALL;
+    epd_ghost_note(&ghost, shadow, PW, b, kind, a->wf == WF_GC16 ? 0 : a->n);
+    if (a->mode == M_SCREEN && a->wf == WF_GC16) {
+        static const char *const why[] = { "asked for", "a moment", "a large change hides it", "a pause" };
+        fprintf(stderr, "glassine-epdd-desktop: full refresh: %s (%lld s after the last, %d tiles worn, %d very, worst %d of %d)\n", why[rf_why],
+                rf.last < 0 ? -1LL : (long long)(now - rf.last) / 1000, gst.d.worn, gst.d.very, gst.d.worst, ghost_limit);
+        rf_done(&rf, rf_why, now);
+        rf_why = RF_NONE;
+        gst.d = (gh_debt){ 0, 0, 0 };
+    } else if (kind != GH_FAST && now - gst.look >= 1000) {    /* (added up after a settle, not between a scroll's steps) */
+        gst.look = now;
+        gst.d = epd_ghost_debt(&ghost, ghost_limit);
+        rf_debt(&rf, gst.d.worn, gst.d.very);
+    }
+    gst.notes++;
+    t0 = (tsec() - t0) * 1e3;
+    gst.ms += t0;
+    if (t0 > gst.max) gst.max = t0;
+}
+
 /* one of the policy's decisions; fr: a grab's own frame (paint_frame's), else
  * the grab reads the source */
 static void act_one(Display *dpy, Window root, const action *a, const frame *fr)
@@ -4324,6 +4363,7 @@ static void act_one(Display *dpy, Window root, const action *a, const frame *fr)
                      send_sleep = pol.state == S_ASLEEP && a->mode == M_SCREEN;   /* ("sleep": the banner's full refresh) */
                      send(a->b, a->wf, a->mode, a->n);
                      send_sleep = 0;
+                     refresh_note(a);
                      pthread_mutex_unlock(&buf_mu); break;
     case A_GRAB:
     case A_GRAB_ALL:
@@ -4682,6 +4722,7 @@ static int64_t paint_frame(Display *dpy, Window root, const frame *fr, int popup
         pthread_mutex_unlock(&buf_mu);
     }
     out->n = 0;
+    pol.melt = __atomic_load_n(&epd_settle_melt, __ATOMIC_RELAXED);
     int how = pol_burst(&pol, &in, out);
     dz_prep(fr, 1, how);
     pthread_mutex_lock(&buf_mu);
@@ -4813,9 +4854,11 @@ static int cur_desk = -1, n_desk = -1;
 #define ROT_QUIET_MS 400
 #define ROT_MAX_MS 2500
 static int settle_rot;                  /* this hold is a rotation's */
+static int settle_full;                 /* it ends in a full refresh (the refresher's moment) */
 static int settle_quiet(void) { return settle_rot ? ROT_QUIET_MS : SETTLE_QUIET_MS; }
 static int settle_max(void) { return settle_rot ? ROT_MAX_MS : SETTLE_MAX_MS; }
 
+static int awake_now(void) { return pol.state != S_PAUSED && pol.state != S_ASLEEP; }
 /* 1 while reads still wait; ends the wait when due */
 static int settle_hold(int64_t now)
 {
@@ -4828,10 +4871,25 @@ static int settle_hold(int64_t now)
             settle_rot = 0;
             pol.want_full = 1;
             fprintf(stderr, "glassine-epdd-desktop: rotate: settled after %lld ms\n", (long long)(now - settle_t0));
+        } else if (settle_full && awake_now()) {    /* the new screen, whole, as the refresh */
+            pol.want_full = 1;
+            rf_why = RF_MOMENT;
         }
+        settle_full = 0;
         return 0;
     }
     return 1;
+}
+
+/* the desktop as the refresher sees it */
+static rf_view refresh_view(const boxlist *pd, int inking, int64_t now)
+{
+    long a = 0;
+    for (int i = 0; i < pd->n; i++) a += box_area(pd->b[i]);
+    int64_t in = pol.c.input_t > pol.c.ink_t ? pol.c.input_t : pol.c.ink_t;
+    int moving = pol.c.touch.down || pol.c.drag || inking || now - pol.c.wheel_t < 1000 || now - pol.last_busy < 2000;
+    return (rf_view){ .still = !moving && (pol.state == S_IDLE || (pol.state == S_CLEANUP && pd->n)), .waiting = pd->n > 0,
+                      .change = (double)a / ((double)PW * PH), .quiet = now - in };
 }
 
 /* ms until the wait may end (-1: none) */
@@ -4935,6 +4993,7 @@ static void drag_cmd(Display *dpy, Window root, char *cmd)
  * learns from X's Map/Unmap/Configure, sent by glassine-swayd (sway IPC window
  * events) and glassine-shell-wl (its popups). Portrait px, one per line:
  * win X Y W H a window appeared / went / moved: its area (pol_window)
+ * moment WHAT        the person started, closed or switched something: a full refresh of the new screen (epd-refresh.h)
  * win new X Y W H a new app window: that, and reads settle as on MapNotify
  * popup X Y W H a popup mapped (pol_popup: a fast first paint)
  * popup gone X Y W H a popup unmapped (pol_popup_gone)
@@ -4943,7 +5002,7 @@ static void drag_cmd(Display *dpy, Window root, char *cmd)
 static int is_hint(const char *l)
 {
     return !strncmp(l, "win ", 4) || !strncmp(l, "popup ", 6) || !strncmp(l, "shell ", 6) || !strncmp(l, "app", 3) || !strncmp(l, "active", 6) ||
-           !strncmp(l, "ink ", 4);
+           !strncmp(l, "ink ", 4) || !strncmp(l, "moment ", 7);
 }
 
 /* the hint lines of a FIFO read are handled here; the other lines stay in cmd
@@ -5000,6 +5059,14 @@ static ssize_t hint_cmd(char *cmd)
         if (!strncmp(l, "active", 6)) {
             snprintf(wl_active, sizeof wl_active, "%s", l[6] == ' ' ? l + 7 : "");
             wl_check_active();
+            continue;
+        }
+        if (!strncmp(l, "moment ", 7)) {
+            if (awake_now() && !pen_inking && rf_moment(&rf, t)) {
+                if (!settling) settle_t0 = t;
+                settling = settle_full = 1; settle_dmg = t;
+                vlog("hint %s: a full refresh once it has settled\n", l);
+            } else vlog("hint %s: no refresh (the last one %lld ms ago)\n", l, (long long)(t - rf.last));
             continue;
         }
         if (sscanf(l, "win new %d %d %d %d", &x, &y, &w, &h) == 4) kind = 1;
@@ -5138,6 +5205,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "glassine-epdd-desktop: no %s: the adapter's defaults\n", EPD_ADAPTER_CONF);
     set_gamma(1.8);
     pol_init(&pol, PH, PW);
+    rf_init(&rf);
     mo_init(&mo, PW);
     pol.log = vlog;
     if (getenv("GLASSINE_EPDD")) apply_cmd(getenv("GLASSINE_EPDD"));
@@ -5518,7 +5586,16 @@ int main(int argc, char **argv)
                 pthread_t th;
                 if (!pthread_create(&th, NULL, pen_bench, NULL)) pthread_detach(th);
             }
+            if (strstr(cmd, "refresh=off")) rf.mode = RF_OFF;
+            if (strstr(cmd, "refresh=moments")) rf.mode = RF_MOMENTS;
+            if (strstr(cmd, "refresh=all")) rf.mode = RF_ALL;
+            { const char *rg = strstr(cmd, "refresh_gap="); if (rg && atoi(rg + 12) >= 0) rf.gap = atoi(rg + 12); }
+            { const char *gl = strstr(cmd, "ghost_limit="); if (gl && atoi(gl + 12) > 0) ghost_limit = atoi(gl + 12); }
             if (strstr(cmd, "stats")) {
+                fprintf(stderr, "glassine-epdd-desktop: full refreshes: %lu at a moment, %lu hidden in a change, %lu in a pause, %lu asked for (refresh=%s refresh_gap=%d); "
+                        "score: %lu updates, %.2f ms each (max %.2f), %d tiles worn, %d very, worst %d of %d\n", rf.n[RF_MOMENT], rf.n[RF_HIDDEN], rf.n[RF_PAUSE], rf.n[RF_NONE],
+                        rf.mode == RF_ALL ? "all" : rf.mode == RF_MOMENTS ? "moments" : "off", rf.gap, gst.notes, gst.notes ? gst.ms / gst.notes : 0, gst.max,
+                        gst.d.worn, gst.d.very, gst.d.worst, ghost_limit);
                 fprintf(stderr, "glassine-epdd-desktop: grabs %lu: read avg %.1f max %.1f ms, scan+commit avg %.1f ms; "
                         "engine hand-offs %lu: avg %.2f ms; input boosts %lu (boost=%d); pace=%s lead %.1f ms\n", tm.n, tm.n ? tm.snap * 1e3 / tm.n : 0, tm.snap_max * 1e3,
                         tm.n ? tm.commit * 1e3 / tm.n : 0, tm.sub, tm.sub ? tm.submit * 1e3 / tm.sub : 0, boosts, boost_ms,
@@ -5957,6 +6034,11 @@ int main(int argc, char **argv)
         if (!pend.n) ew0 = -2;
         else if (ew0 == -2) ew0 = ew;
         pol_engine(&pol, ew);
+        if (!held && !tapd.n && awake_now()) {      /* worn, and no moment came */
+            rf_view rv = refresh_view(&pend, inking, t);
+            int due = rf_due(&rf, &rv);
+            if (due) { pol.want_full = 1; rf_why = due; }
+        }
         if (wl_true.n && !inking && !held) true_frames(dpy, root, &pend, &first_dmg, t);
         double tps = MP_ON ? tsec() : 0;
         int st = pol_step(&pol, t, inking, held ? 0 : pend.n, first_dmg, &out);
@@ -6032,6 +6114,7 @@ int main(int argc, char **argv)
                                      pr->match, tch ? " (touch)" : "", pr->always ? " (always in motion)" : pr->pages ? " (pages)" : "", pm_name(in.pm), in.pwin.x0, in.pwin.y0, in.pwin.x1, in.pwin.y1,
                                      ms == MO_MOVING ? "moving" : ms == MO_PRESS ? "press" : "still", mv, sh, sc, measured ? "" : ", not measured");
             }
+            pol.melt = __atomic_load_n(&epd_settle_melt, __ATOMIC_RELAXED);
             int how = pol_burst(&pol, &in, &out);
             double tm4 = MP_ON ? tsec() : 0;
             MADD(MF_POLICY, (tm4 - tm3) * 1e3);
@@ -6129,6 +6212,11 @@ int main(int argc, char **argv)
         /* (held damage waits for the settle: settle_timeout wakes it, not a 0 ms coalesce) */
         int timeout = pol_timeout(&pol, now_ms(), inking, settling ? 0 : pend.n);
         if (tapd.n && (timeout < 0 || timeout > COALESCE_MS)) timeout = COALESCE_MS;
+        {
+            rf_view rv = refresh_view(&pend, inking, now_ms());
+            int rt = !settling && awake_now() ? rf_timeout(&rf, &rv) : -1;
+            if (rt >= 0 && (timeout < 0 || rt < timeout)) timeout = rt > COALESCE_MS ? rt : COALESCE_MS;
+        }
         if (timeout < 0 || timeout > 5000) timeout = 5000;
         int bt = boost_tick();
         if (bt >= 0 && bt < timeout) timeout = bt;

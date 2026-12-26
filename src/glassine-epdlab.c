@@ -69,7 +69,7 @@
  *            daily situation: black text on a white, a light grey (26) and a dark grey (22) area, white-ward
  *            drive on every pixel first (12 isolated white pulses), then 16 A2 steps of a scroll (the text moves
  *            7 px a step, the greys dithered), a short rest, then the run end of the area: G (today's
- *            GC16 run end: every cell the waveform's GC16, the flashing control), M (run_end=melt as shipped: the
+ *            GC16 run end: every cell the waveform's GC16, the flashing control), M (settle=melt as shipped: the
  *            greys melt, black and white targets keep the GC16's cells), R2, R4, R8 (the unified end: greys as
  *            M, black and white targets 2 / 4 / 8 frames into their own rail, no GC16, no flash; only the pixels
  *            the scroll touched), RP4 (R4 plus the DC payback inside the melt: dc_pay_melt 4, from the record the
@@ -276,7 +276,7 @@ static int is_dcleak(const char *suite) { return !strncmp(suite, "dcleak", 6) ||
 /* The question: the melt's counts land too dark (from black 1 / 2 / 3 white frames reach about 12 / 17 / 21 for the
  * targets 14 / 18 / 22), while the GC16 reaches its greys with mixed sequences. Which short sequence of W (white),
  * B (black) and 0 (idle) frames lands a target like the GC16 does? One row per target level: a bar the GC16 paints
- * (from the same history to the level: the daemon's run_end=gc16), and directly under it up to MM_CMAX candidate cells,
+ * (from the same history to the level: the daemon's settle=gc16), and directly under it up to MM_CMAX candidate cells,
  * each melted by a sequence of its own (the engine's melt_seq for that level and rail). The user names the candidate
  * closest to its bar per row; the key prints the picks as the melt_seq= line. */
 #define MM_NROWMAX 9

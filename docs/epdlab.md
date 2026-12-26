@@ -488,7 +488,7 @@ needed in the dark bands.
 
 Blind eye tests (`meltstrength`, `meltdark`, `meltdark2`) decided: DBK, with `T3x1` for the light greys, beat
 every other arm, in `meltdark2` in all 5 cells, with better contrast than a full GC16; a GC16 from a rail, or
-from a level to the same level, landed off tone. It is the end of a motion run now (`run_end=melt`, the
+from a level to the same level, landed off tone. It is the end of a motion run now (`settle=melt`, the
 default; `docs/knobs.md`, "Run end"): the engine's `EPD_MELT` mode, whose table `src/epd-melt.h` builds and
 `epdlab-test` compares with `meltdark`'s DBK frame for frame in the four bands.
 
@@ -503,7 +503,7 @@ keeps the GC16's cells.
 
 ## Suite `meltrail`: does the melt look like one system, with no flash for black and white?
 
-The first daily use of `run_end=melt` ("DBK as the run end") showed white areas flashing to black with ghosts of
+The first daily use of `settle=melt` ("DBK as the run end") showed white areas flashing to black with ghosts of
 the text that had scrolled by, while the greys melted: two systems at once. The melt had replaced only the cells
 of a grey target; black and white targets kept the GC16's cells. `meltrail` compares that with a unified end:
 the black and white targets get `N` frames into their own rail instead of a GC16 (`melt_rail`, `docs/knobs.md`,
@@ -522,8 +522,8 @@ Every cell shows the situation of the daily use: black text lines (10 px a line)
 
 | arm | cells | the run end |
 |---|---|---|
-| `G` | 5 | the GC16's own cells for every pixel, the flashing control of today's `run_end=gc16` (no payback, unlike the daemon's `dc_pay_run`) |
-| `M` | 5 | `run_end=melt` as shipped: the greys melt (`epd_melt_table_r` with `melt_rail=0`), black and white targets keep the GC16's cells |
+| `G` | 5 | the GC16's own cells for every pixel, the flashing control of today's `settle=gc16` (no payback, unlike the daemon's `dc_pay_run`) |
+| `M` | 5 | `settle=melt` as shipped: the greys melt (`epd_melt_table_r` with `melt_rail=0`), black and white targets keep the GC16's cells |
 | `R2` | 5 | the greys as `M`; white on white 2 white frames, black on black 2 black frames, no GC16 and no flash; pixels the scroll never touched are not driven |
 | `R4` | 5 | the same with 4 frames |
 | `R8` | 5 | the same with 8 frames |
@@ -551,7 +551,7 @@ glassine-epdlab end
 
 ## Suite `meltmatch`: which frame sequence lands a grey like the GC16 does?
 
-The melt run end (`run_end=melt`, "DBK as the run end") rounds the own curve's frame count to a whole frame, and the counts land
+The melt run end (`settle=melt`, "DBK as the run end") rounds the own curve's frame count to a whole frame, and the counts land
 dark: from black 1 / 2 / 3 white frames reach about 12 / 17 / 21, the targets 14 / 18 / 22. In daily use ("images come out a little
 too dark after the melt; during motion and after a GC16 they look lighter") the melt is darker than the GC16 it replaced. The GC16
 reaches its levels with mixed sequences (push, pull, pause), not with counts. The engine takes explicit sequences
@@ -566,7 +566,7 @@ rails the way a motion run does (`meltrail`'s preamble without the text): 12 iso
 16 A2 steps that shift the dither 3 px each and end on the unshifted pattern (every pixel on its rail), 24 idle frames (~0.3 s). Then,
 at the same frame for the whole panel, the arm:
 
-- the bar: the waveform's GC16 from the pixel's rail to the level (what `run_end=gc16` paints);
+- the bar: the waveform's GC16 from the pixel's rail to the level (what `settle=gc16` paints);
 - a cell of a dark row: a pixel on black takes the candidate's sequence; a pixel on white first goes to black with the panel's uncut A2
   (the DBK step stays) and then takes the same sequence;
 - a cell of a light row: a pixel on white takes the candidate's sequence (black frames); a pixel on black keeps today's count of white

@@ -27,6 +27,10 @@ have_gl=0; printf '#include <EGL/egl.h>\n#include <gbm.h>\nint main(void){return
 # the refresh policy: scenarios, and parity with the frozen copy in ref/ over the whole API
 c -o $B/epd-policy-test ../epd-policy.c epd-policy-test.c -lm
 $B/epd-policy-test
+c -o $B/epd-ghost-test epd-ghost-test.c -lm
+$B/epd-ghost-test
+c -o $B/epd-refresh-test epd-refresh-test.c
+$B/epd-refresh-test
 c -o $B/epd-policy-parity2 ../epd-policy.c ref/wrap.c epd-policy-parity2.c -lm
 $B/epd-policy-parity2 100 5000
 PARITY2_SELFTEST=1 $B/epd-policy-parity2 1 3000 | tail -1
@@ -123,6 +127,12 @@ for m in arrays packed; do
     GLASSINE_CLAIM_STATE=$m $B/epd-melt-test "$WBF" > "$V/melt.log" 2>&1 || { grep FAIL "$V/melt.log"; echo "epd-melt ($m): FAIL"; false; }
 done
 echo "epd-melt: $(grep -c '^ok' "$V/melt.log") checks ok (arrays, packed state)"
+# the direct variants (EPD_MODE_DIRECT, the calm paints under settle=melt): grey -> dots -> grey, nothing driven away from where it goes
+c -I.. -o $B/epd-direct-test ../epd-engine.c epd-direct-test.c -lpthread -lm
+for m in arrays packed check; do
+    GLASSINE_CLAIM_STATE=$m $B/epd-direct-test "$WBF" > "$V/direct.log" 2>&1 || { grep FAIL "$V/direct.log"; echo "epd-direct ($m): FAIL"; false; }
+done
+tail -1 "$V/direct.log"
 # melt_rail (N frames into the own rail for black/white targets) and dc_pay_melt (the melt's DC payback): the table, the
 # frames, the DC record, the owed flash; the frames with both knobs off are those of the engine before them (frozen hash)
 c -I.. -o $B/epd-meltrail-test ../epd-engine.c epd-meltrail-test.c -lpthread -lm
@@ -130,7 +140,7 @@ for m in arrays packed check; do
     GLASSINE_CLAIM_STATE=$m $B/epd-meltrail-test "$WBF" > "$V/mrail.log" 2>&1 || { grep FAIL "$V/mrail.log"; echo "epd-meltrail ($m): FAIL"; false; }
     GLASSINE_CLAIM_STATE=$m $B/epd-meltrail-test "$WBF" hash > "$V/mhash.log" 2>&1 || { cat "$V/mhash.log"; echo "epd-meltrail hash ($m): FAIL"; false; }
 done
-echo "epd-meltrail: $(grep -c '^ok' "$V/mrail.log") checks ok (arrays, packed, check state); knobs off = the frames of run_end=melt before them ($(grep -o '[0-9a-f]\{16\}' "$V/mhash.log" | head -1))"
+echo "epd-meltrail: $(grep -c '^ok' "$V/mrail.log") checks ok (arrays, packed, check state); knobs off = the frames of settle=melt before them ($(grep -o '[0-9a-f]\{16\}' "$V/mhash.log" | head -1))"
 # melt_seq (the melt's frames per level and rail as explicit sequences): the text, the table (the defaults == the build
 # before it, hash), the engine's melt by sequences, a change under a running melt, the three claim states
 c -I.. -o $B/epd-meltseq-test ../epd-engine.c epd-meltseq-test.c -lpthread -lm

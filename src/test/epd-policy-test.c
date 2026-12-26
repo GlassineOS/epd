@@ -1470,6 +1470,142 @@ static void scenario_calm(void)
     free(j);
 }
 
+/* settle=melt: the calm paints go to pure black/white and melt from there,
+ * every grey settle marked SEND_MELT: no GC16 is left that would swing through
+ * black; an app's own still paint keeps its GC16 */
+static int plain_gc16(const journal *j)          /* GC16s the daemon would not melt */
+{
+    int n = 0;
+    for (int i = 0; i < j->n; i++)
+        for (int k = 0; k < j->log[i].n; k++)
+            n += j->log[i].a[k].kind == A_SEND && j->log[i].a[k].wf == WF_GC16 && !(j->log[i].a[k].n & SEND_MELT);
+    return n;
+}
+static int gc16s(const journal *j) { return count(j, WF_GC16, M_PART) + count(j, WF_GC16, M_AREA) + count(j, WF_GC16, M_SCREEN); }
+static void scenario_calm_melt(int dither)         /* both first steps (popupdu=): either leaves every pixel on a rail */
+{
+    const int C_STEP = dither ? C_DITHER : C_THRESH;
+    policy p; pol_init(&p, W, H);
+    p.has_engine = 1;
+    pol_config(&p, "mmin=gc16 attack=jump motion=adaptive mmax=a2_2 still=range curve=off");
+    pol_config(&p, dither ? "popupdu=dither" : "popupdu=bw");
+    CHECK(!p.melt, "calm melt: on without the daemon's knob (the frozen policy has none)");
+    p.melt = 1;
+    int64_t now = 1000;
+    journal *j = calloc(1, sizeof *j);
+    idle_until(&p, &now, 3000, j);
+    box bar = { 0, 0, W, 104 }, clock = { 600, 10, 800, 60 };
+    burst_calm = 1;
+    /* a small one: black/white at once, one melt once it is quiet */
+    j->n = 0;
+    burst(&p, &now, one(clock), bar, PM_AUTO, j);
+    CHECK(burst_how == C_STEP, "calm melt: commit %d, not all black/white (a grey left as it was would take the GC16's cells)", burst_how);
+    CHECK(count(j, WF_DU, M_PART) == 1 && gc16s(j) == 0, "calm melt: %d DU, %d GC16 at once", count(j, WF_DU, M_PART), gc16s(j));
+    CHECK(p.state != S_RUN, "calm melt: a run");
+    idle_until(&p, &now, now + 3000, j);
+    CHECK(gc16s(j) == 1 && plain_gc16(j) == 0, "calm melt: %d settles, %d of them a GC16", gc16s(j), plain_gc16(j));
+    CHECK(p.state == S_IDLE && !p.calm.n, "calm melt: ends %s, %d waiting", state_name(p.state), p.calm.n);
+    /* a large one: the melt right behind the black/white */
+    j->n = 0;
+    burst(&p, &now, one((box){ 48, 200, W - 48, 1700 }), (box){ 24, 120, W - 24, 1800 }, PM_AUTO, j);
+    CHECK(burst_how == C_STEP && count(j, WF_DU, M_PART) == 1 && gc16s(j) == 1 && plain_gc16(j) == 0,
+          "calm melt large: commit %d, %d DU, %d settles, %d a GC16", burst_how, count(j, WF_DU, M_PART), gc16s(j), plain_gc16(j));
+    idle_until(&p, &now, now + 3000, j);
+    CHECK(gc16s(j) == 1, "calm melt large: settled twice (%d)", gc16s(j));
+    /* a clock's tiles past GHOST_MAX: no area flash from the bar (it would drive the unchanged greys through black) */
+    j->n = 0;
+    int areas = 0;
+    for (int i = 0; i < 2 * GHOST_MAX + 10; i++) {
+        j->n = 0;
+        burst(&p, &now, one(clock), bar, PM_AUTO, j);
+        idle_until(&p, &now, now + 2000, j);
+        CHECK(plain_gc16(j) == 0 && gc16s(j) == 1, "calm melt: tick %d: %d settles, %d a GC16", i, gc16s(j), plain_gc16(j));
+        areas += count(j, WF_GC16, M_AREA);
+    }
+    CHECK(areas == 0, "calm melt: %d area flashes in %d ticks", areas, 2 * GHOST_MAX + 10);
+    burst_calm = 0;
+    /* a popup over an app, opening and closing (the app's frame under it): no GC16 either */
+    box card = { 200, 300, 1200, 1200 }, win = { 0, 104, W, H };
+    j->n = 0;
+    pol_popup(&p, card, now);
+    burst(&p, &now, one(card), win, PM_AUTO, j);
+    CHECK(burst_how == C_STEP && gc16s(j) == 1, "popup melt open: commit %d, %d settles", burst_how, gc16s(j));
+    idle_until(&p, &now, now + 3000, j);
+    pol_popup_gone(&p, card, now);
+    burst(&p, &now, one(card), win, PM_AUTO, j);
+    CHECK(burst_how == C_STEP, "popup melt: commit %d", burst_how);
+    int n = gc16s(j);
+    CHECK(n == 2 && plain_gc16(j) == 0, "popup melt: %d settles, %d a GC16", n, plain_gc16(j));
+    idle_until(&p, &now, now + 3000, j);
+    /* an app's own stills too, small and large (a settings tab), and a window's new content: no GC16, no flash */
+    j->n = 0;
+    burst(&p, &now, one((box){ 300, 900, 500, 960 }), win, PM_AUTO, j);
+    burst_calm = 1;
+    burst(&p, &now, one(clock), bar, PM_AUTO, j);
+    burst_calm = 0;
+    idle_until(&p, &now, now + 3000, j);
+    CHECK(gc16s(j) == 2 && plain_gc16(j) == 0, "beside an app's paint: %d settles, %d a GC16", gc16s(j), plain_gc16(j));
+    j->n = 0;
+    burst(&p, &now, one((box){ 18, 110, 1380, 1855 }), win, PM_AUTO, j);
+    CHECK(burst_how == C_STEP && count(j, WF_DU, M_PART) == 1 && gc16s(j) == 1 && plain_gc16(j) == 0 && count(j, WF_GC16, M_AREA) == 0,
+          "an app's large still: commit %d, %d DU, %d settles, %d a GC16", burst_how, count(j, WF_DU, M_PART), gc16s(j), plain_gc16(j));
+    idle_until(&p, &now, now + 3000, j);
+    j->n = 0;
+    pol_window(&p, win, now);
+    burst(&p, &now, one((box){ 18, 110, 1380, 1855 }), win, PM_AUTO, j);
+    idle_until(&p, &now, now + 3000, j);
+    CHECK(gc16s(j) >= 1 && plain_gc16(j) == 0 && count(j, WF_GC16, M_AREA) == 0, "a window's new content: %d settles, %d a GC16, %d flashes",
+          gc16s(j), plain_gc16(j), count(j, WF_GC16, M_AREA));
+    /* a popup opened, closed and opened faster than its melts: never a motion step, every paint direct and its melt */
+    for (int i = 0; i < 6; i++) {
+        const box pb = { 672, 100, 1387, 1193 };
+        j->n = 0;
+        if (i & 1) pol_popup_gone(&p, pb, now); else pol_popup(&p, pb, now);
+        burst(&p, &now, one(pb), win, PM_AUTO, j);
+        CHECK(p.state != S_RUN && burst_how == C_STEP && count(j, WF_GC16, M_AREA) == 0 && plain_gc16(j) == 0, "a popup over a melt %d: state %s, commit %d, %d settles",
+              i, state_name(p.state), burst_how, gc16s(j));
+        idle_until(&p, &now, now + 120, j);
+    }
+    idle_until(&p, &now, now + 3000, j);
+    /* an app that says page (our settings' tabs), seven in a row: no GC16 and no flash; one that ends a run too */
+    for (int i = 0; i < 7; i++) {
+        j->n = 0;
+        burst_content = CONTENT_PAGE;
+        burst(&p, &now, one((box){ 18, 110, 1380, 1855 }), win, PM_AUTO, j);
+        burst_content = CONTENT_NONE;
+        CHECK(burst_how == C_STEP && gc16s(j) == 1 && plain_gc16(j) == 0 && count(j, WF_GC16, M_AREA) == 0, "a said page %d: commit %d, %d settles, %d a GC16, %d flashes",
+              i, burst_how, gc16s(j), plain_gc16(j), count(j, WF_GC16, M_AREA));
+        idle_until(&p, &now, now + 2000, j);
+    }
+    burst_content = CONTENT_MOTION;
+    j->n = 0;
+    for (int i = 0; i < 6; i++) { burst(&p, &now, one((box){ 200, 600 + 30 * i, 700, 800 + 30 * i }), win, PM_AUTO, j); now += 120; }
+    CHECK(p.state == S_RUN, "calm melt: said motion is no run");
+    burst_content = CONTENT_PAGE;
+    burst(&p, &now, one((box){ 18, 110, 1380, 1855 }), win, PM_AUTO, j);
+    burst_content = CONTENT_NONE;
+    CHECK(p.state != S_RUN && burst_how == C_STEP && gc16s(j) >= 1 && plain_gc16(j) == 0 && count(j, WF_GC16, M_AREA) == 0,
+          "a said page over a run: state %s, commit %d, %d settles, %d a GC16", state_name(p.state), burst_how, gc16s(j), plain_gc16(j));
+    idle_until(&p, &now, now + 3000, j);
+    /* a quality app and a reader's pages keep theirs */
+    j->n = 0;
+    burst(&p, &now, one((box){ 18, 110, 1380, 1855 }), win, PM_QUALITY, j);
+    idle_until(&p, &now, now + 3000, j);
+    CHECK(plain_gc16(j) == 1, "a quality app: %d GC16", plain_gc16(j));
+    burst_pages = 6;
+    j->n = 0;
+    burst(&p, &now, one((box){ 18, 110, 1380, 1855 }), win, PM_AUTO, j);
+    burst_pages = 0;
+    idle_until(&p, &now, now + 3000, j);
+    CHECK(plain_gc16(j) == 1, "a reader's page: %d GC16", plain_gc16(j));
+    /* asleep and awake: nothing calm left waiting */
+    burst_calm = 1;
+    burst(&p, &now, one(clock), bar, PM_AUTO, j);
+    burst_calm = 0;
+    CHECK(p.calm.n == 1, "calm melt: %d waiting", p.calm.n);
+    free(j);
+}
+
 /* finger down on a large repaint (scroll start): DU at once, no GC16, no run;
  * the tap's result after release (auto) is a normal flash */
 static void scenario_press(void)
@@ -2699,7 +2835,6 @@ static void scenario_popup_close_scroll(void)
  * run_wait=0 shows the old thrash. A held finger keeps a run open however
  * slow the app; with no input for RW_INPUT_MS a blinking cursor gets its
  * cleanup at idle_ms again. */
-static int gc16s(const journal *j) { return count(j, WF_GC16, M_PART) + count(j, WF_GC16, M_AREA) + count(j, WF_GC16, M_SCREEN); }
 static void frames_to(policy *p, int64_t *now, int64_t until, journal *j)   /* time passes, no damage */
 {
     while (*now < until) {
@@ -3147,6 +3282,8 @@ int main(void)
     scenario_sleep();
     scenario_press();
     scenario_calm();
+    scenario_calm_melt(1);
+    scenario_calm_melt(0);
     scenario_moving();
     scenario_ticker();
     scenario_still_range();

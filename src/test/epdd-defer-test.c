@@ -44,7 +44,8 @@ static int find(int from, int mode, box b)                  /* the first submit 
 {
     for (int i = from; i < nsubs; i++) {
         int m = subs[i].mode;
-        if (mode == EPD_DU ? m == EPD_DU || m == EPD_A2_OR_DU || m == EPD_A2 : m == mode)    /* (EPD_DU: a DU or its cut) */
+        if (mode == EPD_DU ? m == EPD_DU || m == EPD_A2_OR_DU || m == EPD_A2 :
+            mode == EPD_GC16 ? m == EPD_GC16 || m == EPD_MELT : m == mode)    /* (EPD_DU: a DU or its cut; EPD_GC16: the settle, a melt with settle=melt) */
             if (ov(subs[i].r, pr(b))) return i;
     }
     return -1;

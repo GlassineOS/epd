@@ -188,7 +188,11 @@ enum { A_SEND, A_GRAB, A_GRAB_ALL, A_CUT, A_BANNER };
 /* n: A_CUT the cut; A_SEND with WF_DU: an A2 cut to n frames (0 = none; engine only);
  * A_SEND with WF_GC16: SEND_* bits (0 = none) */
 #define SEND_WFLASH 1           /* a GC16 of a window or app change (the flash of the window being repainted, the big-change GC16): its DC payback cap is dc_pay_flash */
-#define SEND_MELT 2             /* the GC16 that ends a motion run: the daemon paints the DBK melt instead (run_end=melt, the default) */
+#define SEND_MELT 2             /* a GC16 that only settles what stands in black and white (a motion run's end, a calm paint): the daemon
+                                 * paints the DBK melt instead (settle=melt, the default) */
+#define SEND_CALM 4             /* ... a calm paint's: the melt that never darkens a pixel below its grey (EPD_MODE_DIRECT) */
+#define DU_DIRECT 16            /* a DU's n: the direct black/white step (a grey goes to white without the WBF DU's black first;
+                                 * the engine's EPD_DU | EPD_MODE_DIRECT), a calm paint's under settle=melt */
 typedef struct { int kind; box b; int wf, mode, n; } action;
 #define MAXACT 48
 typedef struct { action a[MAXACT]; int n; } actions;
@@ -320,6 +324,8 @@ typedef struct {
     int want_full;
     box banner;                 /* what "sleep" draws over the page (pol_banner; default the bar) */
     boxlist dirty;              /* DU areas awaiting their GC16 cleanup */
+    int melt;                   /* settle=melt (the daemon hands the knob over): the calm paints go black/white, then melt */
+    boxlist calm;               /* calm paints in black and white awaiting their melt (melt only) */
     boxlist inked;              /* pen previews to replace by X content */
     boxlist ink_rec;            /* what the pen inked since a POST_INK_MS gap (ink_redraw) */
     boxlist inkd;               /* ink_clean=damage: the pen's previews, for the stroke's DU cleanup */
