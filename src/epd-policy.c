@@ -303,6 +303,8 @@ void pol_config(policy *p, const char *cmd)
     /* the fast half's commit (fast_exact): greys dithered to dots, or thresholded to clean black/white */
     if (strstr(cmd, "popupdu=dither")) p->popup_dither = 1;
     if (strstr(cmd, "popupdu=bw")) p->popup_dither = 0;
+    if (strstr(cmd, "page_turn=melt")) p->page_melt = 1;
+    if (strstr(cmd, "page_turn=gc16")) p->page_melt = 0;
     if (strstr(cmd, "ink_redraw=du")) p->ink_redraw = 1;
     if (strstr(cmd, "ink_redraw=off")) p->ink_redraw = 0;
     if (strstr(cmd, "ink_clean=damage")) p->ink_clean = 1;
@@ -1229,6 +1231,26 @@ static int fast_exact(policy *p, actions *out, boxlist *ch, int64_t t)
     return p->popup_dither ? C_DITHER : C_THRESH;
 }
 
+/* page_turn=melt: a large change of a pages= app. Not one mode for everything
+ * (paint=gc16) or a quality app: they asked for exact paints only */
+static int page_melts(const policy *p, const burst_in *in)
+{
+    return p->page_melt && in->pages && p->has_engine && !in->calm && auto_paint(p, in->pm) && !single(p);
+}
+/* the new page at once: a cut A2 of what changed, then the exact picture over
+ * the same box: the melt, or (flash) the flash that clears the partials' ghosts.
+ * Nothing waits for the cleanup. The cut leaves the pixels short of the rail:
+ * the melt's rail frames (melt_rail) take the stale ones too, as at a run's end */
+static int page_paint(policy *p, actions *out, box b, int flash, int64_t t)
+{
+    send_n(p, out, b, WF_DU, M_PART, p->a2len[0], t);
+    grab(out, b);
+    if (flash) send_gc16n(p, out, b, M_AREA, G_FOREIGN, SEND_WFLASH, t);
+    else send_gc16n(p, out, b, M_PART, G_FOREIGN, SEND_MELT, t);
+    if (p->log) p->log("page: A2/%d + %s\n", p->a2len[0], flash ? "flash" : "melt");
+    return p->dith ? C_DITHER : C_THRESH;
+}
+
 static int burst(policy *p, const burst_in *in, actions *out)
 {
     const double screen = (double)p->W * p->H;
@@ -1421,6 +1443,7 @@ static int burst(policy *p, const burst_in *in, actions *out)
         gc16_cleans(p, &ch);
         return how;
     case R_PAGE:
+        if (page_melts(p, in)) { how = page_paint(p, out, all, 0, t); gc16_cleans(p, &ch); return how; }
         send_gc16(p, out, all, M_PART, G_FOREIGN, t);
         gc16_cleans(p, &ch);
         if (p->log) p->log("page: GC16 partial (%u of %d before a flash)\n", p->pages_n % (unsigned)in->pages, in->pages);
@@ -1430,6 +1453,7 @@ static int burst(policy *p, const burst_in *in, actions *out)
             /* flash only the window being repainted; whatever changed elsewhere in
              * the same burst (terminal cursor, panel clock) gets a non-flashing
              * partial GC16 */
+        if (page_melts(p, in) && box_inside(all, in->pwin)) { how = page_paint(p, out, all, 1, t); gc16_cleans(p, &ch); return how; }
         box inb = {0}, outb = {0};
         for (int i = 0; i < ch.n; i++) {
             inb = box_union(inb, box_clip(ch.b[i], in->pwin));
@@ -1442,6 +1466,8 @@ static int burst(policy *p, const burst_in *in, actions *out)
     }
     case R_CALM_LARGE:
     case R_GC16:
+        /* (a page with little on it, a menu: under flash_min) */
+        if (row == R_GC16 && page_melts(p, in)) { how = page_paint(p, out, all, 0, t); gc16_cleans(p, &ch); return how; }
         if ((hinted(p, t) || calm_melt(p, in)) && pm != PM_QUALITY && !single(p)) how = fast_exact(p, out, &ch, t);
         else send_gc16n(p, out, all, M_PART, G_FOREIGN, SEND_WFLASH, t);
         gc16_cleans(p, &ch);

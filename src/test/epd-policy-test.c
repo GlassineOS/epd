@@ -1243,6 +1243,52 @@ static void scenario_pages(void)
     free(j);
 }
 
+/* page_turn=melt: a page is a cut A2 with the melt right behind it (every Nth: the
+ * flash), nothing left for the cleanup, a turn during the melt the same; paint=gc16
+ * (one mode for everything), an app without pages= and no engine: as before */
+static int updates(const journal *j);
+static void scenario_page_melt(int settle)         /* settle=melt on top: it changes nothing for a pages= app */
+{
+    policy p; pol_init(&p, W, H);
+    p.has_engine = 1; p.page_melt = 1; p.melt = settle;
+    pol_config(&p, "motion=adaptive");
+    int64_t now = 1000;
+    journal *j = calloc(1, sizeof *j);
+    idle_until(&p, &now, 3000, j);
+    box win = { 0, 0, W, H }, page = { 20, 20, W - 20, H - 20 }, menu = { 0, 0, W, 300 };
+    burst_pages = PAGES_FLASH;
+    for (int i = 0; i < 2 * PAGES_FLASH; i++) {
+        j->n = 0;
+        burst(&p, &now, one(page), win, PM_AUTO, j);
+        const actions *o = &j->log[j->n - 1];
+        int fl = i % PAGES_FLASH == PAGES_FLASH - 1;
+        CHECK(o->n >= 3 && o->a[0].kind == A_SEND && o->a[0].wf == WF_DU && o->a[0].n == p.a2len[0] && o->a[1].kind == A_GRAB,
+              "page melt %d: no cut step + grab first", i);
+        CHECK(o->n >= 3 && o->a[2].wf == WF_GC16 && o->a[2].mode == (fl ? M_AREA : M_PART) && ((o->a[2].n & SEND_MELT) == 0) == fl,
+              "page melt %d: the exact half is mode %d n %d (flash %d)", i, o->a[2].mode, o->a[2].n, fl);
+        CHECK(burst_how == C_THRESH || burst_how == C_DITHER, "page melt %d: commit %d", i, burst_how);
+        CHECK(p.state == S_IDLE, "page melt %d: ends %s", i, state_name(p.state));
+        if (i & 1) idle_until(&p, &now, now + 3000, j); else now += 150;       /* (every other turn lands in the melt) */
+        CHECK(updates(j) == 2, "page melt %d: %d updates (want 2)", i, updates(j));
+    }
+    j->n = 0;                           /* a menu: over du_max, under flash_min */
+    burst(&p, &now, one(menu), win, PM_AUTO, j);
+    CHECK(count(j, WF_DU, M_PART) == 1 && count(j, WF_GC16, M_PART) == 1, "page melt: a menu is no step + melt");
+    idle_until(&p, &now, now + 3000, j);
+    p.still_range = 1; p.m_min = p.m_max = LV_GC16;     /* paint=gc16 */
+    j->n = 0;
+    burst(&p, &now, one(page), win, PM_AUTO, j);
+    CHECK(count(j, WF_DU, M_PART) == 0 && updates(j) == 1, "page melt: paint=gc16 is no single GC16");
+    idle_until(&p, &now, now + 3000, j);
+    p.still_range = 0; p.m_max = LV_A2_2;
+    burst_pages = 0;
+    j->n = 0;
+    burst(&p, &now, one(page), win, PM_AUTO, j);
+    const actions *o = &j->log[j->n - 1];
+    CHECK(count(j, WF_DU, M_PART) == settle && (!settle || o->a[0].n == DU_DIRECT), "page melt: an app without pages= got the cut step");
+    free(j);
+}
+
 /* content hints (the app says what a frame is): a page is one GC16 partial at once,
  * whatever its size, no debounce hold, never a run; motion is a run without a finger,
  * ended by the first frame in its window that is no step of it; nothing said: as before */
@@ -3277,6 +3323,8 @@ int main(void)
     scenario_firefox_scroll();
     scenario_page_turn();
     scenario_pages();
+    scenario_page_melt(0);
+    scenario_page_melt(1);
     scenario_content();
     scenario_typing();
     scenario_sleep();

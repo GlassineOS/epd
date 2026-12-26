@@ -233,20 +233,23 @@ A new motion step over pixels still melting: see `run_end_preempt` below.
 
 ### Calm paints
 
-A calm paint is one that is never motion: the shell's own surfaces (the bar, its popups), and the first paint where a
-popup just opened or closed. With `settle=gc16` a small one (no rect over `du_max`) is a black/white DU whose greys
-wait for a partial GC16 at the cleanup (`idle_ms`), and a large one a partial GC16. Every pixel the GC16 drives swings
-through black on its way, which is what one sees as a black flash of the bar.
+Under `settle=melt` every still repaint is painted without a black flash: the shell's own surfaces (the bar, its
+popups), a popup that opens or closes, an app's still change (a settings tab), a window's new content. Not a
+`mode=quality` app, one with one paint for everything (`paint=gc16`), or a `pages=` app ("Page turns" below). With
+`settle=gc16` a small change (no rect over `du_max`) is a black/white DU whose greys wait for a partial GC16 at the
+cleanup (`idle_ms`), and a large one a partial GC16 or a flash of the window. Every pixel the GC16 drives swings through
+black on its way, which is what one sees as a black flash.
 
-The melt has no such swing, but only for a pixel that starts on a rail; a pixel that starts at a grey keeps the GC16's
-cells. So with `settle=melt` a calm paint always goes to pure black and white first (`popupdu=dither`, the default: greys as dots; `popupdu=bw`: greys cut at mid grey), and the melt brings the greys from there:
+The melt has no such swing, but only for a pixel that starts on a rail. So the change goes to black and white first
+(`popupdu=dither`, the default: greys as dots; `popupdu=bw`: greys cut at mid grey), and the melt brings the greys from
+there. That first step is direct (the engine's `EPD_MODE_DIRECT`): a grey is driven toward its rail only, where the
+waveform's DU would take it through black.
 
-- a small one melts at the cleanup, a large one right behind its black/white paint;
-- a spot repainted often (`GHOST_MAX`), whose cleanup would be a flash, melts over its whole area, as a ghosted run end (the refresher counts it: "Full refresh");
-- the rail frames, payback and preemption of the run end's melt apply as they are.
+- A small change melts at the cleanup, a large one right behind its black/white step.
+- A spot repainted often (`GHOST_MAX`) melts as well, where the GC16 rule flashes it; the refresher counts it ("Full refresh").
+- The rail frames, payback and preemption of the run end's melt apply as they are.
 
-The price is the GC16's cleaning: a faint trace of what stood there can stay until the next full refresh (below). An app's own
-still paints are not calm paints and keep their GC16.
+The price is the GC16's cleaning: a faint trace of what stood there can stay until the next full refresh (below).
 
 ### Full refresh (`refresh`, `refresh_gap`, `ghost_limit`)
 
@@ -459,6 +462,20 @@ three knobs are designed against):
 - Because the residue is gone within 2 minutes, `dc_pay_idle` is useful only in the seconds after motion (its
   window: the link's linger after the last activity), not minutes later; do not raise the visit rate to chase a debt that
   has already relaxed.
+
+## Page turns (`page_turn`)
+
+`page_turn=melt|gc16` (default `melt`, live) says how the page change of a `pages=` app (a reader) is painted.
+`gc16` is one GC16 partial, about 0.45 s until the text stands. `melt` sends a cut A2 of the changed box first
+(`steps=`'s first length, 8 frames), so the text is readable after about 0.1 s, and the run end's melt over the
+same box right behind it. A new page's step takes the pixels of a melt still going (`run_end_preempt`). It covers
+every change over `du_max`, so a nearly empty page and a menu too. Every Nth page of `pages=N` still ends in a flash
+of the box, behind the same black/white step.
+
+With `melt` the damage of such an app starts no debounce hold (`debounce_ms`): it draws a page once, whole.
+An app with one paint for everything (`paint=gc16`) or `mode=quality` keeps the GC16. The frame counts here come from
+the waveform at 24-27 C; the eye test on a panel is still owed. `settle=gc16` puts a partial GC16 in the melt's place
+behind the black/white step; `page_turn=gc16` drops the step too.
 
 ## Shipped melt defaults (2026-12-08)
 

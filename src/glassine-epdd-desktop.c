@@ -457,6 +457,7 @@
  * GC16 restores real greys
  * popupdu=dither|bw the DU ahead of an exact refresh, and of a calm paint's melt: greys ordered-dithered (default) or thresholded
  * to black/white (the GC16 behind swings only the true greys)
+ * page_turn=melt|gc16 a page change of a pages= app: a cut black/white step, the melt behind it (default) / one GC16 partial
  * dither_pattern=blue|bayer|dizzy the dither of dither= / popupdu=dither (C_DITHER)
  * and DU4 (C_Q4), CPU and GPU alike: 64 x 64 blue noise
  * (default; transposed + shifted by 32, independent of the
@@ -3056,7 +3057,8 @@ static void pen_scan(void)
  * ALWAYS in epd-policy.h). glassine-settings > Apps > Content "Moving"
  * pages=on|off|N the app replaces its page instead of moving it (readers:
  * KOReader): the finger alone is no motion, only a measured content
- * shift; a page change is a GC16 partial, every Nth (on = 6) a flash.
+ * shift; a page change is a black/white step with the melt behind it
+ * (@page_turn=melt, the default) or a GC16 partial (gc16), every Nth (on = 6) a flash.
  * Default off. See PAGES in epd-policy.h. glassine-settings > Apps > Content "Pages"
  * An app line without mode= or touch= takes the '*' line's (glassine-settings
  * writes only what an app changes).
@@ -3614,6 +3616,13 @@ static const profile *wl_profile_at(box r, box *win)
     /* the bar (glassine-shell-wl): its own window, as on X */
     if (!box_empty(wl_area) && y < wl_area.y0) { *win = (box){ 0, 0, PH, wl_area.y0 }; return &shellprof; }
     return &defprof;
+}
+
+/* the app under r replaces whole pages (pages=), and page_turn=melt shows them at once */
+static int pages_at(box r)
+{
+    box win;
+    return pol.page_melt && wl_profile_at(r, &win)->pages > 0;
 }
 
 /* finger on the touchscreen (the adapter's, epd.conf touch=): its reports go to the motion estimate
@@ -5285,6 +5294,7 @@ int main(int argc, char **argv)
     set_gamma(1.8);
     pol_init(&pol, PH, PW);
     rf_init(&rf);
+    pol.page_melt = 1;                  /* page_turn=melt (the policy alone starts at gc16) */
     mo_init(&mo, PW);
     pol.log = vlog;
     if (getenv("GLASSINE_EPDD")) apply_cmd(getenv("GLASSINE_EPDD"));
@@ -5493,9 +5503,10 @@ int main(int argc, char **argv)
                 if (!pend.n) { first_dmg = now_ms(); first_dmg_t = tsec(); }
                 list_add(&pend, wl_dmg.b[i]);
             }
-            /* damage the app said what it is starts no hold; during one, it goes on at once */
+            /* damage the app said what it is starts no hold; during one, it goes on at once.
+             * Nor does a pages= app's: it draws a page once, whole */
             int all_said = wl_dmg.n > 0;
-            for (int i = 0; i < wl_dmg.n; i++) all_said &= said_at(wl_dmg.b[i]) != 0;
+            for (int i = 0; i < wl_dmg.n; i++) all_said &= said_at(wl_dmg.b[i]) != 0 || pages_at(wl_dmg.b[i]);
             if (all_said) pol_damage_said(&pol, now_ms()); else pol_damage(&pol, now_ms());
             for (int i = 0; i < wl_dmg.n; i++) {
                 box c;
