@@ -58,19 +58,19 @@ xlibs="-lX11 -lXext -lXdamage -lXfixes -lXi -lXcomposite -lEGL"
 printf '#include <X11/Xlib.h>\n#include <EGL/egl.h>\nint main(void){return 0;}\n' > "$V/x.c"
 if $CC -o "$V/x" "$V/x.c" $xlibs 2>/dev/null; then
     $CC -O2 -w -o $B/glassine-epdd-desktop-stub ../glassine-epdd-desktop.c ../epd-wl.c ../epd-ingest.c ../epd-policy.c \
-        ../epd-motion.c ../epd-engine.c ../epd-comp.c ../epd-brush.c epd-stream-stub.c $xlibs -lm -lpthread ||
+        ../epd-motion.c ../epd-engine.c ../epd-comp.c ../epd-brush.c ../epd-penstyle.c epd-stream-stub.c $xlibs -lm -lpthread ||
         { echo "epd-stream-stub: FAIL: the desktop daemon does not link on the stub"; false; }
     echo "epd-stream-stub: the desktop daemon links on it"
     # its grab waits for the claim of the update under it (I10), alone: bursts elsewhere,
     # the pen's ink kept, the order of the submits (the stub, this test's submits)
     $CC -O2 -Wall -o $B/epdd-defer-test epdd-defer-test.c ../epd-wl.c ../epd-ingest.c ../epd-policy.c \
-        ../epd-motion.c ../epd-engine.c ../epd-comp.c ../epd-brush.c epd-stream-stub.c $xlibs -lm -lpthread 2>"$V/dw" ||
+        ../epd-motion.c ../epd-engine.c ../epd-comp.c ../epd-brush.c ../epd-penstyle.c epd-stream-stub.c $xlibs -lm -lpthread 2>"$V/dw" ||
         { cat "$V/dw"; false; }
     $B/epdd-defer-test
     # a popup right behind a run's end (its flash still running): DU, grab and GC16 at its paint,
     # only its own grab waiting behind the flash, nothing lost (virtual clock)
     $CC -O2 -Wall -o $B/epdd-popbusy-test epdd-popbusy-test.c ../epd-wl.c ../epd-ingest.c ../epd-policy.c \
-        ../epd-motion.c ../epd-engine.c ../epd-comp.c ../epd-brush.c epd-stream-stub.c $xlibs -lm -lpthread \
+        ../epd-motion.c ../epd-engine.c ../epd-comp.c ../epd-brush.c ../epd-penstyle.c epd-stream-stub.c $xlibs -lm -lpthread \
         -Wl,--wrap=epd_wl_flush 2>"$V/pw" || { cat "$V/pw"; false; }
     $B/epdd-popbusy-test 2>"$V/pb" || { cat "$V/pb"; false; }
     grep '^epdd-popbusy' "$V/pb"
@@ -78,7 +78,7 @@ else echo "epd-stream-stub, epdd-defer-test, epdd-popbusy-test: skipped (no X11 
 
 # the device adapter (epd.conf) all the programs read: the waveform path, glassine-epdd's old
 # parser, the old battery reader, pen and touch names, the sample conf
-c -o $B/epd-adapter-test epd-adapter-test.c
+c -o $B/epd-adapter-test epd-adapter-test.c -lm
 $B/epd-adapter-test ../../conf/epd.conf.onyx-noteair
 # glassine-epdd (the recovery's daemon): its content plane is its grey, in panel coordinates
 c -D_GNU_SOURCE -o $B/epdd-submit-test epdd-submit-test.c
@@ -257,6 +257,10 @@ c -o $B/epd-grey-test epd-grey-test.c -lm
 $B/epd-grey-test | tail -1
 c -fvect-cost-model=cheap -o $B/epd-brush-test ../epd-brush.c epd-brush-test.c -lm
 $B/epd-brush-test | tail -1
+
+# the user's default pen ink (glassine-settings > Pen): keys, the brush per kind, strokes in every direction
+c -o $B/epd-penstyle-test ../epd-brush.c ../epd-penstyle.c epd-penstyle-test.c -lm
+$B/epd-penstyle-test
 # the two protocol headers: both include orders compile, the wire is unchanged
 c -o $B/proto-headers-test proto-headers-test.c && $B/proto-headers-test
 c -DORDER -o $B/proto-headers-test2 proto-headers-test.c && $B/proto-headers-test2

@@ -17,6 +17,7 @@
  * epd-adapter-test [SAMPLE.conf] */
 #include "../epd-adapter.h"
 #include <sys/stat.h>
+#include <math.h>
 #include <unistd.h>
 
 static int fails;
@@ -302,6 +303,21 @@ static void lists(void)
     CHECK(!strcmp(ad.pen[0], "y") && !ad.pen_invert[0] && !*ad.pen[1] && !*ad.touch[0]);
 }
 
+/* panel_width_mm: the pen's px per mm (epd-penstyle.h); absent or implausible = the Note Air's */
+static void density(void)
+{
+    put("");
+    CHECK(load()->width_mm == 0 && epd_adapter_px_per_mm(&ad) == EPD_AD_PX_PER_MM);
+    put("panel_width=1872\npanel_width_mm=208\n");
+    CHECK(load()->width_mm == 208 && fabs(epd_adapter_px_per_mm(&ad) - 9.0) < 0.001);
+    put("panel_width=2000\npanel_width_mm=100 # a small one\n");
+    CHECK(fabs(epd_adapter_px_per_mm(load()) - 20) < 0.001);
+    put("panel_width_mm=-5\n");
+    CHECK(load()->width_mm == 0 && epd_adapter_px_per_mm(&ad) == EPD_AD_PX_PER_MM);
+    put("panel_width=1872\npanel_width_mm=3000\n");
+    CHECK(epd_adapter_px_per_mm(load()) == EPD_AD_PX_PER_MM);          /* 0.6 px/mm: not a panel */
+}
+
 int main(int argc, char **argv)
 {
     snprintf(dir, sizeof dir, "%s/epd-adapter-XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
@@ -312,6 +328,7 @@ int main(int argc, char **argv)
     vs_epdd(20000);
     temperature();
     lists();
+    density();
 
     /* no file: -1 and the defaults, which are the Note Air's */
     unlink(conf);
