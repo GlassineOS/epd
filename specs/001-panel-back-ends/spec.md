@@ -99,7 +99,8 @@ running. It tries again at a bounded rate and never leaves the panel's high volt
   kernel's interface can't carry that choice, it is extended there, not worked around.
 - **FR-010**: Updates that overlap a running one MUST end with the newest content. Newer
   content MUST replace waiting content instead of queueing behind it.
-- **FR-011**: Pen ink ahead of the application is not required of such a back end.
+- **FR-011**: Such a back end has no pen support. A build without the engine contains no pen
+  code.
 
 ### Removed
 
@@ -147,6 +148,7 @@ If the new daemon fails on the Note Air, the previous base stays bootable.
 
 - An engine for several panel sizes in one build.
 - Colour panels.
+- Pen support on the Tolino.
 - The recovery's own panel daemon on the Tolino.
 - Packages and images for 32-bit ARM.
 
