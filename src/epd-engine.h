@@ -55,7 +55,8 @@ enum { EPD_INIT = 0, EPD_DU = 1, EPD_GC16 = 2, EPD_GL16 = 3, EPD_A2 = 6, EPD_DU4
         * (EPD_MODE_A2LEN(EPD_MELT, n)) are melt_rail: 0 = the GC16's cells for black/white targets, 1..8 =
         * n frames into their own rail. DC payback: dc_pay_melt (epd-melt.h, epd_melt_pay_cell).
         * Frames: epd_melt_table_r */
-       EPD_MELT = 8 };
+       EPD_MELT = 8,
+       EPD_DU_DIRECT_SLOT = 9, EPD_MELT_DIRECT_SLOT = 10 };     /* (cache slots only: the direct variants' tables) */
 /* pseudo-mode: decided when the update starts (the old levels are known then):
  * A2 (10 frames at 24 C, the WBF's real A2, not slot
  * 22) if every pixel goes black/white -> black/white, else DU. A2 leaves more
@@ -75,6 +76,12 @@ enum { EPD_INIT = 0, EPD_DU = 1, EPD_GC16 = 2, EPD_GL16 = 3, EPD_A2 = 6, EPD_DU4
  * target: the policy must drive the area fully afterwards (a flash). */
 #define EPD_MODE_A2LEN(mode, len) ((mode) | (len) << 8)
 #define EPD_MODE_BASE(mode) ((mode) & 0xff)
+/* the direct variant of EPD_DU and EPD_MELT (a calm paint: no pixel is driven away from where it goes; epd-melt.h,
+ * epd_direct_table and epd_melt_table_d). The WBF's DU drives a grey to black before it goes to white, and the melt
+ * takes a dark grey from white by way of black: both show as a black flash of the area. EPD_DU | EPD_MODE_DIRECT,
+ * EPD_MODE_A2LEN(EPD_MELT, n) | EPD_MODE_DIRECT */
+#define EPD_LEN_DIRECT 16
+#define EPD_MODE_DIRECT (EPD_LEN_DIRECT << 8)
 
 typedef struct {
     const uint8_t *d;
@@ -186,7 +193,7 @@ typedef struct {
     uint64_t pay_none_rail, pay_none_grey;  /* pixels with a white-ward surplus in the GC16's rect whose transition has no black stretch to pay in (target black/white, grey) */
     uint64_t pay_other;                     /* pixels with a surplus in that rect that the GC16 did not take (idle there, or busy in another run) */
     void *paytab[2][64];                    /* [full][temp]: the DC payback's GC16 variants (claim_start) */
-    void *paymelt[2][64][EPD_LUT_CUTS];     /* [full][temp][melt_rail]: the same over the melt run end's table (EPD_MELT) */
+    void *paymelt[2][64][EPD_LUT_CUTS], *paymeltd[2][64][EPD_LUT_CUTS];     /* [full][temp][melt_rail]: the same over the melt run end's table (EPD_MELT) */
     epd_melt_cfg melt_cfg;                  /* the melt's frame sequences this engine builds its tables from (epd_melt_seq_set, taken in epd_schedule) */
     unsigned melt_gen;                      /* ... the generation of the one the process holds that it took */
     struct { void *p; int pay; } *melt_old; /* melt tables replaced while a run may still draw from them: freed once no run is left */

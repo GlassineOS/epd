@@ -202,6 +202,46 @@ static inline uint8_t *epd_melt_table_c(const uint8_t *gc, int ng, const uint8_t
     return t;
 }
 
+/* The direct melt (a calm paint): epd_melt_table_c, but a dark target from white darkens straight from there by the own
+ * curve's black frames, no A2 to black first. A target the curve does not reach that way (the darkest levels) keeps the
+ * A2: it goes to black and stays there. The price, why a motion run does not end like this: the dots of a dark grey
+ * land a little apart from black and from white (docs/epdlab.md, DBK beat T3x1) */
+static inline int epd_melt_direct_n(int lv)     /* black frames from white for a dark level, 0: by the A2 */
+{
+    return lv <= EPD_MELT_DARK_MAX && lv >= epd_own_level(1, EPD_MELT_NMAX) ? epd_own_n(1, lv) : 0;
+}
+static inline uint8_t *epd_melt_table_d(const uint8_t *gc, int ng, const uint8_t *a2, int na, int rn, int diag, const epd_melt_cfg *cfg, int *nout)
+{
+    uint8_t *t = epd_melt_table_c(gc, ng, a2, na, rn, diag, cfg, nout);
+    for (int lv = 2; t && lv <= EPD_MELT_DARK_MAX; lv += 2) {
+        const int n = epd_melt_direct_n(lv);
+        for (int k = 0; n && k < *nout; k++) t[(size_t)k * 1024 + (lv << 5 | 30)] = k < n;
+    }
+    return t;
+}
+
+/* The direct black/white step: the A2's table (a2, na frames) with the cells of a black or white target from a grey
+ * filled in: frames toward that rail only, as many of the A2's drive frames as the own curve says are left (a grey on
+ * the way from black to white has had the rest). Returns the frames (malloc'd, na of them), NULL if out of memory */
+static inline uint8_t *epd_direct_table(const uint8_t *a2, int na)
+{
+    uint8_t *t = malloc((size_t)na * 1024);
+    if (!t) return NULL;
+    memcpy(t, a2, (size_t)na * 1024);
+    for (int up = 0; up < 2; up++) {
+        const int nw = up ? 30 : 0;
+        int full = 0;
+        for (int k = 0; k < na; k++) full += (a2[(size_t)k * 1024 + (nw << 5 | (30 - nw))] & 3) == (up ? 2 : 1);
+        for (int old = 1; old < 30; old++) {
+            int n = full - epd_own_n(up ? 0 : 1, old);
+            if (n < 2) n = 2;                   /* (the curve is approximate next to the rail: never less) */
+            if (n > full) n = full;
+            for (int k = 0; k < na; k++) t[(size_t)k * 1024 + (nw << 5 | old)] = k < n ? (up ? 2 : 1) : 0;
+        }
+    }
+    return t;
+}
+
 static inline uint8_t *epd_melt_table_r(const uint8_t *gc, int ng, const uint8_t *a2, int na, int rn, int diag, int *nout)
 {
     return epd_melt_table_c(gc, ng, a2, na, rn, diag, NULL, nout);

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright GlassineOS contributors */
 /* The melt run end's rail frames (melt_rail) and its DC payback (dc_pay_melt), on EPD_MELT:
- *  - the table (epd_melt_table_r): rn = 0 is the table of run_end=melt before the knob, rn > 0 replaces the
+ *  - the table (epd_melt_table_r): rn = 0 is the table of settle=melt before the knob, rn > 0 replaces the
  *    black/white target cells whose old level is a rail (the diagonal only in a table of a full / flash update);
  *  - the engine: after a scroll-like A2 history a flash of the stale pixels with rn frames leaves white on white
  *    white and black on black every pixel ends on its content, the DC record moves by
@@ -20,7 +20,7 @@
 extern int epd_dc_pay_melt __attribute__((weak));
 extern int epd_dc_pay_white __attribute__((weak));
 
-/* the hashes of the frames of the two scenarios on the engine of run_end=melt before melt_rail / dc_pay_melt (#68) */
+/* the hashes of the frames of the two scenarios on the engine of settle=melt before melt_rail / dc_pay_melt (#68) */
 static const unsigned long long FROZEN_NODC = 0x868969a88dde1b6aull, FROZEN_DC = 0x4473b176eecb8d72ull;
 
 static int fails;
@@ -208,7 +208,7 @@ int main(int argc, char **argv)
     na = epd_wbf_frames(&e->wbf, EPD_A2, t, &a2);
     uint8_t *t68 = epd_melt_table(g, ng, a2, na, &nm0);
     uint8_t *t0 = epd_melt_table_r(g, ng, a2, na, 0, 1, &nm);
-    CHECK(nm == nm0 && !memcmp(t68, t0, (size_t)nm * 1024), "melt_rail 0: the table of run_end=melt before the knob (%d frames)", nm);
+    CHECK(nm == nm0 && !memcmp(t68, t0, (size_t)nm * 1024), "melt_rail 0: the table of settle=melt before the knob (%d frames)", nm);
     for (int rn = 1; rn <= 8; rn *= 2)
         for (int diag = 0; diag < 2; diag++) {
             uint8_t *tr = epd_melt_table_r(g, ng, a2, na, rn, diag, &nm);

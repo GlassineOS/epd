@@ -731,6 +731,10 @@ static void melt_sync(epd_engine *e)
                     e->lutcache[f][EPD_MELT][t][n] = NULL; e->lutframes[f][EPD_MELT][t][n] = 0;
                     melt_retire(e, e->paymelt[f][t][n], 1);
                     e->paymelt[f][t][n] = NULL;
+                    melt_retire(e, e->lutcache[f][EPD_MELT_DIRECT_SLOT][t][n], 0);
+                    e->lutcache[f][EPD_MELT_DIRECT_SLOT][t][n] = NULL; e->lutframes[f][EPD_MELT_DIRECT_SLOT][t][n] = 0;
+                    melt_retire(e, e->paymeltd[f][t][n], 1);
+                    e->paymeltd[f][t][n] = NULL;
                 }
     }
     if (!e->nrun && e->nmelt_old) melt_old_free(e);
@@ -1159,14 +1163,28 @@ static const uint8_t *lut(epd_engine *e, int full, int mode, int a2len, int *nfr
 {
     int t = epd_wbf_temp_index(&e->wbf, e->celsius);
     int c = mode == EPD_DU ? e->cut : 0;
+    const int direct = a2len & EPD_LEN_DIRECT && (mode == EPD_DU || mode == EPD_MELT);      /* (EPD_MODE_DIRECT) */
+    if (direct) a2len &= ~EPD_LEN_DIRECT;
     if (mode < 0 || mode >= 16 || t < 0 || t >= 64) return NULL;
+    if (direct && mode == EPD_DU) {
+        uint8_t **q = &e->lutcache[full][EPD_DU_DIRECT_SLOT][t][0];
+        if (!*q) {
+            int na;
+            const uint8_t *a = lut(e, full, EPD_A2, 0, &na);
+            if (!a || !(*q = epd_direct_table(a, na))) return NULL;
+            e->lutframes[full][EPD_DU_DIRECT_SLOT][t][0] = na;
+        }
+        *nframes = e->lutframes[full][EPD_DU_DIRECT_SLOT][t][0];
+        return *q;
+    }
     if (mode == EPD_MELT) {             /* GC16's table, the rail -> grey cells melted (epd-melt.h); a2len = melt_rail, the cache's cut slot */
         const int rn = a2len < 0 ? 0 : a2len > EPD_MELT_NMAX ? EPD_MELT_NMAX : a2len;
+        if (direct) mode = EPD_MELT_DIRECT_SLOT;
         if (!e->lutcache[full][mode][t][rn]) {
             int ng, na, n;
             const uint8_t *g = lut(e, full, EPD_GC16, 0, &ng), *a = lut(e, full, EPD_A2, 0, &na);
             if (!g || !a) return NULL;
-            uint8_t *f = epd_melt_table_c(g, ng, a, na, rn, full, &e->melt_cfg, &n);
+            uint8_t *f = (direct ? epd_melt_table_d : epd_melt_table_c)(g, ng, a, na, rn, full, &e->melt_cfg, &n);
             if (!f) return NULL;
             e->lutcache[full][mode][t][rn] = f;
             e->lutframes[full][mode][t][rn] = n;
@@ -1802,7 +1820,7 @@ static int claim_plan(epd_engine *e, epd_pend *p, int sa, int ma, int sd, int md
     for (int g = 0; g < 32; g++) pl->rail[g] = (uint8_t)(g >= 30 ? R : R * g / 30);
     /* healing (epd_set_heal): one payback run, its slot taken now (none free:
      * no healing this time) */
-    int base = EPD_MODE_BASE(p->mode), hl = base == EPD_MELT ? 0 : p->mode >> 8;     /* (EPD_MELT's length bits are melt_rail) */
+    int base = EPD_MODE_BASE(p->mode), hl = base == EPD_MELT ? 0 : (p->mode >> 8) & ~EPD_LEN_DIRECT;     /* (EPD_MELT's length bits are melt_rail) */
     int hmax = hl ? hl - 1 : 8;                 /* drive frames: a cut step of len has len - 1 */
     if (e->heal_len) hmax = e->heal_len;        /* (or a fixed length) */
     if (hmax > 8) hmax = 8;
@@ -3729,7 +3747,7 @@ static epd_rect ext_rect(const epd_claim_plan *pl, const epd_claim_out *o, int k
 #define PAY_RUNMIN 12                   /* black frames in a row that count as the black phase */
 typedef struct {
     int n0;                             /* the base table's frames (GC16's; the melt run end's: EPD_MELT, rn) */
-    int mode, rn;                       /* ... which table: its mode and melt_rail */
+    int mode, rn;                       /* ... which table: its mode and melt_rail (with EPD_LEN_DIRECT: the direct melt) */
     int idle;                           /* the idle payback's: a one-frame empty base table, only the rail cells pay (epd_idle_pay) */
     uint8_t has[1024];                  /* per transition: 1 if it can pay (the melt table's own cells may pay before frame 0) */
     uint8_t hasw[1024];                 /* per transition: 1 if it can pay a black-ward debt (white frames before frame 0) */
@@ -3744,20 +3762,23 @@ static paytab *pay_tab(epd_engine *e, int full, int mode, int rn)
     int t = epd_wbf_temp_index(&e->wbf, e->celsius), n0;
     const uint8_t *l;
     if (mode != EPD_MELT) rn = 0;
+    const int direct = rn > 0 ? rn & EPD_LEN_DIRECT : 0;
+    rn &= ~EPD_LEN_DIRECT;
     if (rn < 0) rn = 0;
     if (rn > EPD_MELT_NMAX) rn = EPD_MELT_NMAX;
-    if (t < 0 || t >= 64 || !(l = lut(e, full, mode, rn, &n0)) || n0 > 200) return NULL;
-    void **slot = mode == EPD_MELT ? &e->paymelt[full][t][rn] : &e->paytab[full][t];
+    if (t < 0 || t >= 64 || !(l = lut(e, full, mode, rn | direct, &n0)) || n0 > 200) return NULL;
+    void **slot = mode == EPD_MELT ? (direct ? &e->paymeltd[full][t][rn] : &e->paymelt[full][t][rn]) : &e->paytab[full][t];
     if (*slot) return *slot;
     int na = 0;
     if (mode == EPD_MELT && !lut(e, full, EPD_A2, 0, &na)) return NULL;
     paytab *m = calloc(1, sizeof *m);
     if (!m) return NULL;
-    m->n0 = n0; m->mode = mode; m->rn = rn;
+    m->n0 = n0; m->mode = mode; m->rn = rn | direct;
     for (int i = 0; i < 1024; i++) {
         int ins;
         if (mode == EPD_MELT && epd_melt_cell(i >> 5, i & 31, rn, full)) {
             m->has[i] = (uint8_t)epd_melt_pay_cell(i >> 5, i & 31, na, rn, full, &ins);
+            if (direct && (i & 31) == 30 && epd_melt_direct_n(i >> 5)) m->has[i] = 0;       /* (it never sits at black) */
             m->ins[i] = (uint8_t)ins;
             m->hasw[i] = (uint8_t)epd_melt_payw_cell(i >> 5, i & 31, rn, full);
             continue;
@@ -3824,7 +3845,7 @@ static void pay_free(epd_engine *e)
     for (int f = 0; f < 2; f++)
         for (int t = 0; t < 64; t++) {
             pay_free_one(e->paytab[f][t]);
-            for (int n = 0; n < EPD_LUT_CUTS; n++) pay_free_one(e->paymelt[f][t][n]);
+            for (int n = 0; n < EPD_LUT_CUTS; n++) { pay_free_one(e->paymelt[f][t][n]); pay_free_one(e->paymeltd[f][t][n]); }
         }
 }
 
@@ -5169,7 +5190,10 @@ int epd_pend_frames_est(const epd_engine *e, int mode, int full)
 {
     int t = epd_wbf_temp_index(&e->wbf, e->celsius);
     int m = EPD_MODE_BASE(mode) == EPD_A2_OR_DU ? EPD_A2 : EPD_MODE_BASE(mode);
-    int c = m == EPD_DU ? e->cut : m == EPD_MELT ? ((mode >> 8) > EPD_MELT_NMAX ? EPD_MELT_NMAX : mode >> 8) : 0;
+    const int direct = (mode >> 8) & EPD_LEN_DIRECT && (m == EPD_DU || m == EPD_MELT);
+    if (direct) mode &= ~EPD_MODE_DIRECT;
+    int c = m == EPD_DU ? (direct ? 0 : e->cut) : m == EPD_MELT ? ((mode >> 8) > EPD_MELT_NMAX ? EPD_MELT_NMAX : mode >> 8) : 0;
+    if (direct) m = m == EPD_DU ? EPD_DU_DIRECT_SLOT : EPD_MELT_DIRECT_SLOT;
     if (m < 0 || m >= 16 || t < 0 || t >= 64) return 10;
     if (m == EPD_A2 && (mode >> 8) > 0) return mode >> 8;
     int n = e->lutframes[full != 0][m][t][c];

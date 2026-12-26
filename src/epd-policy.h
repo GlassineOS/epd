@@ -188,7 +188,11 @@ enum { A_SEND, A_GRAB, A_GRAB_ALL, A_CUT, A_BANNER };
 /* n: A_CUT the cut; A_SEND with WF_DU: an A2 cut to n frames (0 = none; engine only);
  * A_SEND with WF_GC16: SEND_* bits (0 = none) */
 #define SEND_WFLASH 1           /* a GC16 of a window or app change (the flash of the window being repainted, the big-change GC16): its DC payback cap is dc_pay_flash */
-#define SEND_MELT 2             /* the GC16 that ends a motion run: the daemon paints the DBK melt instead (run_end=melt, the default) */
+#define SEND_MELT 2             /* a GC16 that only settles what stands in black and white (a motion run's end, a calm paint): the daemon
+                                 * paints the DBK melt instead (settle=melt, the default) */
+#define SEND_CALM 4             /* ... a calm paint's: the melt that never darkens a pixel below its grey (EPD_MODE_DIRECT) */
+#define DU_DIRECT 16            /* a DU's n: the direct black/white step (a grey goes to white without the WBF DU's black first;
+                                 * the engine's EPD_DU | EPD_MODE_DIRECT), a calm paint's under settle=melt */
 typedef struct { int kind; box b; int wf, mode, n; } action;
 #define MAXACT 48
 typedef struct { action a[MAXACT]; int n; } actions;
@@ -285,6 +289,7 @@ typedef struct {
     int ink_held;               /* the dirty list holds such a DU (its cleanup waits for POST_INK_MS) */
     int ink_clean;              /* ink_clean=damage (1, default): see INK_DEBT_PAUSE_MS; =stroke (0): a
                                  * GC16 partial after every stroke (the old behaviour) */
+    int page_melt;              /* page_turn=melt|gc16 (pages= apps): 1 a cut black/white step, the melt behind it; 0 one GC16 partial */
     int popup_dither;           /* fast_exact's DU: 1 dithered greys (popupdu=dither, default), 0 thresholded (popupdu=bw) */
     double du_max, flash_min;
     int adaptive;               /* motion=adaptive (engine only: has_engine) */
@@ -320,6 +325,8 @@ typedef struct {
     int want_full;
     box banner;                 /* what "sleep" draws over the page (pol_banner; default the bar) */
     boxlist dirty;              /* DU areas awaiting their GC16 cleanup */
+    int melt;                   /* settle=melt (the daemon hands the knob over): the calm paints go black/white, then melt */
+    boxlist calm;               /* calm paints in black and white awaiting their melt (melt only) */
     boxlist inked;              /* pen previews to replace by X content */
     boxlist ink_rec;            /* what the pen inked since a POST_INK_MS gap (ink_redraw) */
     boxlist inkd;               /* ink_clean=damage: the pen's previews, for the stroke's DU cleanup */
@@ -408,7 +415,13 @@ enum { CONTENT_NONE = 0, CONTENT_PAGE = 1, CONTENT_MOTION = 2 };
  * - a GC16 in flight or busy content (busy=auto) starts no run without a shift
  * - a large change (>= flash_min) is a GC16 partial, no flash; every Nth one
  * (pages=N, on = PAGES_FLASH) flashes, to clear the partials' ghosts
- * A pan or scroll (a measured shift) runs as before. */
+ * A pan or scroll (a measured shift) runs as before.
+ * page_turn=melt (the daemon's default; pol_init's is gc16): the large change
+ * is shown by a cut A2 step first (~0.1 s, the text readable), the melt right
+ * behind it brings the greys, as at a run's end; the Nth one's flash comes
+ * behind the same step. The next page's step takes the pixels of a melt still
+ * going (run_end_preempt). Needs the engine; the frames are whole pages, so the
+ * daemon starts no debounce hold for such an app's damage (pol_damage_said) */
 #define PAGES_FLASH 6
 /* motion=always (an app's eink.conf line; glassine-settings > Apps > "Always in
  * motion"; "a slow scene in Morrowind collapses into
@@ -433,6 +446,7 @@ void pol_init(policy *p, int W, int H);
  * debounce_ms=MS (0 = off, see pol_debounce_left) debounce_gap=MS debounce_cap=MS debounce_tap_ms=MS
  * debounce_tap_px=PX debounce_osk=0|1 (1: also with the on-screen keyboard up) osk_up=0|1 (glassine-osk)
  * busy=F (busy content's screen share, see BUSY_N; 0 = off)
+ * page_turn=melt|gc16 (pages= apps, see PAGES above)
  * ink_redraw=du|off (default du) ink_clean=damage|stroke (default damage: INK_DEBT_PAUSE_MS) */
 void pol_config(policy *p, const char *cmd);
 /* FIFO command: full pause resume sleep wake gamma= + the settings above.
