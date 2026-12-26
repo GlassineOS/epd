@@ -80,7 +80,7 @@ white-ward surplus in the DC record by driving it extra black frames at the end 
 phase, where it already sits at black; the pixel then goes on to the same level as without. The
 cap is per pixel and per refresh: `dc_pay_full` for a full-panel GC16 (`update_mode=1`, the top
 bar's refresh), `dc_pay_flash` for the GC16s of a window or app change (below), `dc_pay_run` for every other
-GC16 (an idle DU cleanup, a ghost clear, a drag's end, the ink debt, a wake: partial, or an area flash),
+GC16 (an idle DU cleanup, a ghost clear, the ink debt, a wake: partial, or an area flash),
 `dc_pay_sleep` for the full refresh of the `sleep` command (the banner or sleep pill; the daemon
 submits it as a full update marked for the sleep screen, `epd_submit` full 3): nobody watches the panel
 then, so most of the payback goes there, at the cost of about 11 ms a frame (a cap of 96: about a second)

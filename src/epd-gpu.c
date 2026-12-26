@@ -41,8 +41,8 @@ EPD_KNOBS_GPU(EPD_KNOB_DEFINE)     /* (epd-knobs.h: the first values; what they 
 typedef void (*PFNGLBUFFERSTORAGEEXTPROC)(GLenum target, GLsizeiptr size, const void *data, GLbitfield flags);
 #endif
 
-/* GLES through eglGetProcAddress, not linked (as epd-comp.c: libGLESv2 need
- * not be installed) */
+/* GLES through eglGetProcAddress, not linked (libGLESv2 need not be
+ * installed) */
 #define GL_FNS \
     F(PFNGLACTIVETEXTUREPROC, glActiveTexture) \
     F(PFNGLATTACHSHADERPROC, glAttachShader) \

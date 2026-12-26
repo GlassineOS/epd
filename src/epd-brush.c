@@ -9,7 +9,7 @@
  * (nearest, rotated by inverse mapping in 16.16 fixed point). Both get the
  * elongation (minor/major) and the angle. Coverage x opacity = alpha; the
  * pixel's new level = old mixed toward blend(old, ink) by alpha, read from
- * and written back to the shadow (and ebuf), dithered to 0/255 when the
+ * and written back to the shadow (and the mirror), dithered to 0/255 when the
  * target has a threshold map. A pixel whose level would not change is not
  * written at all. The round hard disc at full coverage (today's pen) takes a
  * span fast path: one sqrt per row.
@@ -262,7 +262,7 @@ int epdb_kind(const epd_brush *b) { return b ? b->kind : NB_NONE; }
  * A dab goes row by row, each row in chunks of up to CHUNK px: the coverage
  * (scalar: the profile / mask lookups), then branch-free passes that
  * vectorize: the new levels, the dither, the first and last pixel that
- * changes, the write (the shadow, and ebuf where the level changed). */
+ * changes, the write (the shadow, and the mirror where the level changed). */
 #define CHUNK 256
 typedef struct {
     const epdb_target *t;
@@ -344,7 +344,7 @@ static void put_halo(ctx *c, int x, int y, size_t i, int cov, int a)
     box_add(&c->box, x, y, x + 1, y + 1);
 }
 
-/* the shadow, and ebuf where the level changes */
+/* the shadow, and the mirror where the level changes */
 static void write_row(uint8_t *restrict g, uint32_t *restrict xr, const uint8_t *restrict nl, int n)
 {
     for (int i = 0; i < n; i++) {

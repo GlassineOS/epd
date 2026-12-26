@@ -2037,7 +2037,6 @@ static int start(const char *suite, unsigned seed, int dry)
 {
     plan p;
     if (plan_make(&p, suite, seed, dry)) { fprintf(stderr, "glassine-epdlab: suite: melt, melttest, melthist, melthisttest, meltshake, meltshaketest, meltstrength, meltstrengthtest, meltdark, meltdarktest, meltdark2, meltdark2test, meltrail, meltrailtest, meltmatch, meltmatchtest, meltmatch2, meltmatch2test, meltmatch3, meltmatch3test, dcleak, dcleaktest, dcdrainoff, dcdrainburst, dcdrainscan (and ...test), dc, dctest, static, arrival, grey, grey2, topup or heal\n"); return 2; }
-    if (access("/dev/ebc", F_OK) == 0) { fprintf(stderr, "glassine-epdlab: the stock kernel's /dev/ebc: mainline only\n"); return 1; }
     int bat = battery_percent();
     if (!dry && bat >= 0 && bat < MIN_BATTERY) {
         fprintf(stderr, "glassine-epdlab: battery %d %%: charge to %d %% first\n", bat, MIN_BATTERY);

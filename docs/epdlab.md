@@ -12,8 +12,7 @@ The cells (160 x 160 px, 5 columns A..E, 7 rows 1..7, labels below them) get the
 conditions shuffled by a seed. You judge by eye without knowing which is which; `key`
 decodes and scores.
 
-Mainline kernel only (the userspace engine). The epdlab refuses on the stock kernel's
-`/dev/ebc`, and refuses to start below 40 % battery (a dry run skips this).
+It runs on the userspace engine, and refuses to start below 40 % battery (a dry run skips this).
 
 ## Commands
 

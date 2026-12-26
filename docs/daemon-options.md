@@ -58,18 +58,18 @@ The desktop session's panel daemon.
   argument. It has no `-c` or `-s`: the adapter is always `/etc/glassine/epd.conf`, and a
   missing file means the adapter's defaults (the Note Air's), noted in the log only when
   verbose. The sockets and the FIFO are fixed (README, "Runtime interfaces").
-- The comment above `main` documents it as `DISPLAY=:0 glassine-epdd-desktop [-v]`; the
-  frame source is X, unless `GLASSINE_EPDD_SRC=wl` selects the compositor's e-ink
-  output backend.
+- The frames come from the compositor's e-ink output backend. `GLASSINE_EPDD_SRC` is no
+  longer needed: `wl` is accepted, any other value is ignored with a message, and so is
+  `GLASSINE_EPDD_NOCOMP`.
 - Environment read at start, in `main`: `GLASSINE_EPDD` (control lines, see
   [Control FIFO](control-fifo.md)), `GLASSINE_EPDD_WBF` (the waveform file, before the
   config's), `GLASSINE_EPDD_GPU`
   (GPU mode: `0`/`1`/`2`/`check`/`pad`), `GLASSINE_EPDD_HV` (`0`: no high
-  voltage, a dry run), `GLASSINE_EPDD_SRC`, and the knobs' `GLASSINE_*` variables (see
+  voltage, a dry run), and the knobs' `GLASSINE_*` variables (see
   [Runtime knobs](knobs.md)). `GLASSINE_EPDD_REEXEC`, `GLASSINE_EPDD_LIVE` and
   `GLASSINE_EPDD_EXECPROBE` are set by the daemon for its own re-exec; don't set them.
-- Which of the two backends runs depends on `/dev/ebc`: if it can be opened, the stock
-  kernel's driver; if it doesn't exist (`ENOENT`), the userspace engine.
+- The panel is driven by the userspace engine. The X11 source and the Onyx kernel's
+  `/dev/ebc` are no longer supported.
 
 ### `glassine-epd-show IMAGE.pgm [waveform_mode [BAR TEXT]]`
 

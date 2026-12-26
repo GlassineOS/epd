@@ -1,31 +1,17 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright GlassineOS contributors */
-/* glassine-epdd-desktop — e-ink refresh daemon for X11 on the Note Air 1.
+/* glassine-epdd-desktop: e-ink refresh daemon for the sway desktop on the Note Air 1.
  *
- * Two backends, same daemon: the stock 4.4 kernel's /dev/ebc (Onyx driver), or
- * — when there is no /dev/ebc (the mainline kernel) — the userspace engine
- * epd-engine.c + epd-drm.c, which implements the same update semantics (per
- * pixel scheduling, collisions queue, buffer copied at submit, DU frame cut)
- * and streams the drive frames over DRM. See ebc_update.
- *
- * The panel only changes when /dev/ebc is told to (ioctl 0x700c). This daemon
- * watches the X root window with XDamage, copies changed pixels into the
- * /dev/ebc buffer (read from /dev/fb0, where Xorg's rotated shadow copy already
- * sits turned — see snap; XGetImage is the default) (portrait X
- * screen -> landscape panel, same mapping as glassine-epd-show's upright "ccw"), and
- * issues updates.
- *
- * GPU compositing (mainline): when X runs glamor on the GPU (modesetting
- * on vkms, see glassine-session), this daemon is the X compositing manager instead
- * (epd-comp.c): it redirects the top-level windows and composites them itself
- * on the Adreno, straight into panel-order grey (rotation, luma, the gamma LUT,
- * ARGB alpha in shaders). Damage then comes per window; pixels come from the
- * windows' own buffers, complete, not from a root the apps are drawing into.
- * Without a GPU (stock 4.4, the dummy X fallback) the root is read as before.
+ * Frames come from sway's glassine-epd output backend (epd-wl.c). The panel is
+ * driven by the userspace engine, epd-engine.c + epd-drm.c (per pixel
+ * scheduling, collisions queue, buffer copied at submit, DU frame cut, the
+ * drive frames streamed over DRM). The daemon turns the damaged pixels into
+ * grey (portrait screen -> landscape panel, same mapping as glassine-epd-show's
+ * upright "ccw") and issues updates.
  *
  * The refresh decisions (which waveform, when to flash, cleanups, motion runs)
  * live in epd-policy.c: a pure state machine, host-tested (test/). This file is
- * its I/O: X damage, pen/touch evdev, the FIFO, and executing its actions.
+ * its I/O: the frames, pen/touch evdev, the FIFO, and executing its actions.
  *
  * Damage is kept as a small list of rectangles (overlapping/nearby ones merged),
  * NOT one bounding box: a bounding box of e.g. a new window plus its panel task
@@ -36,9 +22,9 @@
  * - medium: GC16 partial — correct greys, no flash (~0.5 s). While GC16s keep
  * coming (animation, scrolling) medium areas fall back to DU + cleanup
  * - large (>= flash_min, app switch, page turn): a flash of the area (inverted,
- * then real: see send) — leaves no ghosting
+ * then real: see send_u) — leaves no ghosting
  * Each rectangle is first shrunk to the pixels that actually differ from what
- * the panel already shows (the /dev/ebc buffer is our shadow copy): apps
+ * the panel already shows (shadow): apps
  * repaint far more than they change (Xournal++ re-renders its whole canvas after
  * every stroke), and unchanged repaints must not flash.
  * DU on a large area left pixels half-transitioned (grey targets / old content)
@@ -50,14 +36,10 @@
  * only there (the old "full screen every 25 cleanups" flashed the
  * panel and other windows every ~20-80 s while scrolling)
  *
- * - windows: a top-level window that maps (not popups/menus), unmaps, moves or
- * resizes (a popup closing, a workspace switch, tiling) reports its old/new area to the policy
- * (pol_window): what repaints there next gets one local flash at the idle
- * cleanup — the partial GC16 / DU that showed it leaves the ghost of the
- * content it replaced. Tracked via SubstructureNotify on the root: the direct
- * children are xfwm4's frames and the override-redirect popups/menus.
- * A popup/menu that maps (override-redirect) is painted fast instead:
- * dithered DU/A2 at once, the GC16 of its real greys queued behind it.
+ * - windows: glassine-swayd and the shell report windows and popups (the FIFO's
+ * hint lines, see is_hint): what repaints where one appeared, went or moved
+ * gets one local flash at the idle cleanup. A popup that maps is painted fast
+ * instead: dithered DU/A2 at once, the GC16 of its real greys queued behind it.
  *
  * FIFO commands (also env GLASSINE_EPDD="..." at start):
  * full full-screen GC16 now
@@ -110,8 +92,8 @@
  * only the bytes read (DMA_BUF_IOCTL_SYNC_PARTIAL, GlassineOS
  * linux 9fbb3532981d; a kernel without it: the whole buffer,
  * as off). Default on; also GLASSINE_INGEST_PARTIAL; live
- * run_ms=N motion runs, pace=fixed or /dev/ebc: at most one update per N ms
- * (default 100; stock: every SEND_UPDATE costs ~47 ms kernel CPU)
+ * run_ms=N motion runs, pace=fixed: at most one update per N ms
+ * (default 100)
  * run_fold=N motion runs: DU updates per burst (default 1)
  * run_end=partial|flash end of a run: partial GC16 (~0.5 s, no flash) unless its area
  * is ghosted (then a local flash, ~1 s) / always the local flash
@@ -162,7 +144,7 @@
  * 1, 2, 4, ... N within the surplus after the cell's drive. Live
  * quiet_ms=N no input for quiet_after ms: at most one update per N ms (default
  * 2000, 0 = off) — clocks, htop, progress bars collect instead of
- * costing ~47 ms kernel CPU per repaint; any touch/pen/key lifts it
+ * repainting all the time; any touch/pen/key lifts it
  * quiet_after=N ms without input before quiet_ms applies (default 5000)
  * jit=on|off engine: each drive frame rendered just before its flip
  * (default on) / as soon as the last one flipped
@@ -198,16 +180,9 @@
  * >= F of the screen count as motion like a finger, so their run
  * waits for the app's frame gap (default 0.03, 0 = off; see BUSY_N
  * in epd-policy.h). Per app: eink.conf busy=on|off
- * src=x|fb read pixels with XGetImage (default) or from /dev/fb0 (no cheaper:
- * uncached, see snap)
- * srccheck log whether fb0 and XGetImage agree on every pixel
  * shot save the panel buffer and a fresh full-screen read as
  * panel-order PGMs in /run/glassine-epdd-prof (glassine-shot-panel.pgm,
- * glassine-shot-src.pgm; dcmap and srccheck write theirs there too)
- * alpha_cut=F GPU compositing: ARGB pixels with alpha below F are left out
- * (soft shadows, rounded-corner fringes), the rest is opaque (0.5)
- * flash_full=F flashes of at least this screen fraction use the driver's
- * full-panel flash (faster), smaller ones flash locally (0.6)
+ * glassine-shot-src.pgm; dcmap writes its own there too)
  * burst=du old behaviour: every burst DU (+ idle cleanup); burst=auto: sized
  * clean=partial|full idle cleanup of DU areas as GC16 partial / full-mode (flash)
  * deadband=T sway's GPU keeps a pixel's last accepted grey while
@@ -230,17 +205,14 @@
  * (default, saturated colours keep their
  * lightness, pure green no longer level 6) or the old luma.
  * Sway's own grey output (R8) follows @grey at sway's start
- * (its HELLO says which); X stays luma (EOL)
+ * (its HELLO says which)
  * ink=off|apps direct pen preview (below): never / in the ink areas: under sway
  * the visible part (nothing above it) of each window whose app has
- * ink=on (eink.conf), from sway's "ink" lines; under X the active
- * window's app
+ * ink=on (eink.conf), from sway's "ink" lines
  * bench=start hand the panel to glassine-epd-bench for one synthetic test (it
  * execs back; see glassine-epd-bench.c: start it with glassine-epd-bench start)
  * epdlab=start hand the panel to glassine-epdlab for one blind synthetic test (it
  * execs back; start it with glassine-epdlab start SUITE, see docs/epdlab.md)
- * park=on|off after a finger lifts, move the pointer onto an invisible
- * corner window (default off; see pointer parking below)
  * pointer=on|off sway: the mouse pointer on the panel (default on; see "the
  * mouse pointer" below) / never (one erase if it shows)
  * reexec exec /usr/sbin/glassine-epdd-desktop again (same PID: updates without
@@ -433,7 +405,7 @@
  * window or app change: the flash of the window being repainted
  * and the big-change GC16 (a rect > du_max, or a quality app).
  * dc_pay_run (default 4) stays the cap of every other partial
- * GC16 (idle DU cleanup, ghost clear, drag end, ink debt, wake);
+ * GC16 (idle DU cleanup, ghost clear, ink debt, wake);
  * dc_pay_flash=4 = the frames of a build without it. Live
  * dc_wide=0|1 stagger_ctl 4: the DC record 16 bits (saturating at +-32767)
  * instead of 8 (+-127). Default 0; next run
@@ -463,8 +435,8 @@
  * (default; transposed + shifted by 32, independent of the
  * stagger's groups), the old 8 x 8 Bayer, or dizzy (error
  * diffusion in a random order, epd-dizzy.h, CPU only: its
- * commits are uploaded, not mirrored on the GPU; C_Q4 and the
- * stock kernel's ebuf take blue noise). The stagger dithers
+ * commits are uploaded, not mirrored on the GPU; C_Q4 takes blue
+ * noise). The stagger dithers
  * nothing. An app's own: dither= in its eink.conf
  * line. Live, from the next commit
  * dizzy_reuse=on|off dizzy: a scroll's dots move with the content (a tile
@@ -530,13 +502,8 @@
  * pause / resume stop touching the panel (e.g. while glassine-greytest owns it);
  * resume repaints everything with a full GC16
  * mark log the time (ms, the verbose log's clock): t0 for latency tests
- * impostor X Y W H FILE show these pixels now, before X has them (see impostor)
- * drag start|move|end ... a tile handle dragged: glassine-epdd-desktop paints it (see drag_cmd)
- * The driver queues and re-runs colliding updates itself (upd_collision_list
- * in its debug log), so updates are fire-and-forget.
- * Only ioctl 0x700c is used; unknown /dev/ebc ioctls panic this kernel.
  *
- * usage: DISPLAY=:0 glassine-epdd-desktop [-v]
+ * usage: glassine-epdd-desktop [-v|-vv]
  */
 #define _GNU_SOURCE             /* CPU affinity (dizzy's slow-core workers) */
 #include <dirent.h>
@@ -652,13 +619,13 @@ static void ink_rebuild(void);
 static int ink_mode = 1;            /* 0 off, 1 the ink areas (sway: the ink=on apps' visible windows) */
 static int ptr_mode = 1;            /* pointer=on|off (sway: the mouse pointer, see ptr_cb) */
 static policy pol;
-static uint8_t lut[256];            /* luma's gamma LUT (X, the compositor, luma R8 frames) */
+static uint8_t lut[256];            /* luma's gamma LUT (the compositor, luma R8 frames) */
 static uint8_t lut_lum[256];        /* luminance's (epd_grey_lum_lut) */
 static int grey_lum = 1;            /* grey=: sway's XRGB frames by luminance */
 static uint8_t shadow[PW * PH];     /* what the panel shows (grey), panel coords */
 /* shadow and every update sent: the main loop and the pen thread
  * both write them. Held only while pixels are copied/drawn and updates
- * submitted — never across an X round trip (a snapshot takes ~100 ms). */
+ * submitted. */
 static pthread_mutex_t buf_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void ingest_lut(void);
@@ -1069,7 +1036,7 @@ static int64_t now_ms(void)
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
-/* portrait (X) rect -> panel rect. Portrait pixel (px,py) lands at panel
+/* portrait rect -> panel rect. Portrait pixel (px,py) lands at panel
  * (x = PW-1-py, y = px) — the mapping glassine-epd-show uses for "ccw". */
 #define TILE 32
 #define TW ((PH + TILE - 1) / TILE)
@@ -1077,7 +1044,7 @@ static int64_t now_ms(void)
 static box tilebox[TW * TH];
 
 /* where an update's time goes before the engine (the "stats" command): the
- * read (compositor or X), scan + commit into the shadow, the hand-off */
+ * read, scan + commit into the shadow, the hand-off */
 static struct { unsigned long n, sub; double snap, snap_max, commit, submit; } tm;
 
 static double tsec(void)
@@ -1222,7 +1189,7 @@ static void send_u(box b, int wf, int mode)
 /* Input boost: a touch, pen or key raises every cpufreq policy's minimum to its
  * top frequency until boost_ms after the last input. schedutil starts from the
  * idle clock (300 MHz) and ramps over tens of ms (rate_limit 20 ms per step),
- * while the first frames after input matter most: the app's repaint, X, the
+ * while the first frames after input matter most: the app's repaint, the
  * compositor's read, the engine. Nothing else sets scaling_min_freq on the Note Air 1
  * so "off" writes cpuinfo_min_freq back; also done at start and exit,
  * so a crash while boosted is undone by the supervisor's restart. */
@@ -1278,7 +1245,7 @@ static int boost_tick(void)
     return -1;
 }
 
-/* any pen/touch/X input: the policy's clock, the CPU boost, and (engine) keep
+/* any pen/touch input: the policy's clock, the CPU boost, and (engine) keep
  * the link and rails up so the update it causes starts without the ~75 ms
  * wake-up */
 static void on_input(void)
@@ -1303,8 +1270,8 @@ static void set_cut(int n)
  * is not driven, yet the controller records it as reached — and the later GC16
  * partial cleanup then skips it (grey text changes that never showed up, window
  * remains after a switch, menus painted half-way; ).
- * So `shadow` == ebuf == the controller's belief, always, and a pixel enters the
- * ebuf only right before an update that can actually take it there:
+ * So `shadow` == the controller's belief, always, and a pixel enters it
+ * only right before an update that can actually take it there:
  * C_ALL: everything (GC16 follows); C_BW: only black/white targets (DU follows),
  * greys keep their old value and stay "changed" until the idle GC16 cleanup. */
 /* C_DITHER: greys become black/white by an ordered threshold in panel
@@ -1316,7 +1283,7 @@ static int bw_level(uint8_t g) { return (g >> 4) == 0 || (g >> 4) == 15; }
 /* ---- where the pixels come from ---------------------------------------------
  * A frame = one portrait rect's pixels as panel-order grey levels (gamma
  * applied): row by = portrait px, column bx = PW-1-py, so every pass over it
- * (compare, commit into shadow + ebuf) runs sequentially in panel memory. */
+ * (compare, commit into shadow) runs sequentially in panel memory. */
 /* g: row r (portrait column b.x0 + r) at g + r * s; s = w for a frame of its
  * own, PW for one that is a view of wlsrc (sway: snap_wl, no copy) */
 typedef struct { box b; int bx0, w, h; uint8_t *g; int s; } frame;
@@ -1363,13 +1330,12 @@ static void fbuf_put(uint8_t *p)
 }
 
 /* portrait rect b -> frame (NULL g on failure; give g back with fbuf_put) */
-/* GLASSINE_EPDD_SRC=wl (: the frames come
- * from sway's glassine-epd output backend (epd-wl.c), not from X. Each frame's
+/* The frame source: the frames come
+ * from sway's glassine-epd output backend (epd-wl.c). Each frame's
  * damaged pixels are turned into grey at once, into wlsrc (panel layout, like
  * shadow), and the frame is answered (DONE) once its damage has been read:
  * sway draws the next one only then, so apps draw at the panel's pace. Reads
- * (snap) copy from wlsrc. No X: no window events, profiles by window, drags,
- * impostors, parking — dpy is NULL. */
+ * (snap) copy from wlsrc. */
 static epd_wl *wl;
 static boxlist wl_dmg;              /* what the last frames changed (portrait), for the main loop */
 /* the convert (XRGB -> grey, rotated into wlsrc); "stats" prints and resets */
@@ -1818,8 +1784,7 @@ static inline void chg_pair(const uint8_t *sh, const uint8_t *g, int a, int b, i
  * their neighbours — NOT one bounding box: Xournal++ repaints stroke and
  * scrollbar in one damage rectangle, whose changed-pixel bbox spans from the
  * stroke to the screen edge. `all`: every pixel counts. Compared against `shadow`
- * in ordinary RAM, never by reading ebuf back: the /dev/ebc mapping is uncached
- * (a full-screen read-compare took ~800 ms). Row by row (a stream: the
+ * in ordinary RAM. Row by row (a stream: the
  * A53's prefetcher; tile by tile, 32 strided rows per tile, was 5.2 vs 3.4 ms
  * per full window on the device), per tile only its first/last
  * changed pixel, straight from shadow + frame (~3.7 -> ~0.6 ms per
@@ -1893,7 +1858,7 @@ static uint8_t dith_row[64][PW];
  * burst's commits), else dither_pattern; the burst a motion run or not */
 static int cm_pat = -1, cm_motion;
 static int cur_pattern(void) { return cm_pat >= 0 ? cm_pat : dither_pattern; }
-/* the ordered table: dizzy's ordered stand-in (C_Q4, ebuf, the GPU) blue noise */
+/* the ordered table: dizzy's ordered stand-in (C_Q4, the GPU) blue noise */
 static int ord_pattern(void) { return cur_pattern() == EPD_DITHER_DIZZY ? EPD_DITHER_BLUE : cur_pattern(); }
 static void dither_table(void)
 {
@@ -2625,13 +2590,13 @@ static inkbh *bh_get(const char *id)
 /* ---- direct pen ink --------------------------------------------------------
  * Draw the stroke into the panel buffer straight from the
  * pen's evdev events and DU it at once, instead of waiting for the app to render
- * it and X to report the damage. The app's real rendering replaces the preview
- * (GC16 of the inked area once drawing pauses). Only for windows whose WM_CLASS
+ * it and sway to report the damage. The app's real rendering replaces the preview
+ * (GC16 of the inked area once drawing pauses). Only for windows whose app's
  * profile has ink=on: the daemon cannot tell drawing from tapping a menu, and does
  * not know the app's brush (preview = black, width from pressure). No preview
  * for the eraser tool or with a side button held.
- * Pen devices: every evdev whose name starts with "Glassine Pen" (glassine-penfix's, stock
- * kernel), or the adapter's digitizer (epd.conf pen=; on the Note Air the mainline
+ * Pen devices: every evdev whose name starts with "Glassine Pen" (glassine-penfix's),
+ * or the adapter's digitizer (epd.conf pen=; on the Note Air the mainline
  * i2c-hid Wacom node), only its node with pressure. */
 #define MAXPEN 4
 static struct pen {
@@ -2655,8 +2620,8 @@ static struct pen {
  * step 1) */
 #define INK_START_PX 6
 #define INK_START_SDK 1
-/* handwriting lifts the tip between strokes: X's repaints (a ~100 ms snapshot
- * that blocks this loop, then updates over the fresh ink) wait while the pen
+/* handwriting lifts the tip between strokes: the app's repaints (updates over the
+ * fresh ink) wait while the pen
  * that just inked still hovers, up to this long after its last ink */
 #define INK_HOVER_MS 1500
 static int npens;
@@ -2675,7 +2640,7 @@ static void pen_scan(void)
         int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) continue;
         ioctl(fd, EVIOCGNAME(sizeof name), name);
-        /* stock: glassine-penfix's "Glassine Pen"; mainline: the adapter's digitizer
+        /* "Glassine Pen" nodes, else the adapter's digitizer
          * (pen=), only its node with pressure */
         unsigned long absb[(ABS_MAX + 1 + 8 * sizeof(long) - 1) / (8 * sizeof(long))] = { 0 };
         ioctl(fd, EVIOCGBIT(EV_ABS, sizeof absb), absb);
@@ -2689,7 +2654,7 @@ static void pen_scan(void)
         p->sx = -1;
         /* pen=... invert: the node reports the panel's axes turned 180 degrees
          * (the Note Air's mainline Wacom node: top-left tap = raw X~560/Y~15170;
-         * X matrix 0 -1 1 1 0 0) */
+         * calibration matrix 0 -1 1 1 0 0) */
         p->flip = ad_pen && inv;
         ioctl(fd, EVIOCGABS(ABS_X), &a); p->minx = a.minimum; p->maxx = a.maximum;
         ioctl(fd, EVIOCGABS(ABS_Y), &a); p->miny = a.minimum; p->maxy = a.maximum;
@@ -2959,7 +2924,7 @@ static void class_publish(const char *cls)
 /* is the active window an ink app? (the "active" hint) */
 static int ink_window;
 /* Wayland source: the windows glassine-swayd reports (apps/app/active FIFO lines,
- * portrait px, bottom to top) stand in for the X tree */
+ * portrait px, bottom to top) */
 static box wl_area;                     /* the workspace area: above it, the bar */
 static char wl_active[128];
 
@@ -3226,7 +3191,7 @@ static const profile *wl_profile_at(box r, box *win)
             *win = wlapp[i].b;
             return profile_for(wlapp[i].cls);
         }
-    /* the bar (glassine-shell-wl): its own window, as on X */
+    /* the bar (glassine-shell-wl): its own window */
     if (!box_empty(wl_area) && y < wl_area.y0) { *win = (box){ 0, 0, PH, wl_area.y0 }; return &shellprof; }
     return &defprof;
 }
@@ -3360,9 +3325,8 @@ static int touch_read(void)
     }
     return any;
 }
-/* keyboards and mice under sway : under X every XInput event is
- * input (on_input); under sway epdd saw only the touchscreen, the pen and the
- * pointer's moves. A touchpad's two-finger scroll (wheel events, the cursor
+/* keyboards and mice under sway: without these epdd saw only the touchscreen,
+ * the pen and the pointer's moves. A touchpad's two-finger scroll (wheel events, the cursor
  * still) and typing fell to quiet pacing (one read per quiet_ms, 5 s after the
  * last input) and their runs ended at idle_ms: a jerky scroll that "struggled
  * into motion" (ProtoArc XK01). Read-only, no grab, sway still gets
@@ -3499,7 +3463,7 @@ static int measure_shift(const frame *fr, int nfr, const boxlist *ch, int *shift
     return 1;
 }
 
-/* Pen preview drawing (epd-brush.c, brushes v3): dabs into shadow AND ebuf
+/* Pen preview drawing (epd-brush.c, brushes v3): dabs into shadow
  * (the controller now believes them there; the app's rendering is compared
  * to that), dithered by the engine's ordered table (C_DITHER: blue noise,
  * bayer; dizzy's ordered stand-in is blue) so every pixel is black or white
@@ -3614,8 +3578,8 @@ static box pen_read(struct pen *p, int *lost, int *dropped)
                 else if (e->code == BTN_STYLUS || e->code == BTN_STYLUS2)
                     p->btn = e->value ? p->btn | (1 << (e->code - BTN_STYLUS)) : p->btn & ~(1 << (e->code - BTN_STYLUS));
             } else if (e->type == EV_SYN && e->code == SYN_REPORT) {
-                /* pen (x,y) normalized -> panel buffer: same as the X calibration
-                 * matrix (portrait px = y, py = 1 - x) composed with ebuf's rotation */
+                /* pen (x,y) normalized -> panel buffer: same as the calibration
+                 * matrix (portrait px = y, py = 1 - x) composed with the panel's rotation */
                 float fx = (float)(p->x - p->minx) * (PW - 1) / (p->maxx - p->minx ? p->maxx - p->minx : 1);
                 float fy = (float)(p->y - p->miny) * (PH - 1) / (p->maxy - p->miny ? p->maxy - p->miny : 1);
                 if (p->flip) { fx = PW - 1 - fx; fy = PH - 1 - fy; }
@@ -3675,8 +3639,8 @@ static box halo_flush(void)
 }
 
 /* ---- pen thread ---------------------------------------------------------------
- * Pen events are read, drawn and submitted here, never behind the main loop (an
- * X snapshot, a burst's commit, profile lookups). The main loop learns what was
+ * Pen events are read, drawn and submitted here, never behind the main loop (a
+ * snapshot, a burst's commit, profile lookups). The main loop learns what was
  * inked afterwards (ink_new + a byte on pen_pipe) for the policy's cleanup. */
 static volatile int pen_ok = 1;            /* main: the policy is awake */
 static volatile int pen_inking;            /* drawing, or the hover hold (INK_HOVER_MS) */
@@ -3859,7 +3823,7 @@ static void pill_load(int W, int H)
     fclose(f);
 }
 
-/* over the page in shadow (and ebuf), like sleep_banner */
+/* over the page in shadow, like sleep_banner */
 static void pill_draw(void)
 {
     box b = pill_box;
@@ -4278,12 +4242,11 @@ static int settle_timeout(int64_t now)
     return dt < 0 ? 0 : (int)dt;
 }
 
-/* the FIFO's window hints, Wayland source only : what top_event
- * learns from X's Map/Unmap/Configure, sent by glassine-swayd (sway IPC window
+/* the FIFO's window hints, sent by glassine-swayd (sway IPC window
  * events) and glassine-shell-wl (its popups). Portrait px, one per line:
  * win X Y W H a window appeared / went / moved: its area (pol_window)
  * moment WHAT        the person started, closed or switched something: a full refresh of the new screen (epd-refresh.h)
- * win new X Y W H a new app window: that, and reads settle as on MapNotify
+ * win new X Y W H a new app window: that, and reads wait for it to settle
  * popup X Y W H a popup mapped (pol_popup: a fast first paint)
  * popup gone X Y W H a popup unmapped (pol_popup_gone)
  * shell ID X Y W H a shell surface (bar, popup) mapped or moved: calm there
@@ -4508,8 +4471,8 @@ int main(int argc, char **argv)
         if (getenv("GLASSINE_EPDD_REEXEC") && !epd_stream_load_levels(eng, ENG_LEVELS))
             fprintf(stderr, "glassine-epdd-desktop: engine: panel levels restored\n");
         fprintf(stderr, "glassine-epdd-desktop: userspace engine over DRM\n");
-        /* quiet_ms saved the stock driver's ~47 ms kernel CPU per update; an
-         * engine submit costs microseconds (GLASSINE_EPDD / the FIFO can set it) */
+        /* no quiet pacing: an engine submit costs microseconds (GLASSINE_EPDD /
+         * the FIFO can set it) */
         if (!getenv("GLASSINE_EPDD") || !strstr(getenv("GLASSINE_EPDD"), "quiet_ms=")) apply_cmd("quiet_ms=0");
         /* scrolls: fixed A2/2 with payback (user, the default);
          * eink.conf's "@" lines (glassine-settings) and GLASSINE_EPDD override it */
@@ -4539,7 +4502,7 @@ int main(int argc, char **argv)
     }
     int ctl = open(CTL, O_RDWR | O_NONBLOCK | O_CLOEXEC);
 
-    /* same init sequence as glassine-epd-show */
+    /* one fbdev blank cycle at the start, where there is a /dev/fb0 */
     if (fb >= 0 && !getenv("GLASSINE_EPDD_REEXEC")) {    /* not on reexec: the unblank also resets the touch controller */
         ioctl(fb, FBIOBLANK, FB_BLANK_POWERDOWN);
         ioctl(fb, FBIOBLANK, FB_BLANK_UNBLANK);
