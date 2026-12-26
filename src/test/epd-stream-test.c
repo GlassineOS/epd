@@ -73,7 +73,6 @@ static uint8_t grey[EPD_W * EPD_H];
 #define TH ((PW + TILE - 1) / TILE)
 static box tilebox[TW * TH];
 static uint8_t *shadow;
-static uint32_t *ebuf;
 static int bw_level(uint8_t g) { return (g >> 4) == 0 || (g >> 4) == 15; }
 static int dither_pattern = EPD_DITHER_BLUE;
 typedef struct { box b; int bx0, w, h; uint8_t *g; int s; } frame;
@@ -92,7 +91,6 @@ static int epd_ingest_dizzy(void *g, const uint8_t *gr, int gs, int x0, int y0, 
     return -1;
 }
 static double tsec(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
-static long commit_ebuf(const frame *f, int all, int how) { (void)f; (void)all; (void)how; return 0; }   /* (no ebuf here) */
 #include LIVE
 #endif
 

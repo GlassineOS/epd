@@ -592,23 +592,20 @@ extern int epd_gpu_stag_tskip;         /* epd-gpu.c: stagger_tskip= */
 extern int epd_gpu_stag_lead;          /* epd-gpu.c: stagger_lead= */
 #endif
 
-#define EBC_SEND_UPDATE 0x700c
 #define PW 1872                 /* panel (landscape) */
 #define PH 1404
 #define CTL "/run/glassine-epdd-desktop.ctl"
 
-struct onyx_epdc_update {
-    int32_t y, x, width, height;
-    int32_t waveform_mode, update_mode, marker, dither;
-    uint32_t flags;
-    int32_t reserved;
+/* one update for the panel, in its (landscape) coordinates */
+struct panel_update {
+    int x, y, width, height;
+    int waveform_mode;          /* WF_* */
+    int update_mode;            /* 0 partial, 1 full, 2 a flash of the pixels that need one */
 };
 
-static int ebc = -1, verbose;
-/* mainline backend: no /dev/ebc and no ebuf (NULL): the engine reads its
- * pixels straight from `shadow` (which is what an update shows, see commit)
- * and copies them at submit, like SEND_UPDATE does (was an XRGB
- * ebuf in RAM, copied to a grey buffer per update) */
+static int verbose;
+/* the engine reads its pixels straight from `shadow` (which is what an update
+ * shows, see commit) and copies them at submit */
 static epd_stream *eng;
 static epd_rect mixtick_r;              /* (mixtick=: w 0 off) */
 static int64_t mixtick_at;
@@ -655,14 +652,11 @@ static void ink_rebuild(void);
 static int ink_mode = 1;            /* 0 off, 1 the ink areas (sway: the ink=on apps' visible windows) */
 static int ptr_mode = 1;            /* pointer=on|off (sway: the mouse pointer, see ptr_cb) */
 static policy pol;
-static double flash_full = 0.6;     /* see send */
 static uint8_t lut[256];            /* luma's gamma LUT (X, the compositor, luma R8 frames) */
 static uint8_t lut_lum[256];        /* luminance's (epd_grey_lum_lut) */
 static int grey_lum = 1;            /* grey=: sway's XRGB frames by luminance */
-static uint32_t *ebuf;              /* /dev/ebc's buffer; NULL on mainline (engine) */
 static uint8_t shadow[PW * PH];     /* what the panel shows (grey), panel coords */
-static int marker;
-/* ebuf, shadow and every update sent: the main loop and the pen thread
+/* shadow and every update sent: the main loop and the pen thread
  * both write them. Held only while pixels are copied/drawn and updates
  * submitted — never across an X round trip (a snapshot takes ~100 ms). */
 static pthread_mutex_t buf_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -905,7 +899,8 @@ static void removed_knobs(const char *cmd)
 {
     static const char *const gone[] = { "gpe=", "gtarget=", "ingest=gpu", "ingest=check", "drive_state=tex", "stagger_state=", "target_pool=",
                                         "coexist=", "stagger_entry=", "stagger_linger=", "popup=",
-                                        /* (the X11 path) */ "src=", "srccheck", "alpha_cut=", "park=", "bench=fb", "bench=x" };
+                                        /* (the X11 path) */ "src=", "srccheck", "alpha_cut=", "park=", "bench=fb", "bench=x",
+                                        /* (the old kernel's /dev/ebc) */ "flash_full=" };
     for (size_t i = 0; i < sizeof gone / sizeof *gone; i++)
         for (const char *v = cmd; (v = strstr(v, gone[i])); v++)
             if (v == cmd || !(isalnum((unsigned char)v[-1]) || v[-1] == '_'))
@@ -932,7 +927,6 @@ static void apply_cmd(const char *cmd)
     band_push();                    /* (T, or idle_ms: the quiet gap follows it) */
     if (strstr(cmd, "grey=luminance")) { grey_lum = 1; ingest_lut(); }
     if (strstr(cmd, "grey=luma")) { grey_lum = 0; ingest_lut(); }
-    if ((v = strstr(cmd, "flash_full="))) flash_full = atof(v + 11);
     if (ps_apply(&user_pen, cmd)) ink_rebuild();    /* pen=, pen_width=...: the default ink (epd-penstyle.h) */
     if (strstr(cmd, "ink=off")) ink_mode = 0;
     if (strstr(cmd, "ink=apps")) ink_mode = 1;
@@ -1144,7 +1138,7 @@ static epd_ingest *ing;
 static pthread_t main_th;
 static int ing_main(void) { return pthread_equal(pthread_self(), main_th); }
 
-static void eng_update(const struct onyx_epdc_update *u)
+static void eng_update(const struct panel_update *u)
 {
     double t0 = tsec();
     if (now_ms() - eng_temp_ms > 60000) {           /* waveforms change per ~3 C */
@@ -1177,53 +1171,31 @@ static void eng_update(const struct onyx_epdc_update *u)
     }
 }
 
-static void ebc_update(const struct onyx_epdc_update *u0, const char *what)
+static void panel_submit(const struct panel_update *u, const char *what)
 {
-    struct onyx_epdc_update u = *u0;
-    u.marker = ++marker;
-    if (eng) {
-        eng_update(&u);
-        /* a2 = the cut (0: uncut); busy = how long the area is taken from now
-         * on (the engine's epd_stream_free_ms, payback runs excluded) */
-        /* hand-off = lock (the wait for the inbox or the stream thread) +
-         * engine (epd_submit, on the drive thread): */
-        if (verbose) {
-            double lk, tg;
-            epd_stream_last_submit(eng, &lk, &tg);
-            fprintf(stderr, "update %s %s panel x=%d y=%d w=%d h=%d t=%lld a2 %d busy %d ms, hand-off lock %.1f engine %.1f ms\n", u.waveform_mode == WF_DU ? "DU  " : "GC16",
-                    what, u.x, u.y, u.width, u.height, (long long)(now_ms() % 1000000), send_a2len,
-                    epd_stream_free_ms(eng, (epd_rect){ u.x, u.y, u.width, u.height }), lk, tg);
-        }
-        return;
+    if (!eng) return;                   /* (closed for a reexec that then failed) */
+    eng_update(u);
+    /* a2 = the cut (0: uncut); busy = how long the area is taken from now
+     * on (the engine's epd_stream_free_ms, payback runs excluded) */
+    /* hand-off = lock (the wait for the inbox or the stream thread) +
+     * engine (epd_submit, on the drive thread): */
+    if (verbose) {
+        double lk, tg;
+        epd_stream_last_submit(eng, &lk, &tg);
+        fprintf(stderr, "update %s %s panel x=%d y=%d w=%d h=%d t=%lld a2 %d busy %d ms, hand-off lock %.1f engine %.1f ms\n", u->waveform_mode == WF_DU ? "DU  " : "GC16",
+                what, u->x, u->y, u->width, u->height, (long long)(now_ms() % 1000000), send_a2len,
+                epd_stream_free_ms(eng, (epd_rect){ u->x, u->y, u->width, u->height }), lk, tg);
     }
-    if (ioctl(ebc, EBC_SEND_UPDATE, &u) < 0)
-        perror("glassine-epdd-desktop: SEND_UPDATE");
-    else if (verbose)
-        fprintf(stderr, "update %s %s panel x=%d y=%d w=%d h=%d t=%lld\n", u.waveform_mode == WF_DU ? "DU  " : "GC16",
-                what, u.x, u.y, u.width, u.height, (long long)(now_ms() % 1000000));
 }
 
-/* M_AREA — a flash of just this area. The driver widens EVERY update_mode=1
- * update to the whole panel (its region log: a 400x400 flash request ->
- * l=0 t=0 w=1872 h=1404): that was the "whole screen flashes while scrolling
- * Firefox". So an area flash is two partial GC16s of the area: the inverted
- * content, then the content. Every level n -> 15-n differs, so both drive every
- * pixel of the area (what clears ghosting) and nothing outside it. The driver
- * copies the buffer at SEND_UPDATE (glassine-flashtest inv/same), so it is restored
- * right away; the second update queues behind the first (collision list).
- * Cost (driver frame log): a GC16 is 38 frames at 11.3 ms whatever the
- * size, partial or full (~0.5 s); every SEND_UPDATE also burns ~47 ms of kernel
- * CPU even for a 16x16 no-op (measured). Full flash ~660 ms; local flash =
- * two in sequence, ~1 s. So an area >= flash_full of the screen (full-screen
- * page turns) takes the real full-panel flash: it would cover nearly everything
- * anyway, and is faster. */
+/* M_AREA: a flash of just this area (update_mode 2: the engine flashes only
+ * what needs it there, so it costs nothing extra and nothing outside it) */
 static void send_u(box b, int wf, int mode);
 /* n: an A2 cut (WF_DU on the engine, motion=adaptive) */
 static void send(box b, int wf, int mode, int n)
 {
-    send_a2len = eng && wf != WF_GC16 ? n : 0;
+    send_a2len = wf != WF_GC16 ? n : 0;
     send_gcf = wf == WF_GC16 ? n : 0;
-    if (!eng && wf == WF_DU4) wf = WF_DU;       /* (adaptive is engine only) */
     send_u(b, wf, mode);
     send_a2len = send_gcf = 0;
 }
@@ -1236,43 +1208,15 @@ static void ink_send(box b)
 }
 static void send_u(box b, int wf, int mode)
 {
-    struct onyx_epdc_update u = {0};
+    struct panel_update u = {0};
     if (mode == M_SCREEN) {
         u.x = 0; u.y = 0; u.width = PW; u.height = PH;
     } else {
         u.x = PW - b.y1; u.y = b.x0; u.width = b.y1 - b.y0; u.height = b.x1 - b.x0;
     }
     u.waveform_mode = wf;
-    u.update_mode = mode == M_SCREEN ? 1 : 0;
-    u.dither = 0x1000;
-    u.flags = 0x20000;
-    /* (the engine: no widening — flashing just the area costs nothing extra there,
-     * and the widening flashed the static bar at every scroll end: -2 DC frames
-     * on its black each time) */
-    if (!eng && mode == M_AREA && (double)u.width * u.height >= flash_full * PW * PH) {
-        u.x = 0; u.y = 0; u.width = PW; u.height = PH;
-        u.update_mode = 1;
-        ebc_update(&u, "FULL ");
-        return;
-    }
-    if (mode != M_AREA) { ebc_update(&u, mode == M_SCREEN ? "FULL " : "part "); return; }
-    if (eng) {          /* the engine flashes just the area, and there only what needs it */
-        u.update_mode = 2;
-        ebc_update(&u, "flash");
-        return;
-    }
-    for (int y = u.y; y < u.y + u.height; y++)
-        for (int x = u.x; x < u.x + u.width; x++) {
-            uint8_t g = 255 - shadow[(size_t)y * PW + x];
-            ebuf[(size_t)y * PW + x] = 0xFF000000u | g << 16 | g << 8 | g;
-        }
-    ebc_update(&u, "flash");
-    for (int y = u.y; y < u.y + u.height; y++)
-        for (int x = u.x; x < u.x + u.width; x++) {
-            uint8_t g = shadow[(size_t)y * PW + x];
-            ebuf[(size_t)y * PW + x] = 0xFF000000u | g << 16 | g << 8 | g;
-        }
-    ebc_update(&u, "flash");
+    u.update_mode = mode == M_SCREEN ? 1 : mode == M_AREA ? 2 : 0;
+    panel_submit(&u, mode == M_SCREEN ? "FULL " : mode == M_AREA ? "flash" : "part ");
 }
 
 /* Input boost: a touch, pen or key raises every cpufreq policy's minimum to its
@@ -1289,7 +1233,7 @@ static unsigned long boosts;
 
 static void boost_set(int on)
 {
-    if (!eng) return;                   /* the stock kernel: its own cpufreq setup */
+    if (!eng) return;
     for (int i = 0; i < 8; i++) {
         char p[96], v[32] = "";
         snprintf(p, sizeof p, "/sys/devices/system/cpu/cpufreq/policy%d/cpuinfo_%s_freq", i, on ? "max" : "min");
@@ -1344,22 +1288,12 @@ static void on_input(void)
     if (eng && eng_keepalive_ms > 0) epd_stream_keepalive(eng, eng_keepalive_ms);
 }
 
-/* the driver's DU frame cut (the policy only asks with no DU in flight) */
+/* the engine's DU frame cut (the policy only asks with no DU in flight) */
 static void set_cut(int n)
 {
-    if (eng) {
-        epd_stream_set_cut(eng, n);
-        if (verbose) fprintf(stderr, "cut %d\n", n);
-        return;
-    }
-    int fd = open("/sys/devices/sepdc/cut_frame_num", O_WRONLY);
-    if (fd < 0) { pol.cut_cur = -1; return; }
-    char b[8];
-    int k = snprintf(b, sizeof b, "%d\n", n);
-    if (write(fd, b, k) == k) {
-        if (verbose) fprintf(stderr, "cut_frame_num %d\n", n);
-    } else pol.cut_cur = -1;            /* not set: ask again next time */
-    close(fd);
+    if (!eng) { pol.cut_cur = -1; return; }     /* not set: ask again next time */
+    epd_stream_set_cut(eng, n);
+    if (verbose) fprintf(stderr, "cut %d\n", n);
 }
 
 
@@ -1970,38 +1904,6 @@ static void dither_table(void)
 }
 static struct { unsigned long n, serial, gpu; double ms, max, lk; unsigned long long px; } dzs;  /* (stats; lk: the part under buf_mu; gpu: dots made there) */
 
-/* write the frame into shadow + ebuf; C_BW leaves grey targets (visibly changed
- * ones) at their old value. Returns how many were left. (The stock kernel's
- * way, with ebuf; mainline: commit below, the same per pixel, vectorized.) */
-static long commit_ebuf(const frame *f, int all, int how)
-{
-    long left = 0;
-    dither_table();
-    for (int px = f->b.x0; px < f->b.x1; px++) {
-        const uint8_t *gr = f->g + (size_t)(px - f->b.x0) * f->s;
-        size_t o0 = (size_t)px * PW + f->bx0;
-        for (int i = 0; i < f->w; i++) {
-            uint8_t g = gr[i];
-            size_t o = o0 + i;
-            if (!all && shadow[o] == g) continue;
-            if (how == C_BW && ((shadow[o] ^ g) >> 4) && !bw_level(g)) { left++; continue; }
-            if (how == C_Q4 && !bw_level(g)) {     /* ordered dither to 0/85/170/255: DU4's levels */
-                int s = g * 3, q = s / 255;
-                if (s % 255 > dith[px & 63][(f->bx0 + i) & 63]) q++;
-                g = (uint8_t)(q * 85);
-                if (shadow[o] == g) continue;
-            }
-            if ((how == C_DITHER || how == C_THRESH) && !bw_level(g)) {
-                g = g > (how == C_THRESH ? 127 : dith[px & 63][(f->bx0 + i) & 63]) ? 255 : 0;
-                if (shadow[o] == g) continue;
-            }
-            shadow[o] = g;
-            if (ebuf) ebuf[o] = 0xFF000000u | g << 16 | g << 8 | g;
-        }
-    }
-    return left;
-}
-
 /* commit's rows, branch-free (byte masks: 0xff = true), so they vectorize;
  * shadow = what the pixel becomes */
 #define M8(c) ((uint8_t)-(uint8_t)(c))
@@ -2335,7 +2237,7 @@ static int dz_make(const frame *f, int k, int locked)
 /* frames fr[0..n) a C_DITHER commit will take: their dots now, unlocked */
 static void dz_prep(const frame *fr, int n, int how)
 {
-    if (ebuf || how != C_DITHER || cur_pattern() != EPD_DITHER_DIZZY) return;
+    if (how != C_DITHER || cur_pattern() != EPD_DITHER_DIZZY) return;
     for (int i = 0, k = 0; i < n && k < DZ_PREP; i++)
         if (fr[i].g && fr[i].b.x1 > fr[i].b.x0 && fr[i].w > 0) dz_make(&fr[i], k++, 0);
 }
@@ -2368,8 +2270,10 @@ static int commit_dizzy(const frame *f, int all)
     return 0;
 }
 
-/* commit (see commit_ebuf), row by row and branch-free: the
- * per-pixel loops were ~3.5 ms per full-window update on the host, ~0.3 now */
+/* commit: write the frame into shadow; C_BW leaves grey targets (visibly changed
+ * ones) at their old value and returns how many were left. Row by row and
+ * branch-free: per-pixel loops were ~3.5 ms per full-window update on the
+ * host, ~0.3 now */
 /* commit's rows [pa, pb) (dither_table and thr127 made by the caller) */
 static uint8_t thr127[PW];                     /* C_THRESH's threshold row: 127 */
 static long commit_rows(const frame *f, int all, int how, int pa, int pb)
@@ -2466,7 +2370,7 @@ static void scan_job(const frame *f, int all, boxlist *out)
     upd_run(upd_ctx, upd_scan_part, &j, n);
     scan_collect(f, out);
 }
-/* commit's plain rows in parts (the caller rules out ebuf and dizzy) */
+/* commit's plain rows in parts (the caller rules out dizzy) */
 static long commit_rows_job(const frame *f, int all, int how)
 {
     struct upd_job j;
@@ -2483,17 +2387,16 @@ static long commit_rows_job(const frame *f, int all, int how)
 
 static long commit(const frame *f, int all, int how)
 {
-    if (ebuf) return commit_ebuf(f, all, how);  /* stock kernel: the ebuf writes */
     if (how == C_DITHER && cur_pattern() == EPD_DITHER_DIZZY && commit_dizzy(f, all) == 0) return 0;
     commit_prep();
     return commit_rows(f, all, how, f->b.x0, f->b.x1);
 }
 
 /* the burst's commit in parts where commit is the plain CPU rows (no
- * ebuf, no dizzy), else commit as before */
+ * dizzy), else commit as before */
 static long commit_pool(const frame *f, int all, int how)
 {
-    if (!upd_run || ebuf || (how == C_DITHER && cur_pattern() == EPD_DITHER_DIZZY)) return commit(f, all, how);
+    if (!upd_run || (how == C_DITHER && cur_pattern() == EPD_DITHER_DIZZY)) return commit(f, all, how);
     return commit_rows_job(f, all, how);
 }
 
@@ -3628,7 +3531,7 @@ static struct { unsigned long n, halo_n; double us, max_us; } pst;
 
 static epdb_target pen_target(int halo)
 {
-    return (epdb_target){ shadow, ebuf, PW, PH, PW, halo ? halo_plane : NULL, &pen_dith[0][0], 64, 64 };
+    return (epdb_target){ shadow, NULL, PW, PH, PW, halo ? halo_plane : NULL, &pen_dith[0][0], 64, 64 };
 }
 /* panel box -> portrait: panel (bx,by) = portrait (px = by, py = PW-1-bx) */
 static box pbox(epdb_box w)
@@ -3920,7 +3823,6 @@ static box sleep_banner(int W, int H)
             size_t o = (size_t)px * PW + (PW - 1 - py);
             uint8_t g = epd_bar_ink(text, (int)strlen(text), 6, W, BAR_H, px, py - bar.y0) ? 255 : 0;
             shadow[o] = g;
-            if (ebuf) ebuf[o] = 0xFF000000u | g << 16 | g << 8 | g;
         }
     return bar;
 }
@@ -3968,7 +3870,6 @@ static void pill_draw(void)
             size_t o = (size_t)px * PW + (PW - 1 - py);
             uint8_t g = (uint8_t)(s[0] + (255 - s[1]) * shadow[o] / 255);
             shadow[o] = g;
-            if (ebuf) ebuf[o] = 0xFF000000u | g << 16 | g << 8 | g;
         }
 }
 
@@ -4571,12 +4472,8 @@ int main(int argc, char **argv)
     memset(wlsrc, lut[255], (size_t)PW * PH);  /* until the first frame: white */
     wl_base = wlsrc;
     int fb = open("/dev/fb0", O_RDWR | O_CLOEXEC);
-    ebc = open("/dev/ebc", O_RDWR | O_CLOEXEC);
-    if (ebc >= 0) {
-        ebuf = mmap(NULL, (size_t)PW * PH * 4, PROT_READ | PROT_WRITE, MAP_SHARED, ebc, 0);
-        if (ebuf == MAP_FAILED) { perror("mmap /dev/ebc"); return 1; }
-    } else if (errno == ENOENT) {
-        /* mainline: the userspace engine. hv=1: the panel driver raises the
+    {
+        /* the userspace engine. hv=1: the panel driver raises the
          * MAX17135 rails for each burst of frames (GLASSINE_EPDD_HV=0: dry run) */
         const char *hv = getenv("GLASSINE_EPDD_HV");
         char wbf[256];
@@ -4594,7 +4491,7 @@ int main(int argc, char **argv)
         }
         claim_state_conf();             /* (eink.conf's @claim_state=: before the engine opens) */
         eng = epd_stream_open(wbf, epd_adapter_celsius(&adapter, NULL), hv ? atoi(hv) : 1);
-        if (!eng) { fprintf(stderr, "glassine-epdd-desktop: no /dev/ebc and no engine\n"); return 1; }
+        if (!eng) { fprintf(stderr, "glassine-epdd-desktop: the engine did not open\n"); return 1; }
         epd_stream_set_content(eng, shadow, PW);   /* (every update's content: the committed grey) */
         pol.has_engine = 1;             /* motion=adaptive: WF_DU4, A2 cuts */
         /* the engine knobs set before it existed (GLASSINE_EPDD) */
@@ -4610,7 +4507,7 @@ int main(int argc, char **argv)
         boosts = 0;
         if (getenv("GLASSINE_EPDD_REEXEC") && !epd_stream_load_levels(eng, ENG_LEVELS))
             fprintf(stderr, "glassine-epdd-desktop: engine: panel levels restored\n");
-        fprintf(stderr, "glassine-epdd-desktop: no /dev/ebc: userspace engine over DRM\n");
+        fprintf(stderr, "glassine-epdd-desktop: userspace engine over DRM\n");
         /* quiet_ms saved the stock driver's ~47 ms kernel CPU per update; an
          * engine submit costs microseconds (GLASSINE_EPDD / the FIFO can set it) */
         if (!getenv("GLASSINE_EPDD") || !strstr(getenv("GLASSINE_EPDD"), "quiet_ms=")) apply_cmd("quiet_ms=0");
@@ -4625,7 +4522,7 @@ int main(int argc, char **argv)
         struct sigaction sa = { .sa_handler = on_quit };
         sigaction(SIGTERM, &sa, NULL);
         sigaction(SIGINT, &sa, NULL);
-    } else { perror("/dev/ebc"); return 1; }
+    }
     actions out = {0};
     pol_recut(&pol, now_ms(), &out);
     run_actions(&out);
@@ -4735,11 +4632,11 @@ int main(int argc, char **argv)
                 gv = NULL; bench = NULL;
             } else if (bench && access(bench, X_OK)) {
                 fprintf(stderr, "glassine-epdd-desktop: bench: %s: %s\n", bench, strerror(errno));
-            } else if ((strstr(cmd, "reexec") || gv || bench || (dv && !eng)) &&
+            } else if ((strstr(cmd, "reexec") || gv || bench) &&
                        (self_path(xself, sizeof xself), (xerr_ = exec_probe(xself, argv)) != 0)) {
                 fprintf(stderr, "glassine-epdd-desktop: no reexec: %s does not exec (%s): this one keeps running\n", xself, strerror(xerr_));
                 exec_diag("reexec probe (a forked child)", xself, xerr_);
-            } else if (strstr(cmd, "reexec") || gv || bench || (dv && !eng)) {
+            } else if (strstr(cmd, "reexec") || gv || bench) {
                 /* replace the binary in place: same PID, so glassine-session (which
                  * ends the desktop when epdd exits) keeps running */
                 fprintf(stderr, "glassine-epdd-desktop: reexec \"%s\" (the probe ran it)\n", xself);

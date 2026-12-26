@@ -22,7 +22,6 @@
 #define TH ((PW + TILE - 1) / TILE)
 static box tilebox[TW * TH];
 static uint8_t *shadow;
-static uint32_t *ebuf;
 static const uint8_t bayer8[8][8] = {
     { 0, 32,  8, 40,  2, 34, 10, 42 }, { 48, 16, 56, 24, 50, 18, 58, 26 },
     { 12, 44,  4, 36, 14, 46,  6, 38 }, { 60, 28, 52, 20, 62, 30, 54, 22 },
@@ -37,7 +36,7 @@ static int ref_thr(int row, int col)
                                               : epd_bn_rank[(col + 32) & 63][(row + 32) & 63] * 255 >> 12;
 }
 typedef struct { box b; int bx0, w, h; uint8_t *g; int s; } frame;   /* s: row stride (the live code) */
-/* the reference: glassine-epdd-desktop.c before (commit_ebuf = the stock kernel path, kept there) */
+/* the reference: glassine-epdd-desktop.c's per-pixel loops before */
 static void scan_ref(const frame *f, int all, boxlist *out)
 {
     box b = f->b;
@@ -64,7 +63,7 @@ static void scan_ref(const frame *f, int all, boxlist *out)
         for (int tx = tx0; tx <= tx1; tx++)
             if (!box_empty(tilebox[ty * TW + tx])) list_add(out, tilebox[ty * TW + tx]);
 }
-static long commit_ebuf(const frame *f, int all, int how)
+static long commit_ref(const frame *f, int all, int how)
 {
     long left = 0;
     for (int px = f->b.x0; px < f->b.x1; px++) {
@@ -86,7 +85,6 @@ static long commit_ebuf(const frame *f, int all, int how)
                 if (shadow[o] == g) continue;
             }
             shadow[o] = g;
-            if (ebuf) ebuf[o] = 0xFF000000u | g << 16 | g << 8 | g;
         }
     }
     return left;
@@ -156,7 +154,7 @@ int main(void)
         boxlist la = {0}, lb = {0};
         memcpy(sh2, shadow, (size_t)PW * PH);
         scan_ref(&f, all, &la);
-        long l1 = commit_ebuf(&f, all, how);
+        long l1 = commit_ref(&f, all, how);
         uint8_t *keep = shadow; shadow = sh2;
         frame fl = f;                           /* every other case: a view with stride PW (snap_wl's wlsrc) */
         if (it & 1) {
@@ -286,14 +284,14 @@ int main(void)
         double t[2][2] = {{0}};
         for (int v = 0; v < 2; v++) {
             fill(g, win, 0); frame f0 = mkframe(win, g);
-            memset(shadow, 255, (size_t)PW * PH); commit_ebuf(&f0, 1, C_ALL);
+            memset(shadow, 255, (size_t)PW * PH); commit_ref(&f0, 1, C_ALL);
             for (int k = 1; k <= 60; k++) {
                 fill(g, win, k * 36); frame f = mkframe(win, g);
                 boxlist l = {0};
                 double t0 = now();
                 if (v) scan(&f, 0, &l); else scan_ref(&f, 0, &l);
                 double t1 = now();
-                if (v) commit(&f, 0, how); else commit_ebuf(&f, 0, how);
+                if (v) commit(&f, 0, how); else commit_ref(&f, 0, how);
                 t[v][0] += t1 - t0; t[v][1] += now() - t1;
             }
         }
