@@ -74,7 +74,27 @@ if $CC -o "$V/x" "$V/x.c" $xlibs 2>/dev/null; then
         -Wl,--wrap=epd_wl_flush 2>"$V/pw" || { cat "$V/pw"; false; }
     $B/epdd-popbusy-test 2>"$V/pb" || { cat "$V/pb"; false; }
     grep '^epdd-popbusy' "$V/pb"
-else echo "epd-stream-stub, epdd-defer-test, epdd-popbusy-test: skipped (no X11 / EGL to link the daemon)"; fi
+    # a recorded session through the daemon's own main(): every call to the panel as in
+    # ref/epdd-replay.txt. A change that means to change them writes the file anew
+    # (cp $B/epdd-replay.txt ref/) and says so; the others must not differ in one line
+    W=""
+    for f in clock_gettime poll open fopen stat mkdir chown chmod unlink mkfifo glob opendir readdir closedir ioctl \
+        epd_stream_open epd_stream_set_content epd_stream_submit epd_stream_submit_ink epd_stream_submit_runend \
+        epd_stream_free_ms epd_stream_unclaimed epd_stream_set_cut epd_stream_set_temp epd_stream_park \
+        epd_stream_keepalive epd_stream_set_matched epd_stream_set_matched_rule epd_stream_set_nonblock \
+        epd_stream_set_heal epd_stream_set_heal_len epd_stream_set_model epd_stream_set_snap epd_stream_set_hv \
+        epd_stream_close; do W="$W,--wrap=$f"; done
+    $CC -O2 -w -ffp-contract=off -U_FORTIFY_SOURCE -Dmain=desktop_main -c ../glassine-epdd-desktop.c -o $B/replay-daemon.o
+    c -ffp-contract=off -U_FORTIFY_SOURCE -c epdd-replay-test.c -o $B/epdd-replay-test.o
+    $CC -O2 -w -ffp-contract=off -U_FORTIFY_SOURCE -o $B/epdd-replay-test $B/epdd-replay-test.o $B/replay-daemon.o \
+        ../epd-wl.c ../epd-ingest.c ../epd-policy.c ../epd-motion.c ../epd-engine.c ../epd-comp.c ../epd-brush.c \
+        ../epd-penstyle.c epd-stream-stub.c $xlibs -lm -lpthread -Wl$W
+    mkdir "$V/replay"
+    $B/epdd-replay-test "$V/replay" $B/epdd-replay.txt 2>"$V/rp" || { tail -20 "$V/rp"; false; }
+    diff -u ref/epdd-replay.txt $B/epdd-replay.txt > "$V/rpd" ||
+        { head -40 "$V/rpd"; echo "epdd-replay: FAIL: the calls to the panel differ from ref/epdd-replay.txt"; false; }
+    echo "epdd-replay: ok ($(grep -c ' submit' ref/epdd-replay.txt) updates as recorded)"
+else echo "epd-stream-stub, epdd-defer-test, epdd-popbusy-test, epdd-replay-test: skipped (no X11 / EGL to link the daemon)"; fi
 
 # the device adapter (epd.conf) all the programs read: the waveform path, glassine-epdd's old
 # parser, the old battery reader, pen and touch names, the sample conf
