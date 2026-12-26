@@ -1,7 +1,7 @@
 # glassine-epdd: the recovery's panel daemon (CPU engine, static)
 # glassine-epd-show: shows a PGM on the panel (boot splash, static)
 # glassine-epdlab: blind synthetic panel tests (raw drive frames; the desktop daemon hands its process over)
-# glassine-epdd-desktop: the desktop session's panel daemon (GPU engine, X11 + Wayland frontends)
+# glassine-epdd-desktop: the desktop session's panel daemon (GPU engine; its frames come from sway)
 CC ?= cc
 CFLAGS ?= -O2
 WARN = -Wall -Wno-format-truncation
@@ -22,10 +22,10 @@ glassine-epdlab: $(S)/glassine-epdlab.c $(S)/epd-engine.c $(S)/epd-drm.c $(S)/ep
 
 DESKTOP_SRC = $(S)/glassine-epdd-desktop.c $(S)/epd-wl.c $(S)/epd-ingest.c $(S)/epd-policy.c \
 	$(S)/epd-motion.c $(S)/epd-engine.c $(S)/epd-drm.c $(S)/epd-gpu.c $(S)/epd-stagger.c \
-	$(S)/epd-comp.c $(S)/epd-brush.c $(S)/epd-penstyle.c
+	$(S)/epd-brush.c $(S)/epd-penstyle.c
 glassine-epdd-desktop: $(DESKTOP_SRC) $(S)/epd-adapter.h
-	$(CC) $(CFLAGS) -fvect-cost-model=cheap -Wall -DEPD_GPU $(DRM_CFLAGS) -o $@ $(DESKTOP_SRC) \
-		-lX11 -lXext -lXdamage -lXfixes -lXi -lXcomposite -lEGL -lm -lpthread -ldrm
+	$(CC) $(CFLAGS) -fvect-cost-model=cheap -Wall -DEPD_GPU -DEGL_NO_X11 $(DRM_CFLAGS) -o $@ $(DESKTOP_SRC) \
+		-lEGL -lm -lpthread -ldrm
 
 check:
 	sh $(S)/test/run.sh

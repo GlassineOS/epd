@@ -10,8 +10,7 @@ jobs:
       - name: the three programs, on Alpine (as packaged), and the host tests
         run: |
           docker run --rm -v "$PWD":/src -w /src alpine:3.22 sh -euc '
-            apk add -q build-base linux-headers libdrm-dev libx11-dev libxext-dev libxdamage-dev \
-              libxfixes-dev libxi-dev libxcomposite-dev mesa-dev python3
+            apk add -q build-base linux-headers libdrm-dev mesa-dev python3
             make all
             GLASSINE_UPD_NOFLIPS=1 make check
             make DESTDIR=/tmp/d install && find /tmp/d -type f | sort

@@ -16,7 +16,7 @@ REAL=${WBF:+1}
 B=${TMPDIR:-/tmp}/glassine-epd-test; mkdir -p "$B"
 V=$(mktemp -d); trap 'rm -rf "$V"' EXIT
 if [ -z "${WBF:-}" ]; then WBF=$B/test.wbf; ${PYTHON:-python3} gen-test-wbf.py "$WBF"; fi
-CC=${CC:-cc}
+CC="${CC:-cc} -DEGL_NO_X11"   # (EGL headers without X11's)
 c() { $CC -O2 -Wall -Wextra "$@"; }
 skip77() { r=$?; tail -20 "$1"; [ $r = 77 ]; }
 # real NAME: skip the next test unless a real waveform was given
@@ -54,23 +54,22 @@ c -o $B/epd-knobs-test ../epd-engine.c ../epd-stagger.c epd-knobs-test.c -lpthre
 $B/epd-knobs-test "$WBF" "$V/names"
 # the desktop daemon on the stub (sway's host test links it so, ../../sway/test/host-test.sh EPDD=1):
 # the stub's knobs come from the same list, so it links whatever the daemon sets
-xlibs="-lX11 -lXext -lXdamage -lXfixes -lXi -lXcomposite -lEGL"
-printf '#include <X11/Xlib.h>\n#include <EGL/egl.h>\nint main(void){return 0;}\n' > "$V/x.c"
-if $CC -o "$V/x" "$V/x.c" $xlibs 2>/dev/null; then
+printf '#include <EGL/egl.h>\nint main(void){return 0;}\n' > "$V/x.c"
+if $CC -DEGL_NO_X11 -o "$V/x" "$V/x.c" -lEGL 2>/dev/null; then
     $CC -O2 -w -o $B/glassine-epdd-desktop-stub ../glassine-epdd-desktop.c ../epd-wl.c ../epd-ingest.c ../epd-policy.c \
-        ../epd-motion.c ../epd-engine.c ../epd-comp.c ../epd-brush.c ../epd-penstyle.c epd-stream-stub.c $xlibs -lm -lpthread ||
+        ../epd-motion.c ../epd-engine.c ../epd-brush.c ../epd-penstyle.c epd-stream-stub.c -lEGL -lm -lpthread ||
         { echo "epd-stream-stub: FAIL: the desktop daemon does not link on the stub"; false; }
     echo "epd-stream-stub: the desktop daemon links on it"
     # its grab waits for the claim of the update under it (I10), alone: bursts elsewhere,
     # the pen's ink kept, the order of the submits (the stub, this test's submits)
     $CC -O2 -Wall -o $B/epdd-defer-test epdd-defer-test.c ../epd-wl.c ../epd-ingest.c ../epd-policy.c \
-        ../epd-motion.c ../epd-engine.c ../epd-comp.c ../epd-brush.c ../epd-penstyle.c epd-stream-stub.c $xlibs -lm -lpthread 2>"$V/dw" ||
+        ../epd-motion.c ../epd-engine.c ../epd-brush.c ../epd-penstyle.c epd-stream-stub.c -lEGL -lm -lpthread 2>"$V/dw" ||
         { cat "$V/dw"; false; }
     $B/epdd-defer-test
     # a popup right behind a run's end (its flash still running): DU, grab and GC16 at its paint,
     # only its own grab waiting behind the flash, nothing lost (virtual clock)
     $CC -O2 -Wall -o $B/epdd-popbusy-test epdd-popbusy-test.c ../epd-wl.c ../epd-ingest.c ../epd-policy.c \
-        ../epd-motion.c ../epd-engine.c ../epd-comp.c ../epd-brush.c ../epd-penstyle.c epd-stream-stub.c $xlibs -lm -lpthread \
+        ../epd-motion.c ../epd-engine.c ../epd-brush.c ../epd-penstyle.c epd-stream-stub.c -lEGL -lm -lpthread \
         -Wl,--wrap=epd_wl_flush 2>"$V/pw" || { cat "$V/pw"; false; }
     $B/epdd-popbusy-test 2>"$V/pb" || { cat "$V/pb"; false; }
     grep '^epdd-popbusy' "$V/pb"
@@ -87,14 +86,14 @@ if $CC -o "$V/x" "$V/x.c" $xlibs 2>/dev/null; then
     $CC -O2 -w -ffp-contract=off -U_FORTIFY_SOURCE -Dmain=desktop_main -c ../glassine-epdd-desktop.c -o $B/replay-daemon.o
     c -ffp-contract=off -U_FORTIFY_SOURCE -c epdd-replay-test.c -o $B/epdd-replay-test.o
     $CC -O2 -w -ffp-contract=off -U_FORTIFY_SOURCE -o $B/epdd-replay-test $B/epdd-replay-test.o $B/replay-daemon.o \
-        ../epd-wl.c ../epd-ingest.c ../epd-policy.c ../epd-motion.c ../epd-engine.c ../epd-comp.c ../epd-brush.c \
-        ../epd-penstyle.c epd-stream-stub.c $xlibs -lm -lpthread -Wl$W
+        ../epd-wl.c ../epd-ingest.c ../epd-policy.c ../epd-motion.c ../epd-engine.c ../epd-brush.c \
+        ../epd-penstyle.c epd-stream-stub.c -lEGL -lm -lpthread -Wl$W
     mkdir "$V/replay"
     $B/epdd-replay-test "$V/replay" $B/epdd-replay.txt 2>"$V/rp" || { tail -20 "$V/rp"; false; }
     diff -u ref/epdd-replay.txt $B/epdd-replay.txt > "$V/rpd" ||
         { head -40 "$V/rpd"; echo "epdd-replay: FAIL: the calls to the panel differ from ref/epdd-replay.txt"; false; }
     echo "epdd-replay: ok ($(grep -c ' submit' ref/epdd-replay.txt) updates as recorded)"
-else echo "epd-stream-stub, epdd-defer-test, epdd-popbusy-test, epdd-replay-test: skipped (no X11 / EGL to link the daemon)"; fi
+else echo "epd-stream-stub, epdd-defer-test, epdd-popbusy-test, epdd-replay-test: skipped (no EGL to link the daemon)"; fi
 
 # the device adapter (epd.conf) all the programs read: the waveform path, glassine-epdd's old
 # parser, the old battery reader, pen and touch names, the sample conf

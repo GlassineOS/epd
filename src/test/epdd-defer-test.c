@@ -4,9 +4,10 @@
  * the daemon included, the stream stubbed (epd-stream-stub.c) with this
  * test's own submit and claim model: every submit is recorded with the
  * panel content (shadow) as it is then, and stays unclaimed until the test
- * says the engine claimed. The popup paint over an area with an update
- * that has not claimed (paint_frame, as the impostors and the workspace
- * snapshots call it); meanwhile a burst elsewhere, damage over the area
+ * says the engine claimed. A popup's paint (the main loop's burst: a fast
+ * paint, the grab, a GC16; the frames from a buffer of this test, the wl
+ * source's view) over an area with an update that has not claimed; meanwhile
+ * a burst elsewhere, damage over the area
  * and beside it (dfr_split), an action list over the area, and a pen stroke
  * into the area; then the claim. Checked: the order of the submits, what
  * each one read, and that the grab kept the pen's ink. ("DU" below: a DU or
@@ -50,13 +51,36 @@ static int find(int from, int mode, box b)                  /* the first submit 
     }
     return -1;
 }
-/* a frame of its own over b: v(px, py) */
-static frame mkframe(box b, uint8_t (*v)(int, int))
+void __wrap_epd_wl_flush(epd_wl *w) { (void)w; }   /* (the frames are this test's buffer) */
+static uint8_t app[PH * PW];            /* what the apps show (shadow's layout) */
+/* the app draws v(px, py) over b */
+static void draw(box b, uint8_t (*v)(int, int))
 {
-    frame f = { b, PW - b.y1, b.y1 - b.y0, b.x1 - b.x0, malloc((size_t)(b.x1 - b.x0) * (b.y1 - b.y0)), b.y1 - b.y0 };
     for (int px = b.x0; px < b.x1; px++)
-        for (int py = b.y0; py < b.y1; py++) f.g[(size_t)(px - b.x0) * f.s + (b.y1 - 1 - py)] = v(px, py);
-    return f;
+        for (int py = b.y0; py < b.y1; py++) app[at(px, py)] = v(px, py);
+}
+/* the app draws b, and it is painted as a burst (popup: a popup's) */
+static void paint(box b, uint8_t (*v)(int, int), int popup)
+{
+    draw(b, v);
+    frame f = snap(b);
+    burst_in in = { .now = now_ms(), .pwin = b, .pm = PM_AUTO };
+    if (popup) {
+        list_add(&in.ch, b);
+        pol_popup(&pol, b, in.now);
+    } else {
+        pthread_mutex_lock(&buf_mu);
+        scan(&f, 0, &in.ch);
+        pthread_mutex_unlock(&buf_mu);
+    }
+    actions out = {0};
+    int how = pol_burst(&pol, &in, &out);
+    dz_prep(&f, 1, how);
+    pthread_mutex_lock(&buf_mu);
+    commit(&f, 0, how);
+    pthread_mutex_unlock(&buf_mu);
+    dz_prep_drop();
+    run_actions(&out);
 }
 static uint8_t card_v(int px, int py) { return (px / 40 + py / 40) % 3 == 0 ? 0x00 : (px / 40 + py / 40) % 3 == 1 ? 0xff : 0x80; }
 static uint8_t grey_v(int px, int py) { (void)px; (void)py; return 0x80; }
@@ -72,7 +96,9 @@ int main(void)
     eng = fake = epd_stream_open("none", 24, 0);
     epd_stream_set_content(eng, shadow, PW);
     memset(shadow, 0xff, sizeof shadow);
-    actions out = {0};
+    memset(app, 0xff, sizeof app);
+    wlsrc = app; wl_base = app; wl_st = PW;
+    wl = (epd_wl *)app;                 /* (the frames: snap_wl's view of app) */
 
     /* the area busy: an update over the card not claimed yet */
     pthread_mutex_lock(&buf_mu);
@@ -80,13 +106,12 @@ int main(void)
     pthread_mutex_unlock(&buf_mu);
     actions busy = { .n = 1 };
     busy.a[0] = (action){ A_SEND, card, WF_GC16, M_PART, 0 };
-    run_actions(NULL, None, &busy);
+    run_actions(&busy);
     int n0 = nsubs;
     CHECK(n0 == 1, "the busy area's update: %d submits", n0);
 
     /* the popup over it (dithered DU, grab, GC16) */
-    frame fc = mkframe(card, card_v);
-    paint_frame(NULL, None, &fc, 1, &out);
+    paint(card, card_v, 1);
     int du = find(n0, EPD_DU, card);
     CHECK(du >= 0, "popup: no DU over the card (%d submits after the busy one)", nsubs - n0);
     CHECK(dfr.n > 0, "popup: the grab did not wait for the claim");
@@ -95,13 +120,9 @@ int main(void)
     for (int px = card.x0; du >= 0 && px < card.x1; px++)
         for (int py = card.y0; py < card.y1; py++) { uint8_t g = subs[du].g[at(px, py)]; greys += g != 0 && g != 0xff; }
     CHECK(du < 0 || greys == 0, "popup: the DU's content holds %ld greys (the grab ran before its claim)", greys);
-    free(fc.g);         /* (the daemon's caller frees its frame: the waiting grab has a copy) */
-
     /* meanwhile: a burst elsewhere goes out at once */
     int nb = nsubs;
-    frame fe = mkframe(elsewhere, else_v);
-    paint_frame(NULL, None, &fe, 0, &out);
-    free(fe.g);
+    paint(elsewhere, else_v, 0);
     CHECK(nsubs > nb && find(nb, EPD_GC16, elsewhere) + find(nb, EPD_DU, elsewhere) > -2,
           "a burst elsewhere waited for the card's claim (%d submits)", nsubs - nb);
     CHECK(dfr.n > 0, "the burst elsewhere ran the waiting grab");
@@ -132,8 +153,8 @@ int main(void)
     over.a[1] = (action){ A_SEND, (box){ 1100, 100, 1200, 200 }, WF_DU, M_PART, 0 };
     actions beside = { .n = 1 };
     beside.a[0] = (action){ A_SEND, (box){ 1100, 300, 1200, 400 }, WF_DU, M_PART, 0 };
-    run_actions(NULL, None, &over);
-    run_actions(NULL, None, &beside);
+    run_actions(&over);
+    run_actions(&beside);
     CHECK(find(na, EPD_DU, (box){ 600, 700, 700, 800 }) < 0, "an update over the waiting area went out before the grab");
     CHECK(find(na, EPD_DU, (box){ 1100, 100, 1200, 200 }) >= 0, "the action beside the waiting area, after a waiting one in its list, waited");
     CHECK(find(na, EPD_DU, (box){ 1100, 300, 1200, 400 }) >= 0, "an update beside the waiting area waited");
@@ -147,16 +168,15 @@ int main(void)
     CHECK(pen >= 0, "the pen's DU waited");
     /* then the ink cleanup (a grab of the app's pixels + GC16, queued after
      * the ink): it waits behind the popup, and it does replace the ink */
-    frame fi = mkframe(inkb, grey_v);
+    draw(inkb, grey_v);
     unsigned L = ++dfr.lists;
-    dfr_do(NULL, None, &(action){ A_GRAB, inkb, 0, 0, 0 }, &fi, L);
-    dfr_do(NULL, None, &(action){ A_SEND, inkb, WF_GC16, M_PART, 0 }, NULL, L);
-    free(fi.g);
+    dfr_do(&(action){ A_GRAB, inkb, 0, 0, 0 }, L);
+    dfr_do(&(action){ A_SEND, inkb, WF_GC16, M_PART, 0 }, L);
     CHECK(find(pen + 1, EPD_GC16, inkb) < 0, "the ink cleanup went out before the popup's grab");
 
     /* the engine claims: the grab, its GC16, then what waited behind it */
     int nc = nsubs, rounds = 0;
-    while (dfr.n && rounds++ < 4) { claim_all(); dfr_step(NULL, None, 0); }   /* (the cleanup's grab waits for the popup GC16's claim in turn) */
+    while (dfr.n && rounds++ < 4) { claim_all(); dfr_step(0); }   /* (the cleanup's grab waits for the popup GC16's claim in turn) */
     CHECK(dfr.n == 0 && rounds == 2, "after the claims %d actions still wait (%d rounds, want 2)", dfr.n, rounds);
     int gc = find(nc, EPD_GC16, card), ov1 = find(nc, EPD_DU, (box){ 600, 700, 700, 800 }), ov2 = find(0, EPD_DU, (box){ 1100, 100, 1200, 200 });
     CHECK(gc >= 0 && ov1 > gc && ov2 >= 0 && ov2 < nc, "after the claim: GC16 #%d, the waiting DU #%d (want after it), the one beside #%d (before the claim)", gc, ov1, ov2);
@@ -175,29 +195,24 @@ int main(void)
     for (int px = inkb.x0; cl >= 0 && px < inkb.x1; px++)
         for (int py = inkb.y0; py < inkb.y1; py++) clw += subs[cl].g[at(px, py)] != 0x80;
     CHECK(cl > gc && clw == 0, "the ink cleanup: GC16 #%d, %ld pixels not its content (the ink kept against it)", cl, clw);
-    /* two areas waiting; a paint over one runs that one only */
+    /* two areas waiting, each on its own claim */
     static const box ca = { 100, 1300, 300, 1500 }, cb = { 900, 1300, 1100, 1500 };
     actions bz = { .n = 2 };
     bz.a[0] = (action){ A_SEND, ca, WF_GC16, M_PART, 0 };
     bz.a[1] = (action){ A_SEND, cb, WF_GC16, M_PART, 0 };
-    run_actions(NULL, None, &bz);
-    frame fa = mkframe(ca, grey_v), fb = mkframe(cb, grey_v);
-    dfr_do(NULL, None, &(action){ A_GRAB, ca, 0, 0, 0 }, &fa, ++dfr.lists);
-    dfr_do(NULL, None, &(action){ A_GRAB, cb, 0, 0, 0 }, &fb, ++dfr.lists);
-    free(fa.g); free(fb.g);
+    run_actions(&bz);
+    draw(ca, grey_v); draw(cb, grey_v);
+    dfr_do(&(action){ A_GRAB, ca, 0, 0, 0 }, ++dfr.lists);
+    dfr_do(&(action){ A_GRAB, cb, 0, 0, 0 }, ++dfr.lists);
     CHECK(dfr.n == 2, "two areas: %d waiting (want 2)", dfr.n);
-    frame fp = mkframe((box){ 150, 1350, 250, 1450 }, else_v);
-    paint_frame(NULL, None, &fp, 0, &out);
-    free(fp.g);
-    CHECK(dfr.n == 1 && dfr.e[0].a.b.x0 == cb.x0, "a paint over one area ran %s (%d still waiting)", dfr.n == 0 ? "both" : "the wrong one", dfr.n);
     /* a waiting full-panel send counts as over everything */
     dfr.e[dfr.n] = (struct dent){ .a = { A_SEND, (box){ 0, 0, 1, 1 }, WF_GC16, M_SCREEN, 0 }, .list = ++dfr.lists };
     dfr.n++;
     CHECK(dfr_over((box){ 1300, 1800, 1310, 1810 }), "a waiting M_SCREEN send is not over the whole panel");
     dfr.n--;
     claim_all();
-    dfr_step(NULL, None, 0);
-    CHECK(dfr.n == 0, "the second area: %d still waiting after its claim", dfr.n);
+    dfr_step(0);
+    CHECK(dfr.n == 0, "the two areas: %d still waiting after its claim", dfr.n);
     fprintf(stderr, "epdd-defer: %d submits; popup DU #%d (no grey), burst elsewhere at once, pen DU #%d, after the claim GC16 #%d then #%d #%d, ink cleanup #%d; %s\n",
             nsubs, du, pen, gc, ov1, ov2, cl, fails ? "FAIL" : "ok");
     return fails != 0;

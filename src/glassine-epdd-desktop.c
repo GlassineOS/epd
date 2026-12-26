@@ -558,17 +558,8 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-#include <X11/Xlib.h>
-#include <X11/Xutil.h>
-#include <X11/Xatom.h>
 #include <ctype.h>
 #include <grp.h>
-#include <X11/extensions/Xdamage.h>
-#include <X11/extensions/Xfixes.h>
-#include <X11/extensions/XInput2.h>
-#include <X11/extensions/XShm.h>
-#include <sys/ipc.h>
-#include <sys/shm.h>
 #include <signal.h>
 #include <pthread.h>
 #include <sys/syscall.h>
@@ -580,7 +571,6 @@
 #include "epd-adapter.h"
 #include "epd-upd.h"
 #include "epd-stagger.h"
-#include "epd-comp.h"
 #include "epd-glyphs.h"
 #include "epd-wl.h"
 #include "epd-ingest.h"
@@ -666,11 +656,9 @@ static int ink_mode = 1;            /* 0 off, 1 the ink areas (sway: the ink=on 
 static int ptr_mode = 1;            /* pointer=on|off (sway: the mouse pointer, see ptr_cb) */
 static policy pol;
 static double flash_full = 0.6;     /* see send */
-static int src_fb = 0;               /* pixels from /dev/fb0 (1) or XGetImage (0), see snap */
 static uint8_t lut[256];            /* luma's gamma LUT (X, the compositor, luma R8 frames) */
 static uint8_t lut_lum[256];        /* luminance's (epd_grey_lum_lut) */
 static int grey_lum = 1;            /* grey=: sway's XRGB frames by luminance */
-static comp *cm;                    /* compositor (NULL: read the root) */
 static uint32_t *ebuf;              /* /dev/ebc's buffer; NULL on mainline (engine) */
 static uint8_t shadow[PW * PH];     /* what the panel shows (grey), panel coords */
 static int marker;
@@ -685,7 +673,6 @@ static void set_gamma(double g)
     if (!(g > 0.2 && g < 5)) g = 1.0;
     epd_grey_luma_lut(lut, g);
     epd_grey_lum_lut(lut_lum, g);
-    if (cm) comp_set_lut(cm, lut);
     ingest_lut();
     fprintf(stderr, "glassine-epdd-desktop: gamma %.2f\n", g);
 }
@@ -917,7 +904,8 @@ static void upd_parse(const char *cmd)
 static void removed_knobs(const char *cmd)
 {
     static const char *const gone[] = { "gpe=", "gtarget=", "ingest=gpu", "ingest=check", "drive_state=tex", "stagger_state=", "target_pool=",
-                                        "coexist=", "stagger_entry=", "stagger_linger=", "popup=" };
+                                        "coexist=", "stagger_entry=", "stagger_linger=", "popup=",
+                                        /* (the X11 path) */ "src=", "srccheck", "alpha_cut=", "park=", "bench=fb", "bench=x" };
     for (size_t i = 0; i < sizeof gone / sizeof *gone; i++)
         for (const char *v = cmd; (v = strstr(v, gone[i])); v++)
             if (v == cmd || !(isalnum((unsigned char)v[-1]) || v[-1] == '_'))
@@ -970,9 +958,6 @@ static void apply_cmd(const char *cmd)
     if (strstr(cmd, "boost_run=off")) boost_run = 0;
     if (strstr(cmd, "pointer=on")) ptr_mode = 1;
     if (strstr(cmd, "pointer=off")) ptr_mode = 0;
-    if (strstr(cmd, "src=fb")) src_fb = 1;
-    if (strstr(cmd, "src=x")) src_fb = 0;
-    if (cm && (v = strstr(cmd, "alpha_cut="))) comp_set_alpha_cut(cm, (float)atof(v + 10));
     if ((v = strstr(cmd, "matched_from="))) eng_matched_from = atoi(v + 13);
     if ((v = strstr(cmd, "matched_cap="))) eng_matched_cap = atoi(v + 12);
     if (eng) epd_stream_set_matched_rule(eng, eng_matched_from, eng_matched_cap);
@@ -1075,12 +1060,12 @@ static void apply_cmd(const char *cmd)
         fprintf(stderr, "glassine-epdd-desktop: nwork=%d rt_umin=%d qos=%d (-1 global, -2 off, N us on the stream CPUs; "
                 "qos: from the next link-up)\n", epd_stream_nwork, epd_stream_rt_umin, epd_stream_qos);
     if (strchr(cmd, '='))
-        fprintf(stderr, "glassine-epdd-desktop: burst=%s du_max=%.3f flash_min=%.3f clean=%s ink=%s cut=%s%d dither=%s idle_ms=%d run_wait=%.2g/%d pace=%s motion=%s run_ms=%d run_fold=%d run_end=%s quiet_ms=%d quiet_after=%d src=%s\n",
+        fprintf(stderr, "glassine-epdd-desktop: burst=%s du_max=%.3f flash_min=%.3f clean=%s ink=%s cut=%s%d dither=%s idle_ms=%d run_wait=%.2g/%d pace=%s motion=%s run_ms=%d run_fold=%d run_end=%s quiet_ms=%d quiet_after=%d\n",
                 pol.burst_auto ? "auto" : "du", pol.du_max, pol.flash_min, pol.clean_full ? "full" : "partial",
                 ink_mode == 0 ? "off" : "apps",
                 pol.cut_auto ? "auto/" : "", pol.cut_auto ? pol.cut_cur : pol.cut_fixed, pol.dither_runs ? "on" : "off",
                 pol.idle_ms, pol.run_wait, pol.run_wait_max, pol.pace ? "engine" : "fixed", pol.adaptive ? "adaptive" : "binary", pol.run_ms, pol.run_fold, pol.run_end == RUN_END_FLASH ? "flash" : "partial",
-                pol.quiet_ms, pol.quiet_after, src_fb ? "fb" : "x");
+                pol.quiet_ms, pol.quiet_after);
 }
 
 static int64_t now_ms(void)
@@ -1397,137 +1382,10 @@ static int bw_level(uint8_t g) { return (g >> 4) == 0 || (g >> 4) == 15; }
 /* ---- where the pixels come from ---------------------------------------------
  * A frame = one portrait rect's pixels as panel-order grey levels (gamma
  * applied): row by = portrait px, column bx = PW-1-py, so every pass over it
- * (compare, commit into shadow + ebuf) runs sequentially in panel memory.
- *
- * Source x (default): XShmGetImage where the kernel has SysV shared memory
- * (mainline: Xorg copies the rect into our segment, nothing goes through the
- * socket), else XGetImage (the stock 4.4 kernel has no SysV IPC).
- * Source fb (src=fb): Xorg's fbdev driver renders into a shadow buffer and its
- * "Rotate CCW" copies every change into /dev/fb0 — already landscape (turned
- * 180 degrees against the panel buffer: a row just reads backwards). Reading it replaces XGetImage, which pushed the
- * whole rect through the X socket (no MIT-SHM here: no SysV IPC) and made Xorg
- * work too — but fb0 is uncached like /dev/ebc (~165 MB/s): measured per full
- * screen fb0 = 64 ms CPU, XGetImage = ~40 ms glassine-epdd-desktop + 12 ms Xorg, and
- * over a 10 s repaint test fb0 was no cheaper in total. So x stays the default;
- * each fb0 row is read once, in one go, and converted from a cached copy.
- * The shadow copy to fb0 happens in Xorg's block handler, before it flushes
- * replies: an XSync before reading = fb0 holds everything drawn so far.
- * "srccheck" compares both pixel by pixel (0 of 2.6 M differ, once the
- * software cursor is hidden and X's channel layout is used). */
+ * (compare, commit into shadow + ebuf) runs sequentially in panel memory. */
 /* g: row r (portrait column b.x0 + r) at g + r * s; s = w for a frame of its
  * own, PW for one that is a view of wlsrc (sway: snap_wl, no copy) */
 typedef struct { box b; int bx0, w, h; uint8_t *g; int s; } frame;
-static uint32_t *fbmem;
-static int fb_stride;
-/* channel positions from X's visual, for both sources: X writes the pixels in
- * its visual's layout (fb0's own red/blue offsets disagree: +-1 grey level on
- * tinted panel greys, srccheck) */
-static int fb_rsh = 16, fb_gsh = 8, fb_bsh = 0;
-static uint32_t *rowbuf;
-
-static int fb_open(int fd)
-{
-    struct fb_var_screeninfo v;
-    struct fb_fix_screeninfo f;
-    if (fd < 0 || ioctl(fd, FBIOGET_VSCREENINFO, &v) < 0 || ioctl(fd, FBIOGET_FSCREENINFO, &f) < 0) return -1;
-    if (v.xres != PW || v.yres < PH || v.bits_per_pixel != 32 || f.line_length < PW * 4) {
-        fprintf(stderr, "glassine-epdd-desktop: /dev/fb0 is %ux%u/%u bpp — reading X instead\n", v.xres, v.yres, v.bits_per_pixel);
-        return -1;
-    }
-    void *m = mmap(NULL, (size_t)f.line_length * PH, PROT_READ, MAP_SHARED, fd, 0);
-    if (m == MAP_FAILED) return -1;
-    fbmem = m;
-    fb_stride = f.line_length / 4;
-    rowbuf = malloc(PW * 4);
-    return 0;
-}
-
-static inline uint8_t grey_of(uint32_t p, int rs, int gs, int bs)
-{
-    return lut[(((p >> rs) & 0xff) * 77 + ((p >> gs) & 0xff) * 150 + ((p >> bs) & 0xff) * 29) >> 8];
-}
-
-/* MIT-SHM: one full-screen segment, one rect at a time (snap runs on the
- * main thread only) */
-static XShmSegmentInfo shm = { .shmid = -1 };
-static int shm_ok, shm_err;
-static Visual *shm_vis;
-static int shm_depth;
-
-static int shm_xerr(Display *d, XErrorEvent *e) { (void)d; (void)e; shm_err = 1; return 0; }
-
-static void shm_init(Display *dpy, int scr, int W, int H)
-{
-    if (!XShmQueryExtension(dpy)) return;
-    shm.shmid = shmget(IPC_PRIVATE, (size_t)W * H * 4, IPC_CREAT | 0600);
-    if (shm.shmid < 0) {
-        if (verbose) fprintf(stderr, "glassine-epdd-desktop: no SysV shm (%s): XGetImage\n", strerror(errno));
-        return;
-    }
-    shm.shmaddr = shmat(shm.shmid, NULL, 0);
-    shm.readOnly = False;
-    if (shm.shmaddr == (char *)-1) { shmctl(shm.shmid, IPC_RMID, NULL); return; }
-    XErrorHandler old = XSetErrorHandler(shm_xerr);
-    shm_err = 0;
-    Status st = XShmAttach(dpy, &shm);
-    XSync(dpy, False);
-    XSetErrorHandler(old);
-    shmctl(shm.shmid, IPC_RMID, NULL);          /* goes once X and we detach */
-    if (!st || shm_err) { shmdt(shm.shmaddr); fprintf(stderr, "glassine-epdd-desktop: XShmAttach failed: XGetImage\n"); return; }
-    shm_vis = DefaultVisual(dpy, scr);
-    shm_depth = DefaultDepth(dpy, scr);
-    shm_ok = 1;
-    fprintf(stderr, "glassine-epdd-desktop: grabs via MIT-SHM\n");
-}
-
-static XImage *get_image(Display *dpy, Window root, box b)
-{
-    int w = b.x1 - b.x0, h = b.y1 - b.y0;
-    if (shm_ok) {
-        XImage *img = XShmCreateImage(dpy, shm_vis, shm_depth, ZPixmap, shm.shmaddr, &shm, w, h);
-        if (img && img->bits_per_pixel == 32 && XShmGetImage(dpy, root, img, b.x0, b.y0, AllPlanes)) return img;
-        if (img) { img->data = NULL; XDestroyImage(img); }
-        shm_ok = 0;                               /* once: don't fail on every grab */
-        fprintf(stderr, "glassine-epdd-desktop: XShmGetImage failed: XGetImage from now on\n");
-    }
-    return XGetImage(dpy, root, b.x0, b.y0, w, h, AllPlanes, ZPixmap);
-}
-
-static void put_image(XImage *img)
-{
-    if (img->data == shm.shmaddr) img->data = NULL;   /* the segment isn't ours to free */
-    XDestroyImage(img);
-}
-
-static int snap_x(Display *dpy, Window root, frame *f)
-{
-    box b = f->b;
-    XImage *img = get_image(dpy, root, b);
-    if (!img) return -1;
-    for (int py = b.y0; py < b.y1; py++) {     /* (bands of rows to write the frame
-                                                   * sequentially: slower) */
-        const uint32_t *row = (const uint32_t *)((const uint8_t *)img->data + (size_t)(py - b.y0) * img->bytes_per_line);
-        for (int px = b.x0; px < b.x1; px++)
-            f->g[(size_t)(px - b.x0) * f->w + (b.y1 - 1 - py)] = grey_of(row[px - b.x0], fb_rsh, fb_gsh, fb_bsh);
-    }
-    put_image(img);
-    return 0;
-}
-
-/* fb0 is the panel buffer turned 180 degrees (Xorg's CCW vs the panel's
- * mapping; , checked with srccheck): portrait (px,py) sits at fb0
- * (py, PH-1-px), panel (PW-1-py, px). A panel row is an fb0 row backwards. */
-static int snap_fb(frame *f)
-{
-    for (int by = f->b.x0; by < f->b.x1; by++) {
-        memcpy(rowbuf, fbmem + (size_t)(PH - 1 - by) * fb_stride + (PW - f->bx0 - f->w),
-               (size_t)f->w * 4);                                   /* one uncached read */
-        uint8_t *g = f->g + (size_t)(by - f->b.x0) * f->w;
-        for (int i = 0; i < f->w; i++) g[i] = grey_of(rowbuf[f->w - 1 - i], fb_rsh, fb_gsh, fb_bsh);
-    }
-    return 0;
-}
-
 /* Frame buffers, reused: a read's 2.6 MB malloc'd and freed each time went
  * back to the kernel (musl unmaps large blocks), so every read page-faulted
  * ~640 fresh zeroed pages, billed to whoever wrote the frame first (the
@@ -1571,33 +1429,6 @@ static void fbuf_put(uint8_t *p)
 }
 
 /* portrait rect b -> frame (NULL g on failure; give g back with fbuf_put) */
-/* a tile handle being dragged (see drag_cmd): its pixels, where they are
- * shown now, the X window reads leave out */
-static struct {
-    int on;
-    Window win;
-    box cur, orig;              /* orig: the handle's X place, the tiles' gap */
-    frame bar;
-    int64_t last;
-} dg;
-
-/* every read: the dragged bar where it is shown, not what X has there; the
- * gap it left (no window there: X shows the wallpaper) plain white */
-static void drag_stamp(frame *f)
-{
-    if (!dg.on) return;
-    box o = box_clip(f->b, dg.orig);
-    for (int px = o.x0; !box_empty(o) && px < o.x1; px++)
-        memset(f->g + (size_t)(px - f->b.x0) * f->w + (f->b.y1 - o.y1), lut[255], o.y1 - o.y0);
-    o = box_clip(f->b, dg.cur);
-    if (box_empty(o)) return;
-    for (int px = o.x0; px < o.x1; px++) {
-        uint8_t *d = f->g + (size_t)(px - f->b.x0) * f->w;
-        const uint8_t *s = dg.bar.g + (size_t)(px - dg.cur.x0) * dg.bar.w;
-        for (int py = o.y0; py < o.y1; py++) d[f->b.y1 - 1 - py] = s[dg.cur.y1 - 1 - py];
-    }
-}
-
 /* GLASSINE_EPDD_SRC=wl (: the frames come
  * from sway's glassine-epd output backend (epd-wl.c), not from X. Each frame's
  * damaged pixels are turned into grey at once, into wlsrc (panel layout, like
@@ -1983,20 +1814,12 @@ static void snap_wl(frame *f)
     f->s = wl_st;
 }
 
-static frame snap(Display *dpy, Window root, box b, int use_fb)
+static frame snap(box b)
 {
     frame f = { b, PW - b.y1, b.y1 - b.y0, b.x1 - b.x0, NULL, b.y1 - b.y0 };
     if (box_empty(b)) return f;
-    if (wl) { snap_wl(&f); ptr_stamp(&f); return f; }      /* (no drags under sway; the pointer) */
-    if (!(f.g = fbuf_get((size_t)f.w * f.h))) { f.g = NULL; return f; }
-    int r;
-    if (cm) r = comp_read(cm, b, f.g);          /* the windows, composited (epd-comp.c) */
-    else if (use_fb && fbmem) {
-        XSync(dpy, False);              /* Xorg has copied everything drawn so far into fb0 */
-        r = snap_fb(&f);
-    } else r = snap_x(dpy, root, &f);
-    if (r < 0) { fbuf_put(f.g); f.g = NULL; }
-    else drag_stamp(&f);
+    snap_wl(&f);
+    ptr_stamp(&f);                      /* (the pointer) */
     return f;
 }
 
@@ -2733,10 +2556,10 @@ static void upd_apply(void)
 static void frame_keep(frame *f, unsigned after);
 static int frame_kept(const frame *f, unsigned after);
 /* keep: the pen's ink drawn after dfr id `keep` stays as shadow has it (0: none; see dfr) */
-static void grab_k(Display *dpy, Window root, box b, int all, boxlist *out, unsigned keep)
+static void grab_k(box b, int all, boxlist *out, unsigned keep)
 {
     double t0 = tsec();
-    frame f = snap(dpy, root, b, src_fb);       /* the slow part: unlocked */
+    frame f = snap(b);       /* the slow part: unlocked */
     double t1 = tsec();
     if (!f.g) return;
     pthread_mutex_lock(&buf_mu);
@@ -2759,36 +2582,7 @@ static void grab_k(Display *dpy, Window root, box b, int all, boxlist *out, unsi
     tm.commit += tsec() - t1;
 }
 
-static void grab(Display *dpy, Window root, box b, int all, boxlist *out) { grab_k(dpy, root, b, all, out, 0); }
-
-/* "srccheck": the same rect from both sources; they must agree pixel by pixel */
-static void src_check(Display *dpy, Window root, int W, int H)
-{
-    box b = { 0, 0, W, H };
-    int64_t t0 = now_ms();
-    frame a = snap(dpy, root, b, 1);
-    int64_t t1 = now_ms();
-    frame x = snap(dpy, root, b, 0);
-    int64_t t2 = now_ms();
-    fprintf(stderr, "glassine-epdd-desktop: srccheck: full screen from fb0 %lld ms, XGetImage %lld ms\n",
-            (long long)(t1 - t0), (long long)(t2 - t1));
-    if (!a.g || !x.g || !fbmem) { fprintf(stderr, "glassine-epdd-desktop: srccheck: no fb0 or no X image\n"); fbuf_put(a.g); fbuf_put(x.g); return; }
-    long diff = 0, n = (long)a.w * a.h;
-    int fx = -1, fy = -1;
-    for (long i = 0; i < n; i++)
-        if (a.g[i] != x.g[i]) { if (!diff) { fy = (int)(i / a.w); fx = (int)(i % a.w); } diff++; }
-    fprintf(stderr, "glassine-epdd-desktop: srccheck: fb0 vs XGetImage: %ld of %ld pixels differ%s", diff, n, diff ? "" : "\n");
-    if (diff) fprintf(stderr, " (first at panel %d,%d)\n", a.bx0 + fx, fy);
-    /* both as panel-order PGMs, for a look */
-    for (int k = 0; k < 2; k++) {
-        FILE *o = prof_out(k ? "glassine-srccheck-x.pgm" : "glassine-srccheck-fb.pgm");
-        if (!o) continue;
-        fprintf(o, "P5 %d %d 255\n", a.w, a.h);
-        fwrite(k ? x.g : a.g, 1, (size_t)n, o);
-        fclose(o);
-    }
-    fbuf_put(a.g); fbuf_put(x.g);
-}
+static void grab(box b, int all, boxlist *out) { grab_k(b, all, out, 0); }
 
 /* the pen preview's brush: diameter in panel px
  * from wmin (no pressure) to wmax (full), pressure^exp in between; BR_ERASE
@@ -3259,92 +3053,8 @@ static void class_publish(const char *cls)
     }
 }
 
-/* window -> lower-cased "class name" cache; new classes are appended to CLASSES */
-#define MAXWIN 64
-static struct { Window w; char cls[128]; } wcache[MAXWIN];
-static int nwcache;
-static const char *win_class(Display *dpy, Window w)
-{
-    for (int i = 0; i < nwcache; i++) if (wcache[i].w == w) return wcache[i].cls;
-    int i = nwcache < MAXWIN ? nwcache++ : (int)(w % MAXWIN);
-    wcache[i].w = w;
-    wcache[i].cls[0] = 0;
-    XClassHint ch;
-    if (XGetClassHint(dpy, w, &ch)) {
-        snprintf(wcache[i].cls, sizeof wcache[i].cls, "%s %s", ch.res_class ? ch.res_class : "",
-                 ch.res_name ? ch.res_name : "");
-        for (char *c = wcache[i].cls; *c; c++) *c = tolower((unsigned char)*c);
-        XFree(ch.res_name); XFree(ch.res_class);
-        class_publish(wcache[i].cls);
-    }
-    return wcache[i].cls;
-}
-
-/* the client window with WM_CLASS in/under a top-level (xfwm4 frame -> client) */
-static Window find_client(Display *dpy, Window w, int depth)
-{
-    XClassHint ch;
-    if (XGetClassHint(dpy, w, &ch)) {
-        XFree(ch.res_name); XFree(ch.res_class);
-        return w;
-    }
-    if (depth <= 0) return None;
-    Window r, par, *kids = NULL, found = None;
-    unsigned int n = 0;
-    if (!XQueryTree(dpy, w, &r, &par, &kids, &n)) return None;
-    for (int i = (int)n - 1; i >= 0 && !found; i--) found = find_client(dpy, kids[i], depth - 1);
-    if (kids) XFree(kids);
-    return found;
-}
-
-/* profile of the topmost window containing portrait point (x,y): the root's
- * children in X stacking order — includes override-redirect windows (KOReader's
- * SDL window, menus), which _NET_CLIENT_LIST_STACKING leaves out */
-static const profile *profile_at(Display *dpy, Window root, int x, int y, box *win)
-{
-    const profile *pr = &defprof;
-    *win = (box){ 0, 0, PH, PW };                /* no app window: the whole screen */
-    Window r, par, *kids = NULL;
-    unsigned int n = 0;
-    if (!XQueryTree(dpy, root, &r, &par, &kids, &n)) return pr;
-    for (int i = (int)n - 1; i >= 0; i--) {
-        XWindowAttributes wa;
-        if (!XGetWindowAttributes(dpy, kids[i], &wa) || wa.map_state != IsViewable || wa.class == InputOnly) continue;
-        /* with the X border, like the window-change boxes (top_get): without it
-         * the flash of a newly shown window missed its 4 px border strip, so its
-         * stale area stayed and the cleanup flashed all of it again (the
-         * overview/app grid took 3 GC16 passes, ~2 s, to settle) */
-        int bw2 = 2 * wa.border_width;
-        if (x < wa.x || x >= wa.x + wa.width + bw2 || y < wa.y || y >= wa.y + wa.height + bw2) continue;
-        Window c = find_client(dpy, kids[i], 2);
-        if (!c) continue;               /* unnamed helper window: look below */
-        pr = profile_for(win_class(dpy, c));
-        *win = box_clip((box){ wa.x, wa.y, wa.x + wa.width + bw2, wa.y + wa.height + bw2 }, (box){ 0, 0, PH, PW });
-        break;
-    }
-    if (kids) XFree(kids);
-    return pr;
-}
-
-/* is the active window an ink app? (re-read on _NET_ACTIVE_WINDOW changes) */
+/* is the active window an ink app? (the "active" hint) */
 static int ink_window;
-static void check_active(Display *dpy, Window root)
-{
-    static Atom act;
-    if (!act) act = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False);
-    ink_window = 0;
-    Atom type; int fmt; unsigned long n, after; unsigned char *data = NULL;
-    if (XGetWindowProperty(dpy, root, act, 0, 1, False, XA_WINDOW, &type, &fmt, &n, &after, &data) != Success)
-        return;
-    Window w = (n == 1 && data) ? *(Window *)data : None;
-    if (data) XFree(data);
-    if (w) {
-        const char *cls = win_class(dpy, w);
-        ink_window = profile_for(cls)->ink;
-        if (verbose) fprintf(stderr, "active window %s -> ink %d\n", cls, ink_window);
-    }
-}
-
 /* Wayland source: the windows glassine-swayd reports (apps/app/active FIFO lines,
  * portrait px, bottom to top) stand in for the X tree */
 static box wl_area;                     /* the workspace area: above it, the bar */
@@ -3635,19 +3345,6 @@ static int pages_at(box r)
  * every page turn a dithered DU). */
 static int touch_fd = -1, touch_down;
 static motion mo;
-/* pointer parking: X moves the core pointer to every tap and leaves it there, so
- * the app sees a mouse resting on the tapped button -> hover tooltips/highlights
- * that stay until the next tap elsewhere. PARK_DELAY_MS after a finger
- * lifts (the tap's own release must reach the app first) the pointer is warped
- * onto a 1x1 InputOnly override-redirect window in the bottom-right corner,
- * raised above everything, so no app gets a hover. Pen and mouse hover unchanged. */
-#define PARK_DELAY_MS 150
-/* default off : dropdowns became unreliable to use by touch — the warp
- * reaches GTK while a combo's popup is opening/grabbing, and the selection tap
- * gets lost. Tooltips-after-taps return; FIFO park=on brings it back. */
-static int park_on = 0;
-static int64_t park_at;
-static Window park_win;
 static int touch_xmax = 1, touch_ymax = 1;
 /* the first finger's position for epd-motion, in screen heights: touch x is
  * taken as the short side (1404/1872 of a height) — a rotated panel misjudges
@@ -3747,7 +3444,7 @@ static int touch_read(void)
                  * "still" in every run */
                 if (e->value) touch_slot = 0;
                 pol_tap(&pol, now_ms(), e->value, touch_xmax > 0 ? tv_nx * pol.W / touch_xmax : 0, touch_ymax > 0 ? tv_ny * pol.H / touch_ymax : 0);
-                if (touch_down && !e->value) { park_at = now_ms() + PARK_DELAY_MS; mo_up(&mo, now_ms()); }
+                if (touch_down && !e->value) mo_up(&mo, now_ms());
                 touch_down = e->value;
             } else if (e->type == EV_ABS && e->code == ABS_MT_SLOT && e->value > 0 && touch_down) {
                 mo_pinch(&mo, now_ms());                        /* 2nd finger: pinch */
@@ -3854,19 +3551,6 @@ static int act_read(void)
     if (wheel_seen) pol_wheel(&pol, now_ms());
     return any;
 }
-static void park(Display *dpy, Window root, int W, int H)
-{
-    if (!park_win) {
-        XSetWindowAttributes a = { .override_redirect = True };
-        park_win = XCreateWindow(dpy, root, W - 1, H - 1, 1, 1, 0, 0, InputOnly, CopyFromParent,
-                                 CWOverrideRedirect, &a);
-        XMapWindow(dpy, park_win);
-    }
-    XRaiseWindow(dpy, park_win);
-    XWarpPointer(dpy, None, root, 0, 0, 0, 0, W - 1, H - 1);
-    XFlush(dpy);
-}
-
 /* the finger's speed the policy sees (pol_finger: its lift starts the fling
  * decay): 0 unless the motion estimate says moving and the finger moved in the
  * last MO_FRESH_MS */
@@ -4299,103 +3983,8 @@ static void eng_close(void)
     eng = NULL;
 }
 
-static int xerr(Display *d, XErrorEvent *e) { (void)d; (void)e; return 0; }
-
-/* ---- top-level windows (root children) for pol_window ------------------------
- * Their last known area: an UnmapNotify carries none, and the window may be
- * destroyed before we could ask. InputOnly windows (xfwm4's helpers, our own
- * park window) show nothing and are left out. */
-#define MAXTOP 256
-static struct { Window w; box b; int mapped, popup; } tops[MAXTOP];
-static int ntops;
-
-static int top_find(Window w)
-{
-    for (int i = 0; i < ntops; i++) if (tops[i].w == w) return i;
-    return -1;
-}
-
-static int top_get(Display *dpy, Window w)
-{
-    int i = top_find(w);
-    if (i >= 0) return i;
-    XWindowAttributes wa;
-    if (!XGetWindowAttributes(dpy, w, &wa) || wa.class == InputOnly) return -1;
-    if (ntops == MAXTOP) {                      /* forget an unmapped one */
-        for (i = 0; i < ntops && tops[i].mapped; i++) ;
-        if (i == ntops) return -1;
-        tops[i] = tops[--ntops];
-    }
-    int bw = wa.border_width;
-    tops[ntops].w = w;
-    tops[ntops].b = (box){ wa.x, wa.y, wa.x + wa.width + 2 * bw, wa.y + wa.height + 2 * bw };
-    tops[ntops].mapped = wa.map_state != IsUnmapped;
-    tops[ntops].popup = wa.override_redirect;
-    return ntops++;
-}
-
 static int settling;                    /* see settle_hold */
 static int64_t settle_t0, settle_dmg;
-
-/* a dialog (WM_TRANSIENT_FOR, on the window or -- xfwm4 frames -- a child):
- * not tiled, nothing to wait for; its first paint stays fast */
-static int is_transient(Display *dpy, Window w)
-{
-    Window tf, r, par, *ch = NULL;
-    unsigned n = 0;
-    if (XGetTransientForHint(dpy, w, &tf)) return 1;
-    if (!XQueryTree(dpy, w, &r, &par, &ch, &n)) return 0;
-    int t = 0;
-    for (unsigned i = 0; i < n && !t; i++) t = XGetTransientForHint(dpy, ch[i], &tf);
-    if (ch) XFree(ch);
-    return t;
-}
-
-/* a root child's event: its area goes to the policy when what is on screen changes */
-static void top_event(Display *dpy, const XEvent *ev)
-{
-    int64_t t = now_ms();
-    if (ev->type == DestroyNotify) {
-        int i = top_find(ev->xdestroywindow.window);
-        if (i >= 0) tops[i] = tops[--ntops];
-    } else if (ev->type == MapNotify) {
-        int i = top_get(dpy, ev->xmap.window);
-        if (i < 0) return;
-        tops[i].mapped = 1;
-        /* a popup/menu appearing: no flash (it would blink every menu ~0.6 s
-         * after it opened) but a fast first paint; where it disappears
-         * again, one GC16 partial */
-        tops[i].popup = ev->xmap.override_redirect;
-        if (!tops[i].popup) {
-            pol_window(&pol, tops[i].b, t);
-            /* a new window: xfwm4 places it, glassine-winfit tiles it (and resizes
-             * the others), its app draws -- reads wait until that is over, as
-             * after a workspace switch: one update instead of each half state */
-            if (!pen_inking && !is_transient(dpy, ev->xmap.window)) {
-                settling = 1; settle_t0 = settle_dmg = t;
-                vlog("window mapped: settling\n");
-            }
-        } else pol_popup(&pol, tops[i].b, t);
-    } else if (ev->type == UnmapNotify) {
-        int i = top_find(ev->xunmap.window);
-        if (i < 0 || !tops[i].mapped) return;
-        tops[i].mapped = 0;
-        /* a popup disappearing: one GC16 partial of what it uncovered */
-        if (tops[i].popup) pol_popup_gone(&pol, tops[i].b, t);
-        else pol_window(&pol, tops[i].b, t);
-    } else if (ev->type == ConfigureNotify) {
-        const XConfigureEvent *c = &ev->xconfigure;
-        int i = top_get(dpy, c->window);
-        if (i < 0) return;
-        box nb = { c->x, c->y, c->x + c->width + 2 * c->border_width, c->y + c->height + 2 * c->border_width };
-        box ob = tops[i].b;
-        tops[i].b = nb;
-        if (tops[i].mapped && memcmp(&ob, &nb, sizeof nb)) {
-            pol_window(&pol, ob, t);
-            pol_window(&pol, nb, t);
-        }
-    }
-}
 
 static void vlog(const char *fmt, ...)
 {
@@ -4442,9 +4031,8 @@ static void refresh_note(const action *a)
     if (t0 > gst.max) gst.max = t0;
 }
 
-/* one of the policy's decisions; fr: a grab's own frame (paint_frame's), else
- * the grab reads the source */
-static void act_one(Display *dpy, Window root, const action *a, const frame *fr)
+/* one of the policy's decisions */
+static void act_one(const action *a)
 {
     switch (a->kind) {
     case A_SEND:     pthread_mutex_lock(&buf_mu);
@@ -4455,9 +4043,8 @@ static void act_one(Display *dpy, Window root, const action *a, const frame *fr)
                      pthread_mutex_unlock(&buf_mu); break;
     case A_GRAB:
     case A_GRAB_ALL:
-        if (fr) { pthread_mutex_lock(&buf_mu); commit(fr, a->kind == A_GRAB_ALL, C_ALL); pthread_mutex_unlock(&buf_mu); }
-        else if (a->kind == A_GRAB) grab(dpy, root, a->b, 0, NULL);
-        else { boxlist ignore = {0}; grab(dpy, root, a->b, 1, &ignore); }
+        if (a->kind == A_GRAB) grab(a->b, 0, NULL);
+        else { boxlist ignore = {0}; grab(a->b, 1, &ignore); }
         break;
     case A_CUT:      pthread_mutex_lock(&buf_mu); set_cut(a->n); pthread_mutex_unlock(&buf_mu); break;
     case A_BANNER:   boost_set(0);           /* suspend follows: no clocks held up */
@@ -4487,17 +4074,13 @@ static void act_one(Display *dpy, Window root, const action *a, const frame *fr)
  * after a grab was queued (dfr_ink) is kept by that grab: its commit leaves
  * those boxes as the pen drew them (commit with C_ALL copies the values, so
  * the kept pixels are the pen's), while a grab queued after the ink (the ink
- * cleanup) replaces it as always. A grab from paint_frame keeps a copy of
- * its frame. Costs no panel time: the GC16 behind the grab could not start
- * before the update anyway. A paint_frame over a waiting action runs the
- * waiting actions over its area (and what holds them up) at once; a full
- * queue, sleep or DFR_MAX_MS of waiting run them all (as before). */
+ * cleanup) replaces it as always. Costs no panel time: the GC16 behind the
+ * grab could not start before the update anyway. A full queue, sleep or
+ * DFR_MAX_MS of waiting run them all. */
 #define DFR_MAX_MS 2000
 #define DFR_MAX 96
 struct dent {
     action a;
-    frame fr;               /* (g: a grab's own frame, a copy; else NULL) */
-    const frame *ext;       /* (while queued from paint_frame: its frame, not yet copied) */
     unsigned list, id;      /* the action list it came in; its own id */
     int64_t t;              /* queued */
 };
@@ -4551,29 +4134,20 @@ static void frame_keep(frame *f, unsigned after)
         }
     }
 }
-static void act_waited(Display *dpy, Window root, struct dent *d)
+static void act_waited(struct dent *d)
 {
     const action *a = &d->a;
     if (is_grab(a)) {
-        if (d->fr.g) {
-            pthread_mutex_lock(&buf_mu);
-            frame_keep(&d->fr, d->id);
-            commit(&d->fr, a->kind == A_GRAB_ALL, C_ALL);
-            pthread_mutex_unlock(&buf_mu);
-        } else {
-            boxlist ignore = {0};
-            grab_k(dpy, root, a->b, a->kind == A_GRAB_ALL, a->kind == A_GRAB_ALL ? &ignore : NULL, d->id);
-        }
+        boxlist ignore = {0};
+        grab_k(a->b, a->kind == A_GRAB_ALL, a->kind == A_GRAB_ALL ? &ignore : NULL, d->id);
         return;
     }
-    act_one(dpy, root, a, NULL);
+    act_one(a);
 }
 
-/* run what may run now, in order. force: ignore the claims of all (1), or
- * of those over fb and what holds them up (DFR_AT, fb), never the order.
- * Returns ms until it wants to look again, -1 = nothing waits */
-#define DFR_AT 2
-static int dfr_step_at(Display *dpy, Window root, int force, box fb)
+/* run what may run now, in order. force: ignore the claims of all, never the
+ * order. Returns ms until it wants to look again, -1 = nothing waits */
+static int dfr_step(int force)
 {
     int64_t now = now_ms();
     for (int i = 0; i < dfr.n; i++) {
@@ -4582,21 +4156,12 @@ static int dfr_step_at(Display *dpy, Window root, int force, box fb)
         for (int j = 0; j < i && ok; j++) ok = !dfr_conflict(&dfr.e[j], d);
         if (!ok) continue;
         int64_t w = now - d->t;
-        int fo = force == 1;
-        if (force == DFR_AT) {          /* over fb, or ahead of one that is (in a chain): needed */
-            static unsigned char need[DFR_MAX];
-            for (int k = dfr.n - 1; k >= i; k--) {
-                need[k] = dfr_meets(&dfr.e[k], fb);
-                for (int m = k + 1; m < dfr.n && !need[k]; m++) need[k] = need[m] && dfr_conflict(&dfr.e[k], &dfr.e[m]);
-            }
-            fo = need[i];
-        }
-        if (!fo && is_grab(&d->a) && grab_busy(d->a.b)) {
+        if (!force && is_grab(&d->a) && grab_busy(d->a.b)) {
             if (w < DFR_MAX_MS) continue;
             dfr.forced++;
             fprintf(stderr, "glassine-epdd-desktop: a grab waited %lld ms for the engine's claim: run now\n", (long long)w);
         }
-        if (is_grab(&d->a) && (d->fr.g || !d->ext) && w > 0) {
+        if (is_grab(&d->a) && w > 0) {
             dfr.ms_sum += (unsigned long)w;
             if ((unsigned long)w > dfr.ms_max) dfr.ms_max = (unsigned long)w;
             vlog("grab %d,%d-%d,%d after the claim: %lld ms\n", d->a.b.x0, d->a.b.y0, d->a.b.x1, d->a.b.y1, (long long)w);
@@ -4605,9 +4170,7 @@ static int dfr_step_at(Display *dpy, Window root, int force, box fb)
         memmove(d, d + 1, (size_t)(dfr.n - i - 1) * sizeof *d);
         dfr.n--;
         i = -1;                 /* (from the start: what it held up may run now) */
-        if (c.ext && !c.fr.g) act_one(dpy, root, &c.a, c.ext);      /* (ran in its own call: no copy) */
-        else act_waited(dpy, root, &c);
-        free(c.fr.g);
+        act_waited(&c);
     }
     if (!dfr.n) {
         pthread_mutex_lock(&buf_mu);
@@ -4618,16 +4181,14 @@ static int dfr_step_at(Display *dpy, Window root, int force, box fb)
     }
     return 2;
 }
-static int dfr_step(Display *dpy, Window root, int force) { return dfr_step_at(dpy, root, force, (box){ 0, 0, 0, 0 }); }
 
 /* one action of list L: a cut at once; anything else queued, then run if
- * nothing holds it up (the usual case: at once). fr: paint_frame's frame for
- * a grab, copied only if it has to wait */
-static void dfr_do(Display *dpy, Window root, const action *a, const frame *fr, unsigned L)
+ * nothing holds it up (the usual case: at once) */
+static void dfr_do(const action *a, unsigned L)
 {
-    if (a->kind == A_CUT) { act_one(dpy, root, a, NULL); return; }
-    if (!dfr.n && !(is_grab(a) && grab_busy(a->b))) { act_one(dpy, root, a, is_grab(a) ? fr : NULL); return; }   /* (nothing waits) */
-    if (dfr.n == DFR_MAX) { dfr.forced++; dfr_step(dpy, root, 1); }
+    if (a->kind == A_CUT) { act_one(a); return; }
+    if (!dfr.n && !(is_grab(a) && grab_busy(a->b))) { act_one(a); return; }   /* (nothing waits) */
+    if (dfr.n == DFR_MAX) { dfr.forced++; dfr_step(1); }
     if (!dfr.n) {
         dfr.waits++;
         pthread_mutex_lock(&buf_mu);
@@ -4637,25 +4198,15 @@ static void dfr_do(Display *dpy, Window root, const action *a, const frame *fr, 
     }
     unsigned id = ++dfr.ids;
     __atomic_store_n(&dfr_seq, id, __ATOMIC_RELEASE);
-    dfr.e[dfr.n++] = (struct dent){ .a = *a, .ext = is_grab(a) ? fr : NULL, .list = L, .id = id, .t = now_ms() };
-    dfr_step(dpy, root, 0);
-    for (int i = 0; i < dfr.n; i++)             /* still waiting: its frame copied now */
-        if (dfr.e[i].id == id && dfr.e[i].ext) {
-            const frame *f = dfr.e[i].ext;
-            frame c = *f;
-            if (!(c.g = malloc((size_t)f->w * f->h))) { dfr.forced++; dfr_step(dpy, root, 1); return; }
-            for (int r = 0; r < f->h; r++) memcpy(c.g + (size_t)r * f->w, f->g + (size_t)r * f->s, (size_t)f->w);
-            c.s = f->w;
-            dfr.e[i].fr = c;
-            dfr.e[i].ext = NULL;
-        }
+    dfr.e[dfr.n++] = (struct dent){ .a = *a, .list = L, .id = id, .t = now_ms() };
+    dfr_step(0);
 }
 
 /* carry out the policy's decisions, in order (a grab over an unclaimed update: see dfr) */
-static void run_actions(Display *dpy, Window root, const actions *o)
+static void run_actions(const actions *o)
 {
     unsigned L = ++dfr.lists;
-    for (int i = 0; i < o->n; i++) dfr_do(dpy, root, &o->a[i], NULL, L);
+    for (int i = 0; i < o->n; i++) dfr_do(&o->a[i], L);
 }
 
 /* the main loop's damage: the part over a waiting action's area is held
@@ -4690,91 +4241,17 @@ static void dfr_split(boxlist *pend, boxlist *hold)
     }
 }
 
-/* ---- impostors ----------------------------------------------------------------
- * A client that knows what is about to appear hands the pixels over before X has
- * them: "impostor X Y W H FILE" on the FIFO (glassine-shell's popups, whose
- * last rendering it keeps; ~250 ms tap -> ink the X way). FILE: raw a8r8g8b8,
- * W*H, portrait screen rect X,Y,W,H; alpha 0 = not part of the (shaped) window,
- * the panel keeps what it shows there. Only under /run/user/ (the FIFO is
- * world-writable). The pixels go to the panel at once as a popup's first paint
- * (pol_popup: dithered DU, the GC16 of the real greys right behind — its
- * re-read comes from the impostor, not from X, which has no popup yet). They
- * are then what the panel shows: X's real window arrives as ordinary damage and
- * only pixels that differ get painted. What X never confirms (closed
- * meanwhile, the client died) is re-read IMP_CHECK_MS later, like damage.
- * Same grey as the compositor: luma, then the gamma LUT. */
-#define IMP_CHECK_MS 800
-static boxlist imp_check;
-static int64_t imp_check_at;
-/* converted impostors (panel-order grey + shape mask) by file: a client
- * rewrites its file only when the pixels change, so opening the same popup
- * again skips the read and the conversion (~27 of ~47 ms) */
-#define IMP_CACHE 4
-static struct { char path[100]; struct timespec mt; int w, h; uint8_t *g, *m; int64_t used; } imc[IMP_CACHE];
-
-/* the impostor's panel-order grey (into g) and mask, from the cache or the file; -1 on failure */
-static int imp_load(const char *path, int w, int h, uint8_t *g, const uint8_t **mask, int64_t *t_file, int *cached)
-{
-    size_t n = (size_t)w * h;
-    struct stat sb;
-    if (stat(path, &sb) || sb.st_size != (off_t)(n * 4)) return -1;
-    int k = -1, lru = 0;
-    for (int i = 0; i < IMP_CACHE; i++) {
-        if (!strcmp(imc[i].path, path)) k = i;
-        if (imc[i].used < imc[lru].used) lru = i;
-    }
-    if (k >= 0 && imc[k].g && imc[k].w == w && imc[k].h == h &&
-        imc[k].mt.tv_sec == sb.st_mtim.tv_sec && imc[k].mt.tv_nsec == sb.st_mtim.tv_nsec) {
-        memcpy(g, imc[k].g, n);
-        *mask = imc[k].m;
-        *cached = 1;
-        imc[k].used = now_ms();
-        return 0;
-    }
-    if (k < 0) k = lru;
-    free(imc[k].g); free(imc[k].m);
-    memset(&imc[k], 0, sizeof imc[k]);
-    int64_t t0 = now_ms();
-    uint32_t *px = malloc(n * 4);
-    FILE *f = px ? fopen(path, "rb") : NULL;
-    int ok = f && fread(px, 4, n, f) == n;
-    if (f) fclose(f);
-    *t_file = now_ms() - t0;
-    /* row by row, then turned in tiles (a per-pixel column walk of the
-     * source took ~150 ms for the quick settings card, a cache miss a pixel);
-     * alpha 0 as a mask, turned the same way */
-    uint8_t *pg = ok ? malloc(n) : NULL, *pm = pg ? malloc(n) : NULL, *m = pm ? malloc(n) : NULL;
-    if (!m) { free(pg); free(pm); free(px); return -1; }
-    for (int r = 0; r < h; r++) {
-        const uint32_t *row = px + (size_t)r * w;
-        comp_grey_row(lut, row, pg + (size_t)r * w, w);
-        for (int i = 0; i < w; i++) pm[(size_t)r * w + i] = !(row[i] >> 24);
-    }
-    free(px);
-    comp_rotate(pg, g, w, h);
-    comp_rotate(pm, m, w, h);
-    free(pm);
-    memcpy(pg, g, n);                           /* the cache's copy */
-    snprintf(imc[k].path, sizeof imc[k].path, "%s", path);
-    imc[k].mt = sb.st_mtim; imc[k].w = w; imc[k].h = h;
-    imc[k].g = pg; imc[k].m = m;
-    imc[k].used = now_ms();
-    *mask = m;
-    *cached = 0;
-    return 0;
-}
-
 /* the dead band's true frames, here (not in the dispatch: the pen, a settle
  * wait): what in them differs from the panel goes to the policy, which cleans
  * it at the cleanup's usual time. A run's own GC16 may cover it all: then
  * nothing extra is sent. Asleep or paused nothing is read: wake and
  * resume compare the whole frame */
-static void true_frames(Display *dpy, Window root, boxlist *pend, int64_t *first_dmg, int64_t t)
+static void true_frames(boxlist *pend, int64_t *first_dmg, int64_t t)
 {
     boxlist ch = {0};
     if (pol.state != S_PAUSED && pol.state != S_ASLEEP) {
         frame fr[MAXBOX];
-        for (int i = 0; i < wl_true.n; i++) fr[i] = snap(dpy, root, wl_true.b[i], src_fb);
+        for (int i = 0; i < wl_true.n; i++) fr[i] = snap(wl_true.b[i]);
         pthread_mutex_lock(&buf_mu);
         for (int i = 0; i < wl_true.n; i++) if (fr[i].g) scan_job(&fr[i], 0, &ch);
         pthread_mutex_unlock(&buf_mu);
@@ -4790,45 +4267,8 @@ static void true_frames(Display *dpy, Window root, boxlist *pend, int64_t *first
     wl_true.n = 0;
 }
 
-/* Pixels that don't come from X (an impostor, a workspace snapshot) to the
- * panel, as a burst of their own: popup = a popup's paint of the whole frame
- * (no scan: a partial update moves only pixels that change anyway), else the
- * changed pixels scanned and sized like any burst. The policy's re-reads
- * (A_GRAB) take the frame's pixels: X doesn't have them yet. The frame's area
- * is re-read from X IMP_CHECK_MS later, like damage (whatever X never
- * confirms). Returns when the commit was done (timing). */
-static int64_t paint_frame(Display *dpy, Window root, const frame *fr, int popup, actions *out)
-{
-    if (dfr_over(fr->b)) { dfr.forced++; dfr_step_at(dpy, root, DFR_AT, fr->b); }     /* a newer content over a waiting action: that first */
-    burst_in in = { .now = now_ms(), .pwin = fr->b, .pm = PM_AUTO };
-    if (popup) {
-        list_add(&in.ch, fr->b);
-        pol_popup(&pol, fr->b, in.now);
-    } else {
-        pthread_mutex_lock(&buf_mu);
-        scan(fr, 0, &in.ch);
-        pthread_mutex_unlock(&buf_mu);
-    }
-    out->n = 0;
-    pol.melt = __atomic_load_n(&epd_settle_melt, __ATOMIC_RELAXED);
-    int how = pol_burst(&pol, &in, out);
-    dz_prep(fr, 1, how);
-    pthread_mutex_lock(&buf_mu);
-    commit(fr, 0, how);
-    pthread_mutex_unlock(&buf_mu);
-    dz_prep_drop();
-    int64_t t_commit = now_ms();
-    unsigned L = ++dfr.lists;
-    for (int i = 0; i < out->n; i++) dfr_do(dpy, root, &out->a[i], fr, L);     /* (a grab: the real greys, ours, after the claim) */
-    out->n = 0;
-    if (!imp_check.n) imp_check_at = now_ms() + IMP_CHECK_MS;
-    list_add(&imp_check, fr->b);
-    return t_commit;
-}
-
 /* the mouse pointer's own paint (see ptr_cb): where it was and where it is
- * now, read (with the stamp), scanned and painted as pol_pointer says, like
- * paint_frame. Only the newest place: a 125 Hz mouse is folded to what the
+ * now, read (with the stamp), scanned and painted as pol_pointer says. Only the newest place: a 125 Hz mouse is folded to what the
  * engine takes (the area free, PTR_MIN_MS apart). Returns ms until it wants
  * to look again (-1: nothing waits; the pen's end wakes the loop itself) */
 static int ptr_step(int64_t now)
@@ -4851,7 +4291,7 @@ static int ptr_step(int64_t now)
     }
     frame fr[2];
     boxlist ch = {0};
-    for (int i = 0; i < u.n; i++) fr[i] = snap(NULL, None, u.b[i], 0);
+    for (int i = 0; i < u.n; i++) fr[i] = snap(u.b[i]);
     pthread_mutex_lock(&buf_mu);
     for (int i = 0; i < u.n; i++) if (fr[i].g) scan(&fr[i], 0, &ch);
     pthread_mutex_unlock(&buf_mu);
@@ -4865,7 +4305,7 @@ static int ptr_step(int64_t now)
         cm_motion = 0;
         pthread_mutex_unlock(&buf_mu);
         dz_prep_drop();
-        run_actions(NULL, None, &out);
+        run_actions(&out);
         ptr_paints++;
     }
     for (int i = 0; i < u.n; i++) fbuf_put(fr[i].g);
@@ -4876,60 +4316,9 @@ static int ptr_step(int64_t now)
     return -1;
 }
 
-static void impostor(Display *dpy, Window root, const char *cmd, actions *out)
-{
-    int x, y, w, h;
-    char path[100];
-    if (sscanf(cmd, "impostor %d %d %d %d %99s", &x, &y, &w, &h, path) != 5) return;
-    if (strncmp(path, "/run/user/", 10) || strstr(path, "..")) { fprintf(stderr, "glassine-epdd-desktop: impostor: bad path\n"); return; }
-    if (w <= 0 || h <= 0 || x < 0 || y < 0 || x + w > pol.W || y + h > pol.H) return;
-    if (pen_inking || pol.state == S_PAUSED || pol.state == S_ASLEEP) return;
-    int64_t t0 = now_ms(), t_file = 0;
-    box b = { x, y, x + w, y + h };
-    frame fr = { b, PW - b.y1, b.y1 - b.y0, b.x1 - b.x0, fbuf_get((size_t)w * h), b.y1 - b.y0 };
-    const uint8_t *mr;
-    int cached = 0;
-    if (!fr.g || imp_load(path, w, h, fr.g, &mr, &t_file, &cached) < 0) {
-        fbuf_put(fr.g);
-        fprintf(stderr, "glassine-epdd-desktop: impostor: cannot read %s\n", path);
-        return;
-    }
-    int64_t t_load = now_ms();
-    pthread_mutex_lock(&buf_mu);
-    for (int ppx = b.x0; ppx < b.x1; ppx++) {       /* outside the shape: what the panel shows */
-        size_t o = (size_t)(ppx - b.x0) * fr.w;
-        const uint8_t *sh = shadow + (size_t)ppx * PW + fr.bx0;
-        for (int i = 0; i < fr.w; i++) if (mr[o + i]) fr.g[o + i] = sh[i];
-    }
-    pthread_mutex_unlock(&buf_mu);
-    int64_t t_fill = now_ms();
-    int64_t t_commit = paint_frame(dpy, root, &fr, 1, out);
-    int64_t t_end = now_ms();
-    vlog("impostor %dx%d+%d+%d %s: %lld ms (file %lld, load %lld, fill %lld, commit %lld, updates %lld)\n", w, h, x, y,
-         cached ? "cached" : "converted", (long long)(t_end - t0), (long long)t_file, (long long)(t_load - t0),
-         (long long)(t_fill - t_load), (long long)(t_commit - t_fill), (long long)(t_end - t_commit));
-    fbuf_put(fr.g);
-}
-
-/* ---- workspace snapshots --------------------------------------------------------
- * xfwm4 unmaps the windows of the workspaces not shown, and X drops their
- * pixels: after a switch every app repaints, one after another, and the panel
- * follows window by window. Leaving a workspace, the panel buffer (what it shows
- * of it) is kept; switching back, it is painted at once (as the burst of a
- * window change: sized, no motion run, the ghost cleanup after) and the apps'
- * repaints then only correct what changed meanwhile. The switch is seen as
- * _NET_CURRENT_DESKTOP changing on the root, from whoever asked for it. A
- * change of the number of workspaces drops the snapshots (glassine-shell
- * renumbers them). */
-#define MAXDESK 16
-static uint8_t *desk_snap[MAXDESK];
-static int cur_desk = -1, n_desk = -1;
-/* After a snapshot paint X is not read until the apps are done: a window just
- * mapped shows the wallpaper until its app has drawn, and every such half state
- * differs from the snapshot (a switch back to Firefox painted ~15
- * updates over 2 s, snapshot or not). Reads wait until no damage came for
- * SETTLE_QUIET_MS, at most SETTLE_MAX_MS after the switch; then one read, and
- * only what really differs from the snapshot is painted. */
+/* The settle (a new app window, "moment", "rotate"): reads wait until the apps
+ * are done, so no half state is painted: until no damage came for
+ * SETTLE_QUIET_MS, at most SETTLE_MAX_MS after it began; then one read. */
 #define SETTLE_QUIET_MS 200
 #define SETTLE_MAX_MS 1500
 #define SETTLE_MIN_AREA (64 * 64)       /* smaller damage does not count as a repaint */
@@ -4986,95 +4375,6 @@ static int settle_timeout(int64_t now)
     if (!settling) return -1;
     int64_t a = settle_dmg + settle_quiet(), b = settle_t0 + settle_max(), dt = (a < b ? a : b) - now;
     return dt < 0 ? 0 : (int)dt;
-}
-
-/* ---- tile handle drags ------------------------------------------------------
- * dragging a glassine-winfit handle moved its X window on every step; each
- * step became an X read and a GC16 partial (~0.5 s of waveform per step, piling
- * up), and the release (windows resized, the handle placed) a flash, two
- * partials and a full GC16 later. The handle only slides along one axis and
- * looks the same wherever it is, so glassine-epdd-desktop paints it itself:
- * drag start XID X Y W H winfit has drawn the dragged look: those pixels
- * are the bar; reads leave the handle window out
- * from now on (the tiles' gap shows through at its
- * X place) and show the bar where it is dragged
- * drag move X Y the bar's new place: one read of old + new place,
- * dithered DU (A2 on the engine)
- * drag end winfit resizes the windows and puts the handle
- * at its end place in X: like a workspace switch,
- * reads wait until X is quiet, then ONE GC16 partial
- * winfit only does this when the root carries _GLASSINE_EPDD_DRAG (set here while
- * compositing: without it reads cannot leave a window out). A drag nobody ends
- * (winfit died) ends by itself after DRAG_IDLE_MS. */
-#define DRAG_IDLE_MS 10000
-
-static void drag_end(void)
-{
-    if (!dg.on) return;
-    dg.on = 0;
-    pol_motion(&pol, 0);
-    comp_skip(cm, 0);
-    fbuf_put(dg.bar.g);
-    dg.bar.g = NULL;
-    settling = 1;
-    settle_t0 = settle_dmg = now_ms();
-}
-
-static void drag_move(Display *dpy, Window root, int x, int y)
-{
-    box nb = { x, y, x + (dg.cur.x1 - dg.cur.x0), y + (dg.cur.y1 - dg.cur.y0) };
-    if (nb.x0 == dg.cur.x0 && nb.y0 == dg.cur.y0) return;
-    box u = box_clip(box_union(dg.cur, nb), (box){ 0, 0, DisplayWidth(dpy, DefaultScreen(dpy)), DisplayHeight(dpy, DefaultScreen(dpy)) });
-    dg.cur = nb;
-    int64_t t0 = now_ms();
-    frame f = snap(dpy, root, u, src_fb);       /* the gap where it was, the bar where it is */
-    if (!f.g) return;
-    boxlist ch = {0};
-    cm_motion = 1;                              /* (a drag: motion) */
-    dz_prep(&f, 1, C_DITHER);
-    pthread_mutex_lock(&buf_mu);
-    scan(&f, 0, &ch);
-    commit(&f, 0, C_DITHER);
-    cm_motion = 0;
-    pthread_mutex_unlock(&buf_mu);
-    dz_prep_drop();
-    fbuf_put(f.g);
-    list_fold(&ch, 3);
-    actions o = {0};
-    for (int i = 0; i < ch.n && o.n < MAXACT; i++) o.a[o.n++] = (action){ A_SEND, ch.b[i], WF_DU, M_PART, 0 };
-    run_actions(dpy, root, &o);
-    vlog("drag %d,%d: %lld ms\n", x, y, (long long)(now_ms() - t0));
-}
-
-/* the FIFO's "drag ..." lines (several may come in one read: the last move wins) */
-static void drag_cmd(Display *dpy, Window root, char *cmd)
-{
-    int mv = 0, mx = 0, my = 0;
-    for (char *l = strtok(cmd, "\n"); l; l = strtok(NULL, "\n")) {
-        unsigned long xid; int x, y, w, h;
-        if (sscanf(l, "drag start %lx %d %d %d %d", &xid, &x, &y, &w, &h) == 5 && cm && w > 0 && h > 0) {
-            if (dg.on) drag_end();
-            mv = 0;
-            box b = box_clip((box){ x, y, x + w, y + h }, (box){ 0, 0, DisplayWidth(dpy, DefaultScreen(dpy)), DisplayHeight(dpy, DefaultScreen(dpy)) });
-            if (box_empty(b)) continue;
-            dg.bar = snap(dpy, root, b, src_fb);        /* before dg.on: X's pixels */
-            if (!dg.bar.g) continue;
-            dg.win = (Window)xid;
-            dg.cur = dg.orig = b;
-            dg.on = 1;
-            pol_motion(&pol, 1);
-            comp_skip(cm, dg.win);
-            vlog("drag start %dx%d+%d+%d\n", w, h, x, y);
-        } else if (sscanf(l, "drag move %d %d", &x, &y) == 2 && dg.on) {
-            mv = 1; mx = x; my = y;
-        } else if (!strncmp(l, "drag end", 8)) {
-            if (mv) { drag_move(dpy, root, mx, my); mv = 0; }
-            drag_end();
-            vlog("drag end\n");
-        }
-        dg.last = now_ms();
-    }
-    if (mv) drag_move(dpy, root, mx, my);
 }
 
 /* the FIFO's window hints, Wayland source only : what top_event
@@ -5178,52 +4478,6 @@ static ssize_t hint_cmd(char *cmd)
     return (ssize_t)rl;
 }
 
-static long root_card(Display *dpy, Window root, Atom a)
-{
-    Atom type; int fmt; unsigned long n, after; unsigned char *data = NULL;
-    long v = -1;
-    if (XGetWindowProperty(dpy, root, a, 0, 1, False, XA_CARDINAL, &type, &fmt, &n, &after, &data) == Success &&
-        n == 1 && data)
-        v = *(long *)data;
-    if (data) XFree(data);
-    return v;
-}
-
-static void desk_forget(void)
-{
-    for (int i = 0; i < MAXDESK; i++) { free(desk_snap[i]); desk_snap[i] = NULL; }
-}
-
-static void desk_changed(Display *dpy, Window root, Atom cur_a, Atom num_a, actions *out)
-{
-    long nd = root_card(dpy, root, num_a), d = root_card(dpy, root, cur_a);
-    if (nd != n_desk) {
-        if (n_desk >= 0) vlog("workspaces: %ld (were %d): snapshots dropped\n", nd, n_desk);
-        desk_forget();
-        n_desk = (int)nd;
-    }
-    if (d == cur_desk) return;
-    int64_t t0 = now_ms();
-    int old = cur_desk;
-    cur_desk = (int)d;
-    if (old < 0 || old >= MAXDESK || d < 0 || d >= MAXDESK) return;
-    if (pol.state == S_PAUSED || pol.state == S_ASLEEP) return;
-    /* the one left: as the panel shows it */
-    if (!desk_snap[old] && !(desk_snap[old] = malloc(sizeof shadow))) return;
-    pthread_mutex_lock(&buf_mu);
-    memcpy(desk_snap[old], shadow, sizeof shadow);
-    pthread_mutex_unlock(&buf_mu);
-    if (!desk_snap[d] || pen_inking) { vlog("workspace %d -> %ld: no snapshot\n", old, d); return; }
-    /* the whole screen: the frame layout is the panel buffer's */
-    box b = { 0, 0, pol.W, pol.H };
-    frame fr = { b, PW - b.y1, b.y1 - b.y0, b.x1 - b.x0, desk_snap[d], b.y1 - b.y0 };
-    pol_window(&pol, b, t0);                    /* a window change: no run, ghost cleanup after */
-    paint_frame(dpy, root, &fr, 0, out);
-    settling = 1;
-    settle_t0 = settle_dmg = now_ms();
-    vlog("workspace %d -> %ld: snapshot painted, %lld ms\n", old, d, (long long)(now_ms() - t0));
-}
-
 /* our own path (glassine-epdd-desktop, or glassine-epdd-desktop-wl under sway), read again from disk:
  * a freshly deployed binary takes over */
 static void self_path(char *self, size_t n)
@@ -5298,50 +4552,24 @@ int main(int argc, char **argv)
     mo_init(&mo, PW);
     pol.log = vlog;
     if (getenv("GLASSINE_EPDD")) apply_cmd(getenv("GLASSINE_EPDD"));
-    /* the frame source: X (the default), or sway's glassine-epd backend (see wl) */
+    /* the frame source: sway's glassine-epd backend (see wl) */
     const char *srcv = getenv("GLASSINE_EPDD_SRC");
-    int use_wl = srcv && !strcmp(srcv, "wl");
-    Display *dpy = NULL;
-    int scr = 0;
-    Window root = None;
+    if (srcv && strcmp(srcv, "wl"))
+        fprintf(stderr, "glassine-epdd-desktop: GLASSINE_EPDD_SRC=%s: removed (only sway's frames, \"wl\"), ignored\n", srcv);
+    if (getenv("GLASSINE_EPDD_NOCOMP"))
+        fprintf(stderr, "glassine-epdd-desktop: GLASSINE_EPDD_NOCOMP: removed (there is no X compositor), ignored\n");
     int W = PH, H = PW;
-    int dev = 0, derr, fev, ferr;
-    if (use_wl) {
-        wlsrc = malloc((size_t)PW * PH);
-        if (!wlsrc || !(wl = epd_wl_open(NULL, W, H, wl_rect, NULL))) return 1;
-        epd_wl_set_dmabuf(wl, &wl_dma_ops, NULL);
-        epd_wl_set_grey(wl, wl_grey);
-        epd_wl_set_cursor(wl, ptr_cb, NULL);
-        epd_wl_set_hint(wl, wl_hint, NULL);
-        epd_wl_set_luts(wl, lut, lut_lum);
-        band_push();
-        wl_lazy_set(wl_lazy);
-        memset(wlsrc, lut[255], (size_t)PW * PH);  /* until the first frame: white */
-        wl_base = wlsrc;
-    } else {
-    dpy = XOpenDisplay(NULL);
-    if (!dpy) { fprintf(stderr, "glassine-epdd-desktop: cannot open display\n"); return 1; }
-    XSetErrorHandler(xerr);
-    fcntl(ConnectionNumber(dpy), F_SETFD, FD_CLOEXEC);
-    scr = DefaultScreen(dpy);
-    root = RootWindow(dpy, scr);
-    W = DisplayWidth(dpy, scr), H = DisplayHeight(dpy, scr);
-    if (W != PH || H != PW) {
-        fprintf(stderr, "glassine-epdd-desktop: X screen must be portrait %dx%d (got %dx%d) — set fbdev Option \"Rotate\"\n", PH, PW, W, H);
-        return 1;
-    }
-    if (!XDamageQueryExtension(dpy, &dev, &derr) || !XFixesQueryExtension(dpy, &fev, &ferr) ) {
-        fprintf(stderr, "glassine-epdd-desktop: need DAMAGE and XFIXES\n");
-        return 1;
-    }
-
-    /* no pointer sprite: Xorg draws its software cursor into the framebuffer,
-     * which XGetImage hides but /dev/fb0 contains (srccheck: the only 53
-     * differing pixels) — it would show on the panel. It never did before (the
-     * XGetImage path), and on e-ink a pointer that moves with the pen is just a
-     * trail of repaints. Lasts while we are connected. */
-    XFixesHideCursor(dpy, root);
-    }
+    wlsrc = malloc((size_t)PW * PH);
+    if (!wlsrc || !(wl = epd_wl_open(NULL, W, H, wl_rect, NULL))) return 1;
+    epd_wl_set_dmabuf(wl, &wl_dma_ops, NULL);
+    epd_wl_set_grey(wl, wl_grey);
+    epd_wl_set_cursor(wl, ptr_cb, NULL);
+    epd_wl_set_hint(wl, wl_hint, NULL);
+    epd_wl_set_luts(wl, lut, lut_lum);
+    band_push();
+    wl_lazy_set(wl_lazy);
+    memset(wlsrc, lut[255], (size_t)PW * PH);  /* until the first frame: white */
+    wl_base = wlsrc;
     int fb = open("/dev/fb0", O_RDWR | O_CLOEXEC);
     ebc = open("/dev/ebc", O_RDWR | O_CLOEXEC);
     if (ebc >= 0) {
@@ -5398,35 +4626,9 @@ int main(int argc, char **argv)
         sigaction(SIGTERM, &sa, NULL);
         sigaction(SIGINT, &sa, NULL);
     } else { perror("/dev/ebc"); return 1; }
-    if (fb_open(fb) < 0 || wl) src_fb = 0;
-    if (dpy) {
-    Visual *vis = DefaultVisual(dpy, scr);
-    if (vis->red_mask && vis->green_mask && vis->blue_mask) {
-        fb_rsh = __builtin_ctzl(vis->red_mask); fb_gsh = __builtin_ctzl(vis->green_mask); fb_bsh = __builtin_ctzl(vis->blue_mask);
-    }
-    shm_init(dpy, scr, W, H);
-    }
-
     actions out = {0};
     pol_recut(&pol, now_ms(), &out);
-    run_actions(dpy, root, &out);
-    Damage damage = None;
-    XserverRegion parts = None;
-    if (dpy) {
-    XSelectInput(dpy, root, PropertyChangeMask | SubstructureNotifyMask);   /* before comp_open lists the windows */
-    /* the GPU path when X has one; else XDamage on the root. GLASSINE_EPDD_NOCOMP=1: never */
-    cm = comp_open(dpy, root, W, H, PW, PH);
-    if (cm) comp_set_lut(cm, lut);
-    {   /* winfit leaves handle drags to us only while we composite (drag_cmd) */
-        Atom a_drag = XInternAtom(dpy, "_GLASSINE_EPDD_DRAG", False);
-        long one = 1;
-        if (cm) XChangeProperty(dpy, root, a_drag, XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&one, 1);
-        else XDeleteProperty(dpy, root, a_drag);
-    }
-    damage = cm ? None : XDamageCreate(dpy, root, XDamageReportNonEmpty);
-    parts = XFixesCreateRegion(dpy, NULL, 0);
-    }
-
+    run_actions(&out);
     /* root:<panel group> 0660 (video: epd-group.h): the desktop user's "Refresh screen" launcher
      * and sway write it as members of that group (like eink.conf); any other user can't. Made 0600 first so it
      * is never open wider than that; an older image's 0666 FIFO is narrowed too. No such
@@ -5446,37 +4648,9 @@ int main(int argc, char **argv)
         ioctl(fb, FBIOBLANK, FB_BLANK_UNBLANK);
     }
 
-    int xi_op = 0, xi_ev, xi_err, xi_major = 2, xi_minor = 0;
-    Atom net_active = None, net_clients = None, net_desk = None, net_ndesk = None;
-    if (dpy) {
-    {                                   /* the windows already there */
-        Window r, par, *kids = NULL;
-        unsigned int nk = 0;
-        if (XQueryTree(dpy, root, &r, &par, &kids, &nk))
-            for (unsigned int i = 0; i < nk; i++) top_get(dpy, kids[i]);
-        if (kids) XFree(kids);
-    }
-    /* any key or button (keyboards, mice, Onboard's XTEST keys) = is
-     * active: the quiet limit (epd-policy.c min_gap) must not delay typing.
-     * Raw events reach us whoever has the focus; no motion (pen hover would
-     * wake us ~200 times a second). Touch and pen come from evdev below. */
-    if (XQueryExtension(dpy, "XInputExtension", &xi_op, &xi_ev, &xi_err) &&
-        XIQueryVersion(dpy, &xi_major, &xi_minor) == Success) {
-        unsigned char mb[XIMaskLen(XI_LASTEVENT)] = {0};
-        XISetMask(mb, XI_RawKeyPress);
-        XISetMask(mb, XI_RawButtonPress);
-        XIEventMask em = { XIAllMasterDevices, sizeof mb, mb };
-        XISelectEvents(dpy, root, &em, 1);
-    } else xi_op = 0;
-    net_active = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False);
-    net_clients = XInternAtom(dpy, "_NET_CLIENT_LIST", False);
-    net_desk = XInternAtom(dpy, "_NET_CURRENT_DESKTOP", False);
-    net_ndesk = XInternAtom(dpy, "_NET_NUMBER_OF_DESKTOPS", False);
-    desk_changed(dpy, root, net_desk, net_ndesk, &out);     /* where we are: no paint */
-    }
     unlink(CLASSES);
     load_profiles();
-    if (dpy) check_active(dpy, root); else epd_wl_ask_swayd();
+    epd_wl_ask_swayd();
     touch_open();
     int64_t pen_input_seen = 0;
     ink_init();
@@ -5489,10 +4663,10 @@ int main(int argc, char **argv)
 
     boxlist pend = {0};                    /* damage not yet sent */
     boxlist tapd = {0};                    /* a debounce hold's damage near the tap: goes on at once */
-    pol.whole = wl != NULL;                /* sway hands over whole frames: no coalesce wait in runs */
+    pol.whole = 1;                         /* sway hands over whole frames: no coalesce wait in runs */
     int64_t first_dmg = 0;
     double first_dmg_t = 0;             /* (drive_prof's end-to-end stamp; sway frames only) */
-    fprintf(stderr, "glassine-epdd-desktop: running on %dx%d, ctl %s, frames from %s\n", W, H, CTL, wl ? "sway (glassine-epd)" : "X");
+    fprintf(stderr, "glassine-epdd-desktop: running on %dx%d, ctl %s, frames from sway (glassine-epd)\n", W, H, CTL);
     main_tid = syscall(SYS_gettid);     /* (the threads made so far keep the default) */
     main_thread = pthread_self();
     main_sched_apply();
@@ -5526,81 +4700,20 @@ int main(int argc, char **argv)
             }
         }
         wl_dmg.n = 0;
-        while (dpy && XPending(dpy)) {
-            XEvent ev;
-            XNextEvent(dpy, &ev);
-            if (ev.type == GenericEvent && xi_op && ev.xcookie.extension == xi_op) {
-                on_input();
-                continue;
-            }
-            if (cm) {                           /* window damage + structure: what to recomposite */
-                boxlist d = {0};
-                int mine = comp_event(cm, &ev, &d);
-                for (int i = 0; i < d.n; i++) {
-                    if (!pend.n) first_dmg = now_ms();
-                    list_add(&pend, d.b[i]);
-                }
-                if (d.n) pol_damage(&pol, now_ms());
-                if (d.n && settling) {          /* only real repaints delay the settle, not a
-                                                 * blinking cursor or scrollbar thumb (those
-                                                 * came every 100 ms and held it to SETTLE_MAX_MS) */
-                    long a = 0;
-                    for (int i = 0; i < d.n; i++) a += box_area(d.b[i]);
-                    if (a >= SETTLE_MIN_AREA) settle_dmg = now_ms();
-                }
-                if (mine) continue;
-            }
-            if (ev.type == MapNotify || ev.type == UnmapNotify || ev.type == ConfigureNotify ||
-                ev.type == DestroyNotify) {
-                if (ev.xany.window == root) top_event(dpy, &ev);    /* event window = the parent */
-                continue;
-            }
-            if (ev.type == PropertyNotify) {
-                if (ev.xproperty.atom == net_clients) nwcache = 0;   /* ids get reused */
-                if (ev.xproperty.atom == net_active) check_active(dpy, root);
-                if (ev.xproperty.atom == net_desk || ev.xproperty.atom == net_ndesk)
-                    desk_changed(dpy, root, net_desk, net_ndesk, &out);
-                continue;
-            }
-            if (ev.type != dev + XDamageNotify) continue;
-            XDamageSubtract(dpy, damage, None, parts);
-            int n = 0;
-            XRectangle *r = XFixesFetchRegion(dpy, parts, &n);
-            for (int i = 0; i < n; i++) {
-                box b = { r[i].x, r[i].y, r[i].x + r[i].width, r[i].y + r[i].height };
-                b = box_clip(b, (box){ 0, 0, W, H });
-                if (box_empty(b)) continue;
-                if (!pend.n) first_dmg = now_ms();
-                list_add(&pend, b);
-                pol_damage(&pol, now_ms());
-            }
-            if (r) XFree(r);
-        }
-
-        /* X: 127-byte reads as always; wl: up to PIPE_BUF, so the window hints
-         * (several writers, atomic writes) aren't cut in the middle of a line */
+        /* up to PIPE_BUF, so the window hints (several writers, atomic writes)
+         * aren't cut in the middle of a line */
         char cmd[4096];
-        ssize_t k = ctl >= 0 ? read(ctl, cmd, dpy ? 127 : sizeof cmd - 1) : -1;
+        ssize_t k = ctl >= 0 ? read(ctl, cmd, sizeof cmd - 1) : -1;
         if (k > 0) cmd[k] = 0;
-        /* window hints (Wayland only: X has its own window events), first: they may
-         * share a read with other lines */
-        if (k > 0 && !dpy) k = hint_cmd(cmd);
-        if (k > 0 && dpy && is_hint(cmd)) k = 0;   /* X has its own window events */
-        if (k > 0 && !dpy && (!strncmp(cmd, "drag ", 5) || !strncmp(cmd, "impostor ", 9))) k = 0;   /* X only */
-        if (k > 0 && !strncmp(cmd, "drag ", 5)) {
-            drag_cmd(dpy, root, cmd);           /* alone: several may come at once */
-            k = 0;
-        }
-        if (dg.on && now_ms() - dg.last > DRAG_IDLE_MS) { vlog("drag: no end, ending it\n"); drag_end(); }
-        if (k > 0 && !strncmp(cmd, "impostor ", 9)) {
-            impostor(dpy, root, cmd, &out);     /* alone: its path must not match other commands */
+        /* window hints first: they may share a read with other lines */
+        if (k > 0) k = hint_cmd(cmd);
+        if (k > 0 && (!strncmp(cmd, "drag ", 5) || !strncmp(cmd, "impostor ", 9))) {
+            fprintf(stderr, "glassine-epdd-desktop: %.*s: removed (the X11 path is gone), ignored\n", (int)strcspn(cmd, " \n"), cmd);
             k = 0;
         }
         if (k > 0) {
             if (strstr(cmd, "verbose")) verbose = !verbose;
             if (strstr(cmd, "reload")) prof_mt.tv_sec = -2;
-            if (strstr(cmd, "park=on")) park_on = 1;
-            if (strstr(cmd, "park=off")) park_on = 0;
             const char *gv = strstr(cmd, "gpu=");
             if (gv) setenv("GLASSINE_EPDD_GPU", !strncmp(gv + 4, "on", 2) ? "1" : !strncmp(gv + 4, "check", 5) ? "2" :
                                            !strncmp(gv + 4, "pad", 3) ? "3" : "0", 1);
@@ -5633,8 +4746,7 @@ int main(int argc, char **argv)
                 setenv("GLASSINE_EPDD_REEXEC", "1", 1);
                 live_export();
                 eng_close();
-                comp_close(cm);                 /* the new one takes over the windows */
-                epd_wl_close(wl);               /* and the socket: sway's backend reconnects */
+                epd_wl_close(wl);               /* the socket: sway's backend reconnects */
                 wl = NULL;
                 char *self = xself;             /* (self_path, probed above) */
                 if (bench) {                      /* glassine-epd-bench / glassine-epdlab serve SELF ARGS...: it execs SELF ARGS... back */
@@ -5649,8 +4761,7 @@ int main(int argc, char **argv)
                 }
                 execv(self, argv);
                 exec_diag("reexec (the main process, after the probe passed)", self, errno);
-                if (cm && (cm = comp_open(dpy, root, W, H, PW, PH))) comp_set_lut(cm, lut);
-                if (use_wl && !(wl = epd_wl_open(NULL, W, H, wl_rect, NULL))) return 1;
+                if (!(wl = epd_wl_open(NULL, W, H, wl_rect, NULL))) return 1;
                 epd_wl_set_dmabuf(wl, &wl_dma_ops, NULL);
                 epd_wl_set_grey(wl, wl_grey);
                 if (wl) epd_wl_set_hint(wl, wl_hint, NULL);
@@ -5941,7 +5052,6 @@ int main(int argc, char **argv)
                             t[k]->pay[0], t[k]->all[0], t[k]->same_pay[0], t[k]->same_all[0], t[k]->pay[1], t[k]->all[1],
                             t[k]->same_pay[1], t[k]->same_all[1], t[k]->pay[2], t[k]->all[2], t[k]->same_pay[2], t[k]->same_all[2]);
             }
-            if (strstr(cmd, "srccheck") && dpy) src_check(dpy, root, W, H);
             if (strstr(cmd, "shot")) {           /* panel-order PGMs: the panel buffer + a fresh full read */
                 FILE *o = prof_out("glassine-shot-panel.pgm");
                 if (o) {
@@ -5951,15 +5061,15 @@ int main(int argc, char **argv)
                     pthread_mutex_unlock(&buf_mu);
                     fclose(o);
                 }
-                frame f = snap(dpy, root, (box){ 0, 0, W, H }, src_fb);
+                frame f = snap((box){ 0, 0, W, H });
                 if (f.g && (o = prof_out("glassine-shot-src.pgm"))) {
                     fprintf(o, "P5 %d %d 255\n", f.w, f.h);
                     for (int r = 0; r < f.h; r++) fwrite(f.g + (size_t)r * f.s, 1, (size_t)f.w, o);
                     fclose(o);
                 }
                 fbuf_put(f.g);
-                fprintf(stderr, "glassine-epdd-desktop: shot: %s/glassine-shot-panel.pgm (panel buffer), glassine-shot-src.pgm (%s now)\n",
-                        EPD_PROF_DIR, wl ? "sway" : cm ? "composited" : "X root");
+                fprintf(stderr, "glassine-epdd-desktop: shot: %s/glassine-shot-panel.pgm (panel buffer), glassine-shot-src.pgm (sway now)\n",
+                        EPD_PROF_DIR);
             }
             if (strstr(cmd, "stats") && wl) {
                 unsigned long nf, npre, nstale;
@@ -6007,17 +5117,6 @@ int main(int argc, char **argv)
                 fprintf(stderr, "glassine-epdd-desktop: wl: done -> next frame %lu: avg %.1f max %.1f ms (ahead=%s ahead_ms=%d, p75 %.0f ms)\n",
                         cn, ca, cx, wl_ahead == 2 ? "predict" : wl_ahead ? "run" : "off", wl_ahead_ms, epd_wl_chain_pct(wl, 75, 0));
             }
-            if (strstr(cmd, "stats") && cm) {
-                char cs[512];
-                comp_stats(cm, cs, sizeof cs);
-                fprintf(stderr, "glassine-epdd-desktop: %s (%s)\n", cs, comp_renderer(cm));
-            }
-            if (strstr(cmd, "bench=")) {         /* 10 full-screen snaps from one source (CPU: see /proc) */
-                int fbsrc = !!strstr(cmd, "bench=fb");
-                int64_t t0 = now_ms();
-                for (int i = 0; i < 10; i++) { frame f = snap(dpy, root, (box){ 0, 0, W, H }, fbsrc); fbuf_put(f.g); }
-                fprintf(stderr, "glassine-epdd-desktop: bench %s: 10 full-screen snaps %lld ms\n", fbsrc ? "fb" : "x", (long long)(now_ms() - t0));
-            }
             if (strstr(cmd, "rotate") && pol.state != S_ASLEEP && pol.state != S_PAUSED) {
                 settling = 1; settle_rot = 1;
                 settle_t0 = settle_dmg = now_ms();
@@ -6032,15 +5131,15 @@ int main(int argc, char **argv)
                 /* woke: the banner goes, and whatever changed meanwhile comes in */
                 boxlist ch = {0}, ignore = {0};
                 box chg = {0};
-                grab(dpy, root, pol.banner, 1, &ignore);
-                grab(dpy, root, (box){ 0, 0, W, H }, 0, &ch);
+                grab(pol.banner, 1, &ignore);
+                grab((box){ 0, 0, W, H }, 0, &ch);
                 for (int i = 0; i < ch.n; i++) chg = box_union(chg, ch.b[i]);
                 pol_wake(&pol, chg, now_ms(), &out);
             }
-            run_actions(dpy, root, &out);
+            run_actions(&out);
             /* (asleep / paused: a tail waiting for a claim runs now, the banner
              * and its GC16 in it; suspend does not wait for the engine's claim) */
-            if (dfr.n && (pol.state == S_ASLEEP || pol.state == S_PAUSED)) { dfr.forced++; dfr_step(dpy, root, 1); }
+            if (dfr.n && (pol.state == S_ASLEEP || pol.state == S_PAUSED)) { dfr.forced++; dfr_step(1); }
             /* asleep / paused: the link fully down once the banner is out, no warm
              * idle (a suspend or another panel owner follows) */
             if (eng) epd_stream_park(eng, pol.state == S_ASLEEP || pol.state == S_PAUSED);
@@ -6062,7 +5161,7 @@ int main(int argc, char **argv)
             }
         }
         if (prof_new) {                         /* E-ink Center saved */
-            if (dpy) check_active(dpy, root); else wl_check_active();
+            wl_check_active();
             pol_recut(&pol, now_ms(), &out);
         }
         if (eng && epd_stream_levels_lost(eng)) {   /* the GPU hung with the engine state on it */
@@ -6073,10 +5172,6 @@ int main(int argc, char **argv)
         if (touch_read()) on_input();
         if (wl) { act_recheck(); if (act_read()) on_input(); }
         pol_finger(&pol, now_ms(), touch_down, finger_speed());
-        if (park_at && !touch_down && now_ms() >= park_at) {
-            park_at = 0;
-            if (park_on && dpy) park(dpy, root, W, H);
-        }
 
         /* the pen thread's news: what it inked (already on its way to the panel)
          * goes to the policy for the cleanup once the pen is gone */
@@ -6091,14 +5186,6 @@ int main(int argc, char **argv)
             bh_sweep();                         /* brushes the strokes let go of */
             if (pen_input_ms > pen_input_seen) { pen_input_seen = pen_input_ms; pol_input(&pol, pen_input_seen); boost(); }
         }
-        if (imp_check.n && now_ms() >= imp_check_at) {     /* impostors X has had time to confirm */
-            for (int i = 0; i < imp_check.n; i++) {
-                if (!pend.n) first_dmg = now_ms();
-                list_add(&pend, imp_check.b[i]);
-            }
-            pol_damage(&pol, now_ms());
-            imp_check.n = 0;
-        }
         int inking = pen_inking;
         pen_ok = pol.state != S_PAUSED && pol.state != S_ASLEEP;
         /* the pointer shows in this iteration's reads (ptr_stamp) */
@@ -6110,7 +5197,7 @@ int main(int argc, char **argv)
         int held = settle_hold(t);
         /* actions waiting for a claim (dfr): what may run now; the damage over
          * their areas waits with them, the rest is read as usual */
-        dfr_step(dpy, root, 0);
+        dfr_step(0);
         boxlist dfr_hold = {0}, dfr_holdt = {0};
         dfr_split(&pend, &dfr_hold);
         dfr_split(&tapd, &dfr_holdt);
@@ -6129,11 +5216,11 @@ int main(int argc, char **argv)
             int due = rf_due(&rf, &rv);
             if (due) { pol.want_full = 1; rf_why = due; }
         }
-        if (wl_true.n && !inking && !held) true_frames(dpy, root, &pend, &first_dmg, t);
+        if (wl_true.n && !inking && !held) true_frames(&pend, &first_dmg, t);
         double tps = MP_ON ? tsec() : 0;
         int st = pol_step(&pol, t, inking, held ? 0 : pend.n, first_dmg, &out);
         double tpe = MP_ON ? tsec() : 0;
-        run_actions(dpy, root, &out);
+        run_actions(&out);
         out.n = 0;
         if (st == STEP_BURST) {
             burst_in in = { .now = t, .pwin = { 0, 0, W, H }, .pm = PM_AUTO };
@@ -6144,7 +5231,7 @@ int main(int argc, char **argv)
             last_rd = (box){0};
             for (int i = 0; i < pend.n; i++) last_rd = box_union(last_rd, pend.b[i]);
             frame fr[MAXBOX];
-            for (int i = 0; i < pend.n; i++) fr[i] = snap(dpy, root, pend.b[i], src_fb);   /* unlocked: slow */
+            for (int i = 0; i < pend.n; i++) fr[i] = snap(pend.b[i]);   /* unlocked: slow */
             double tm1 = tsec();
             MADD(MF_SNAP, (tm1 - tl) * 1e3);
             int sh = 0, measured = 0;
@@ -6170,8 +5257,7 @@ int main(int argc, char **argv)
                 box big = in.ch.b[0];
                 for (int i = 1; i < in.ch.n; i++) if (box_area(in.ch.b[i]) > box_area(big)) big = in.ch.b[i];
                 const profile *pr = &defprof;
-                if (dpy) pr = profile_at(dpy, root, (big.x0 + big.x1) / 2, (big.y0 + big.y1) / 2, &in.pwin);
-                else pr = wl_profile_at(big, &in.pwin);
+                pr = wl_profile_at(big, &in.pwin);
                 /* the motion estimate (epd-motion): moving = a run; the app's
                  * "touch" mode when the finger is part of it; a finger down
                  * with nothing moving = a press (a tap, or the moment before a
@@ -6242,7 +5328,7 @@ int main(int argc, char **argv)
                 if (verbose) fprintf(stderr, "burst dropped: pen started inking\n");
                 st = STEP_NONE;             /* keeps pend */
             } else
-                run_actions(dpy, root, &out);
+                run_actions(&out);
             out.n = 0;
             if (drive_prof == 1) epd_stream_set_origin(NULL);
             if (MP_ON) {
@@ -6289,15 +5375,15 @@ int main(int argc, char **argv)
             epd_wl_next(wl);
         }
 
-        struct pollfd pf[6 + ACT_MAX] = { { dpy ? ConnectionNumber(dpy) : -1, POLLIN, 0 }, { ctl, POLLIN, 0 }, { pen_pipe[0], POLLIN, 0 } };
-        int npf = 3;
+        struct pollfd pf[5 + ACT_MAX] = { { ctl, POLLIN, 0 }, { pen_pipe[0], POLLIN, 0 } };
+        int npf = 2;
         if (touch_fd >= 0) pf[npf++] = (struct pollfd){ touch_fd, POLLIN, 0 };
         for (int i = 0; i < act_n; i++) pf[npf++] = (struct pollfd){ act_fd[i], POLLIN, 0 };
         if (wl) {
             int wfd[2], nw = epd_wl_fds(wl, wfd);
             for (int i = 0; i < nw; i++) pf[npf++] = (struct pollfd){ wfd[i], POLLIN, 0 };
         }
-        if (ctl < 0) pf[1].fd = -1;
+        if (ctl < 0) pf[0].fd = -1;
         pol_engine(&pol, eng_wait(&pend));
         /* (held damage waits for the settle: settle_timeout wakes it, not a 0 ms coalesce) */
         int timeout = pol_timeout(&pol, now_ms(), inking, settling ? 0 : pend.n);
@@ -6318,10 +5404,6 @@ int main(int argc, char **argv)
             }
             if (mixtick_at - t < timeout) timeout = (int)(mixtick_at - t);
         }
-        if (imp_check.n) {
-            int64_t dt = imp_check_at - now_ms();
-            if (dt < timeout) timeout = dt < 0 ? 0 : (int)dt;
-        }
         int stt = settle_timeout(now_ms());
         if (stt >= 0 && stt < timeout) timeout = stt;
         if (ptr_t >= 0 && ptr_t < timeout) timeout = ptr_t;
@@ -6331,17 +5413,8 @@ int main(int argc, char **argv)
             if (due > dt) dt = due;
             if (dt < timeout) timeout = dt < 0 ? 0 : (int)dt;
         }
-        if (park_at) {
-            int64_t dt = park_at - now_ms();
-            if (dt < 0) dt = 0;
-            if (dt < timeout) timeout = (int)dt;
-        }
-        if (dpy) XFlush(dpy);
-        /* events may already sit in Xlib's queue (read while waiting for an
-         * XGetImage reply) — the socket then stays quiet, so never block on it */
-        if (dpy && XEventsQueued(dpy, QueuedAlready) > 0) timeout = 0;
         poll(pf, npf, timeout);
         if (MP_ON && tsec() - mprof->t0 >= prof_every) main_prof_print();
-        if (quit_sig) { fprintf(stderr, "glassine-epdd-desktop: signal: exit\n"); boost_set(0); comp_close(cm); epd_wl_close(wl); eng_close(); return 0; }
+        if (quit_sig) { fprintf(stderr, "glassine-epdd-desktop: signal: exit\n"); boost_set(0); epd_wl_close(wl); eng_close(); return 0; }
     }
 }
