@@ -49,6 +49,8 @@ typedef struct {
     uint8_t *shown;                     /* what that put on the panel (asked, or a coarser grey) */
     int flip;                           /* the panel is mounted the other way round: turn by 180 degrees */
     int settle;                         /* CTRL_SETTLE_*: how a clean-up of black and white goes */
+    int a2_any;                         /* a2=any: A2 also over what stands in greys. Faster than DU by half; what it
+                                         * leaves there the clean-up behind it pushes, so only where the controller can */
     int balance;                        /* pushes between balancing updates; 0: CTRL_BALANCE_EVERY, < 0: none */
     int pushes, balance_due;
     struct { epd_area a; int wave, full; unsigned flags; } q[CTRL_QUEUE];
@@ -113,7 +115,7 @@ static int ctrl_mode(const epd_be_ctrl *e, int wave, unsigned flags, ctrl_look l
 {
     const unsigned has = e->c->waves;
     if (wave == EPD_WAVE_FAST) {
-        if (has >> EPD_CW_A2 & 1 && l.to_bw && l.from_bw) return EPD_CW_A2;
+        if (has >> EPD_CW_A2 & 1 && l.to_bw && (l.from_bw || (e->a2_any && e->c->push))) return EPD_CW_A2;
         if (has >> EPD_CW_DU & 1 && l.to_bw) return EPD_CW_DU;
         wave = EPD_WAVE_GREY4;
         if (!(has >> EPD_CW_GC4 & 1) || e->settle != CTRL_SETTLE_GREY4) wave = EPD_WAVE_CLEAN;

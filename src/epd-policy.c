@@ -196,6 +196,7 @@ void pol_init(policy *p, int W, int H)
     p->burst_auto = 1; p->cut_auto = 1; p->dither_runs = 1;
     p->du_max = 0.03; p->flash_min = 0.35;
     p->idle_ms = IDLE_GC_MS;
+    p->page_quiet = PAGE_QUIET_MS;
     p->run_ms = 100; p->run_fold = 1; p->run_end = RUN_END_PARTIAL;
     p->pace = 1; p->eng_wait = -1;
     static const double lad[LV_N - 1] = { 0.12, 0.3, 0.8, 1.6, 3.2, LV_OFF };
@@ -255,6 +256,7 @@ void pol_config(policy *p, const char *cmd)
     if ((v = strstr(cmd, "debounce_tap_px="))) p->debounce_tap_px = atoi(v + 16);
     if ((v = strstr(cmd, "debounce_osk="))) p->debounce_osk = atoi(v + 13) != 0;
     if ((v = strstr(cmd, "osk_up="))) p->osk_up = atoi(v + 7) != 0;
+    if ((v = strstr(cmd, "page_quiet="))) { p->page_quiet = atoi(v + 11); if (p->page_quiet < 0) p->page_quiet = 0; }
     if ((v = strstr(cmd, "idle_ms="))) { p->idle_ms = atoi(v + 8); if (p->idle_ms < 50) p->idle_ms = 50; }
     if ((v = strstr(cmd, "run_ms="))) p->run_ms = atoi(v + 7);
     if ((v = strstr(cmd, "run_wait="))) { p->run_wait = atof(v + 9); if (p->run_wait < 0) p->run_wait = 0; }
@@ -486,6 +488,7 @@ static int clean_wait_run(const policy *p, int64_t now)
 static int clean_wait_run1(const policy *p, int64_t now)
 {
     int64_t act = p->c.input_t > p->last_busy ? p->c.input_t : p->last_busy;     /* busy content = input */
+    if (p->page_wait && p->state != S_RUN) return p->page_quiet > p->idle_ms ? p->page_quiet : p->idle_ms;
     if (p->run_wait <= 0 || p->state != S_RUN || now - act >= RW_INPUT_MS) return p->idle_ms;
     if (holds_run(p, now)) return -1;
     int g = 0;
@@ -892,7 +895,7 @@ static void cleanup(policy *p, int64_t now, actions *out)
         }
         p->ptr_dirty.n = 0;
     }
-    p->dirty.n = 0; p->ink_held = 0;
+    p->dirty.n = 0; p->ink_held = 0; p->page_wait = 0;
     p->run_bursts = 0; p->run_box = (box){0}; p->run_win = (box){0};
     p->run_cut = 0; p->run_always = 0; p->run_said = 0;
     p->m_w = 0; p->m_level = LV_GC16; p->m_down_since = 0;
@@ -1235,19 +1238,31 @@ static int fast_exact(policy *p, actions *out, boxlist *ch, int64_t t)
  * (paint=gc16) or a quality app: they asked for exact paints only */
 static int page_melts(const policy *p, const burst_in *in)
 {
-    return p->page_melt && in->pages && p->has_engine && !in->calm && auto_paint(p, in->pm) && !single(p);
+    return p->page_melt && in->pages && !in->calm && auto_paint(p, in->pm) && !single(p);
 }
 /* the new page at once: a cut A2 of what changed, then the exact picture over
  * the same box: the melt, or (flash) the flash that clears the partials' ghosts.
  * Nothing waits for the cleanup. The cut leaves the pixels short of the rail:
- * the melt's rail frames (melt_rail) take the stale ones too, as at a run's end */
+ * the melt's rail frames (melt_rail) take the stale ones too, as at a run's end.
+ * (without the engine there are no cuts: the controller's fastest black and
+ * white, and its clean-up of what moved behind it) */
 static int page_paint(policy *p, actions *out, box b, int flash, int64_t t)
 {
-    send_n(p, out, b, WF_DU, M_PART, p->a2len[0], t);
+    if (!p->has_engine && !flash) {
+        /* a controller doesn't let go of pixels it drives: greys right behind the page
+         * would hold up the next one. They come when no page has for page_quiet ms */
+        send_n(p, out, b, WF_DU, M_PART, 0, t);
+        list_add(&p->calm, b);
+        p->page_wait = 1;
+        pending(p);
+        if (p->log) p->log("page: black and white, the greys later\n");
+        return p->dith ? C_DITHER : C_THRESH;
+    }
+    send_n(p, out, b, WF_DU, M_PART, p->has_engine ? p->a2len[0] : 0, t);
     grab(out, b);
     if (flash) send_gc16n(p, out, b, M_AREA, G_FOREIGN, SEND_WFLASH, t);
     else send_gc16n(p, out, b, M_PART, G_FOREIGN, SEND_MELT, t);
-    if (p->log) p->log("page: A2/%d + %s\n", p->a2len[0], flash ? "flash" : "melt");
+    if (p->log) p->log("page: A2/%d + %s\n", p->has_engine ? p->a2len[0] : 0, flash ? "flash" : "melt");
     return p->dith ? C_DITHER : C_THRESH;
 }
 
@@ -1443,7 +1458,7 @@ static int burst(policy *p, const burst_in *in, actions *out)
         gc16_cleans(p, &ch);
         return how;
     case R_PAGE:
-        if (page_melts(p, in)) { how = page_paint(p, out, all, 0, t); gc16_cleans(p, &ch); return how; }
+        if (page_melts(p, in)) { how = page_paint(p, out, all, 0, t); if (!p->page_wait) gc16_cleans(p, &ch); return how; }
         send_gc16(p, out, all, M_PART, G_FOREIGN, t);
         gc16_cleans(p, &ch);
         if (p->log) p->log("page: GC16 partial (%u of %d before a flash)\n", p->pages_n % (unsigned)in->pages, in->pages);
@@ -1453,7 +1468,7 @@ static int burst(policy *p, const burst_in *in, actions *out)
             /* flash only the window being repainted; whatever changed elsewhere in
              * the same burst (terminal cursor, panel clock) gets a non-flashing
              * partial GC16 */
-        if (page_melts(p, in) && box_inside(all, in->pwin)) { how = page_paint(p, out, all, 1, t); gc16_cleans(p, &ch); return how; }
+        if (page_melts(p, in) && box_inside(all, in->pwin)) { how = page_paint(p, out, all, 1, t); gc16_cleans(p, &ch); if (!p->calm.n) p->page_wait = 0; return how; }
         box inb = {0}, outb = {0};
         for (int i = 0; i < ch.n; i++) {
             inb = box_union(inb, box_clip(ch.b[i], in->pwin));
@@ -1467,7 +1482,7 @@ static int burst(policy *p, const burst_in *in, actions *out)
     case R_CALM_LARGE:
     case R_GC16:
         /* (a page with little on it, a menu: under flash_min) */
-        if (row == R_GC16 && page_melts(p, in)) { how = page_paint(p, out, all, 0, t); gc16_cleans(p, &ch); return how; }
+        if (row == R_GC16 && page_melts(p, in)) { how = page_paint(p, out, all, 0, t); if (!p->page_wait) gc16_cleans(p, &ch); return how; }
         if ((hinted(p, t) || calm_melt(p, in)) && pm != PM_QUALITY && !single(p)) how = fast_exact(p, out, &ch, t);
         else send_gc16n(p, out, all, M_PART, G_FOREIGN, SEND_WFLASH, t);
         gc16_cleans(p, &ch);

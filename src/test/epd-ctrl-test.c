@@ -170,6 +170,25 @@ static void t_modes(void)
     upd(0, 0, 8, 8, EPD_WAVE_FAST, 0, 0);       /* a grey asked quickly: four greys, the calm way */
     drain();
     assert(sent(EPD_CW_GC4) == 1 && showed(0, 0) == 0x50);
+    /* a2=any: from that grey too, but only where a clean-up can push what it leaves */
+    ctl.a2_any = 1;
+    fill(0, 0, 8, 8, 0);
+    upd(0, 0, 8, 8, EPD_WAVE_FAST, 0, 0);
+    drain();
+    assert(sent(EPD_CW_A2) == 1 && sent(EPD_CW_DU) == 2);
+    fill(0, 0, 8, 8, 0x60);
+    upd(0, 0, 8, 8, EPD_WAVE_CLEAN, 0, 0);
+    drain();
+    sim.c.push = 1;
+    fill(0, 0, 8, 8, 0);
+    upd(0, 0, 8, 8, EPD_WAVE_FAST, 0, 0);
+    drain();
+    assert(sent(EPD_CW_A2) == 2 && sent(EPD_CW_DU) == 2);
+    sim.c.push = 0;
+    ctl.a2_any = 0;
+    fill(0, 0, 8, 8, 0x60);
+    upd(0, 0, 8, 8, EPD_WAVE_CLEAN, 0, 0);
+    drain();
     /* a clean-up of what moved goes in four greys, without the sixteen-grey drive; a full refresh shows all sixteen */
     fill(16, 0, 8, 8, 0x30);
     upd(16, 0, 8, 8, EPD_WAVE_CLEAN, 0, EPD_UPD_SETTLE);

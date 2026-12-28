@@ -172,6 +172,7 @@ enum { BUSY_AUTO = 0, BUSY_ON = 1, BUSY_OFF = 2 };
 #define RUN_FLOOR_MS 24         /* pace=engine: bursts at least this far apart (two drive frames) */
 #define ENG_HOLD_MAX_MS 1500    /* pace=engine: a run's quiet starts when the engine is free, at most this long after the last damage */
 #define ENG_PACE_MAX_MS 1000    /* pace=engine: the engine's wait holds a read at most this long after the last one */
+#define PAGE_QUIET_MS 600       /* page_turn=melt without the engine: a page's greys come this long after the last page */
 #define POPUP_MS 1000           /* a popup mapped or gone this recently: no debounce, no flash, black/white first (hinted) */
 #define GTW ((1404 + GTILE - 1) / GTILE)
 #define GTH ((1872 + GTILE - 1) / GTILE)
@@ -290,6 +291,7 @@ typedef struct {
     int ink_clean;              /* ink_clean=damage (1, default): see INK_DEBT_PAUSE_MS; =stroke (0): a
                                  * GC16 partial after every stroke (the old behaviour) */
     int page_melt;              /* page_turn=melt|gc16 (pages= apps): 1 a cut black/white step, the melt behind it; 0 one GC16 partial */
+    int page_quiet, page_wait;  /* page_quiet=MS, no engine: a page's greys wait this long (PAGE_QUIET_MS); they wait now */
     int popup_dither;           /* fast_exact's DU: 1 dithered greys (popupdu=dither, default), 0 thresholded (popupdu=bw) */
     double du_max, flash_min;
     int adaptive;               /* motion=adaptive (engine only: has_engine) */

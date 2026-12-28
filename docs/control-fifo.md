@@ -55,7 +55,9 @@ drift from the code. For the settings that are knobs (`src/epd-knobs.h`) see
 |---|---|
 | `full` | a full-screen flashing GC16 refresh at the next opportunity (`want_full`) |
 | `verbose` | toggles the update log (stderr) |
+| `a2=any\|bw` | a panel with its own controller: may its fastest black and white mode go over greys too? Quicker page turns; the clean-up behind it pushes what it leaves. `bw` (default): only from black or white |
 | `settle=melt\|gc16` | how still repaints and a motion run's end settle into their greys ([Runtime knobs](knobs.md), "Run end") |
+| `page_quiet=MS` | a panel with its own controller: a turned page's greys come this long after the last page (600) |
 | `page_turn=melt\|gc16` | how a page of a `pages=` app is painted ("Page turns") |
 | `refresh=all\|moments\|off` | when the panel gets its full GC16 by itself ("Full refresh") |
 | `moment start\|close\|switch` | from `glassine-swayd`: an app's window appeared or went, another workspace; the new screen is drawn as a full refresh, at most one every `refresh_gap` ms |

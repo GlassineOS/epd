@@ -958,10 +958,10 @@ static void panel_settings(char *cmd)
     static const char *const has[] = { "clean_motion", "busy", "dither", "burst", "clean", "du_max", "flash_min", "debounce_ms",
         "debounce_drag", "debounce_gap", "debounce_cap", "debounce_tap_ms", "debounce_tap_px", "debounce_osk", "osk_up",
         "idle_ms", "run_ms", "run_wait", "run_wait_max", "ptr_rest_ms", "wheel_hold_ms", "stall_ms", "run_fold", "motion",
-        "pace", "run_end", "run_tail", "quiet_ms", "quiet_after", "popupdu", "page_turn", "gamma", "deadband", "grey",
+        "pace", "run_end", "run_tail", "quiet_ms", "quiet_after", "popupdu", "page_turn", "page_quiet", "gamma", "deadband", "grey",
         "hints", "lazy", "ahead", "ahead_ms", "boost", "boost_run", "pointer", "commit_skip", "update_acct", "update_job",
         "update_cpus", "update_rt", "dither_pattern", "dizzy_reuse", "dizzy_threads", "dizzy_still", "prof_every",
-        "main_prof", "main_prof_csv", "main_nice", "main_slice", "refresh", "refresh_gap", "ghost_limit", "settle", "balance" };
+        "main_prof", "main_prof_csv", "main_nice", "main_slice", "refresh", "refresh_gap", "ghost_limit", "settle", "balance", "a2" };
     for (char *t = cmd; *t;) {
         while (*t == ' ' || *t == '\t' || *t == '\n') t++;
         size_t n = strcspn(t, " \t\n");
@@ -993,6 +993,8 @@ static void apply_cmd(const char *cmd)
     cmd = own;
     if (strstr(cmd, "settle=melt")) be_ctrl.settle = CTRL_SETTLE_GREY4;
     if (strstr(cmd, "settle=gc16")) be_ctrl.settle = CTRL_SETTLE_CLEAN;
+    if (strstr(cmd, "a2=any")) be_ctrl.a2_any = 1;
+    if (strstr(cmd, "a2=bw")) be_ctrl.a2_any = 0;
     if ((v = strstr(cmd, "balance="))) be_ctrl.balance = atoi(v + 8) > 0 ? atoi(v + 8) : -1;
 #endif
     removed_knobs(cmd);
