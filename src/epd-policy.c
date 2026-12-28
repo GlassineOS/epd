@@ -864,7 +864,8 @@ static void cleanup(policy *p, int64_t now, actions *out)
         for (int i = 0; i < p->calm.n; i++) {
             box b = p->calm.b[i];
             grab(out, b);
-            calm_settle(p, out, b, who, now);
+            if (p->page_flash) send_gc16n(p, out, b, M_AREA, who, SEND_WFLASH, now);
+            else calm_settle(p, out, b, who, now);
             list_drop_inside(&p->ptr_dirty, b);
         }
         p->calm.n = 0;
@@ -895,7 +896,7 @@ static void cleanup(policy *p, int64_t now, actions *out)
         }
         p->ptr_dirty.n = 0;
     }
-    p->dirty.n = 0; p->ink_held = 0; p->page_wait = 0;
+    p->dirty.n = 0; p->ink_held = 0; p->page_wait = p->page_flash = 0;
     p->run_bursts = 0; p->run_box = (box){0}; p->run_win = (box){0};
     p->run_cut = 0; p->run_always = 0; p->run_said = 0;
     p->m_w = 0; p->m_level = LV_GC16; p->m_down_since = 0;
@@ -1247,14 +1248,15 @@ static int page_melts(const policy *p, const burst_in *in)
  * page_hold (a panel with its own controller): the greys wait for a rest */
 static int page_paint(policy *p, actions *out, box b, int flash, int64_t t)
 {
-    if (p->page_hold && !flash) {
+    if (p->page_hold) {
         /* a controller doesn't let go of pixels it drives: greys right behind the page
          * would hold up the next one. They come when no page has for page_quiet ms */
         send_n(p, out, b, WF_DU, M_PART, p->a2len[0], t);
         list_add(&p->calm, b);
         p->page_wait = 1;
+        if (flash) p->page_flash = 1;           /* (the Nth page's flash too, however many pages come before the rest) */
         pending(p);
-        if (p->log) p->log("page: black and white, the greys later\n");
+        if (p->log) p->log("page: black and white, the %s later\n", p->page_flash ? "flash" : "greys");
         return p->dith ? C_DITHER : C_THRESH;
     }
     send_n(p, out, b, WF_DU, M_PART, p->a2len[0], t);
@@ -1467,7 +1469,7 @@ static int burst(policy *p, const burst_in *in, actions *out)
             /* flash only the window being repainted; whatever changed elsewhere in
              * the same burst (terminal cursor, panel clock) gets a non-flashing
              * partial GC16 */
-        if (page_melts(p, in) && box_inside(all, in->pwin)) { how = page_paint(p, out, all, 1, t); gc16_cleans(p, &ch); if (!p->calm.n) p->page_wait = 0; return how; }
+        if (page_melts(p, in) && box_inside(all, in->pwin)) { how = page_paint(p, out, all, 1, t); if (!p->page_wait) gc16_cleans(p, &ch); return how; }
         box inb = {0}, outb = {0};
         for (int i = 0; i < ch.n; i++) {
             inb = box_union(inb, box_clip(ch.b[i], in->pwin));

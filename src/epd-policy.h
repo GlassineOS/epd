@@ -293,6 +293,7 @@ typedef struct {
     int page_melt;              /* page_turn=melt|gc16 (pages= apps): 1 a cut black/white step, the melt behind it; 0 one GC16 partial */
     int page_hold;              /* the caller's panel has its own controller: a page's greys wait for a rest of ... */
     int page_quiet, page_wait;  /* ... page_quiet=MS (PAGE_QUIET_MS); they wait now */
+    int page_flash;             /* ... and end in the flash of every Nth page */
     int popup_dither;           /* fast_exact's DU: 1 dithered greys (popupdu=dither, default), 0 thresholded (popupdu=bw) */
     double du_max, flash_min;
     int adaptive;               /* motion=adaptive (engine only: has_engine) */
