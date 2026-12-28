@@ -28,6 +28,7 @@
 #include <fcntl.h>
 #include <glob.h>
 #include <linux/input.h>
+#include <linux/ioctl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
