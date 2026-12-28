@@ -6,7 +6,7 @@
  * with the picture. Real time. Link with -Wl,--wrap of the file calls below;
  * the daemon's /run and /etc/glassine are files in DIR.
  *
- * usage: epdd-ctrl-test DIR */
+ * usage: epdd-ctrl-test DIR [defaults|env|conf] (the last three: only the settings) */
 #define _GNU_SOURCE
 #include <sys/socket.h>
 #define main desktop_main
@@ -48,6 +48,11 @@ FILE *__real_fopen(const char *p, const char *mode);
 FILE *__wrap_fopen(const char *p, const char *mode) { char b[512]; return __real_fopen(moved(p, b, sizeof b), mode); }
 int __real_stat(const char *p, struct stat *st);
 int __wrap_stat(const char *p, struct stat *st) { char b[512]; return __real_stat(moved(p, b, sizeof b), st); }
+#if !defined(__GLIBC__) && __SIZEOF_LONG__ == 4
+/* (musl on 32 bit: stat() is this symbol, and eink.conf is found by it) */
+int __real___stat_time64(const char *p, struct stat *st);
+int __wrap___stat_time64(const char *p, struct stat *st) { char b[512]; return __real___stat_time64(moved(p, b, sizeof b), st); }
+#endif
 int __real_mkdir(const char *p, mode_t m);
 int __wrap_mkdir(const char *p, mode_t m) { return ours(p) ? 0 : __real_mkdir(p, m); }
 int __real_chown(const char *p, uid_t o, gid_t g);
@@ -146,10 +151,37 @@ static long rss_kb(void)
     return kb;
 }
 
+/* "defaults", "env", "conf": only the settings a panel with its own controller
+ * starts with, and what overrides them */
+static const char *settings;
+static void expect(const char *what, int debounce, int a2_any)
+{
+    /* (waited for: a slow or emulated processor reads eink.conf and the FIFO late) */
+    for (int i = 0; i < 300 && (pol.debounce_ms != debounce || be_ctrl.a2_any != a2_any); i++) wait_ms(100);
+    fprintf(stderr, "check: %s: debounce_ms=%d a2=%s\n", what, pol.debounce_ms, be_ctrl.a2_any ? "any" : "bw");
+    assert(pol.debounce_ms == debounce && be_ctrl.a2_any == a2_any);
+}
+static void settings_client(void)
+{
+    if (!strcmp(settings, "defaults")) {
+        expect("defaults", 0, 1);
+        ctl("a2=bw debounce_ms=150");
+        expect("the FIFO over the defaults", 150, 0);
+    } else if (!strcmp(settings, "env")) {
+        expect(settings, 120, 0);
+        ctl("a2=any debounce_ms=0");
+        expect("the FIFO over it", 0, 1);
+    } else {                            /* (no FIFO here: eink.conf is read again after its first read, and wins) */
+        expect(settings, 120, 0);
+    }
+    pthread_kill(main_th, SIGTERM);
+}
+
 static void *client(void *arg)
 {
     (void)arg;
     wait_ms(500);
+    if (settings) { settings_client(); return NULL; }
     sway = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     struct sockaddr_un sa = { .sun_family = AF_UNIX };
     snprintf(sa.sun_path, sizeof sa.sun_path, "%s", getenv("GLASSINE_EPD_SOCK"));
@@ -218,8 +250,9 @@ static void *client(void *arg)
 
 int main(int argc, char **argv)
 {
-    assert(argc == 2);
+    assert(argc == 2 || argc == 3);
     dir = argv[1];
+    settings = argc == 3 ? argv[2] : NULL;
     main_th = pthread_self();
     assert(!pipe2(ctl_pipe, O_NONBLOCK));
     char p[600];
@@ -233,11 +266,20 @@ int main(int argc, char **argv)
     setenv("GLASSINE_EPDD_SRC", "wl", 1);
     setenv("GLASSINE_EPD_GROUP", "no-such-group-glassine", 1);
     unsetenv("GLASSINE_EPDD");
+    if (settings && !strcmp(settings, "env")) setenv("GLASSINE_EPDD", "a2=bw debounce_ms=120", 1);
+    if (settings && !strcmp(settings, "conf")) {
+        snprintf(p, sizeof p, "%s/eink.conf", dir);
+        f = __real_fopen(p, "w");
+        assert(f);
+        fprintf(f, "@a2=bw\n@debounce_ms=120\n");
+        fclose(f);
+    }
     pthread_t th;
     assert(!pthread_create(&th, NULL, client, NULL));
     char *av[] = { "glassine-epdd-desktop", NULL };
     int r = desktop_main(1, av);
     pthread_join(th, NULL);
+    if (settings) { assert(!r); fprintf(stderr, "epdd-ctrl: ok (%s)\n", settings); return 0; }
     assert(pol.has_engine && pol.page_hold);    /* (pages: black and white at once, the greys at rest) */
     assert(!r && !be_sim.powered);      /* (a normal end: the panel off) */
     fprintf(stderr, "epdd-ctrl: ok\n");

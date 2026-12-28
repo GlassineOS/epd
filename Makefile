@@ -40,6 +40,10 @@ install-ctrl: glassine-epdd-desktop-ctrl
 check:
 	sh $(S)/test/run.sh
 
+# the refresh policy and the controller build alone: what its package can run
+check-ctrl:
+	sh $(S)/test/run.sh ctrl
+
 install: all
 	install -Dm755 glassine-epdd $(DESTDIR)$(PREFIX)/sbin/glassine-epdd
 	install -Dm755 glassine-epd-show $(DESTDIR)$(PREFIX)/sbin/glassine-epd-show
@@ -52,4 +56,4 @@ install: all
 clean:
 	rm -f glassine-epdd glassine-epd-show glassine-epdlab glassine-epdd-desktop glassine-epdd-desktop-ctrl
 
-.PHONY: all check install install-ctrl clean
+.PHONY: all check check-ctrl install install-ctrl clean

@@ -93,7 +93,17 @@ running. It tries again at a bounded rate and never leaves the panel's high volt
   a back end that can cut a drive short. The Note Air's engine MUST keep this record, and
   the repairs based on it, unchanged.
 - **FR-004c**: A back end whose controller always plays a drive to its end keeps no such
-  record. It cleans by area, and the balance rests on the maker's waveform.
+  record. It cleans by area, and the balance rests on the maker's waveform. Such a panel
+  shows a change at once and takes its time for the rest:
+  - a changed page of an app that replaces its pages (`pages=`) turns black and white at
+    once, without waiting for more changes, and over greys too where the controller can
+    push what that leaves;
+  - its greys come once no further page has turned for `page_quiet` ms;
+  - every Nth page (the app's `pages=N`) is followed, at that rest, by a full refresh of the
+    whole panel, and the pages count anew from that refresh.
+
+  These are the build's starting settings (`debounce_ms=0`, `a2=any`); the device's settings
+  and the control commands can change them. (Amended 2026-12-28.)
 
 ### Size and settings
 

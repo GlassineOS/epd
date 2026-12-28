@@ -463,6 +463,11 @@
  * the 8-layer form (default: the faster one) or the gist's
  * serial one (a little better near the rails, ~1.5x the time);
  * motion runs always layered
+ * a2=any|bw a panel with its own controller: may its fastest black and white mode go over greys
+ * too? Default any: quicker, and the clean-up behind it pushes what it leaves (where the
+ * controller can't push, A2 stays black/white -> black/white). bw: only from black or white
+ * debounce_ms=MS a repaint after a quiet time waits until no damage came for MS (0 = off).
+ * Default 150; 0 for a panel with its own controller
  * a2=on|off engine only: DU updates run as the WBF's A2 (10 frames, ~120 ms
  * at 24 C) where every changed pixel is black/white -> black/white,
  * else DU (default on)
@@ -4658,6 +4663,12 @@ int main(int argc, char **argv)
     pol_init(&pol, PH, PW);
     rf_init(&rf);
     pol.page_melt = 1;                  /* page_turn=melt (the policy alone starts at gc16) */
+#ifndef EPDD_ENGINE
+    /* a panel with its own controller: a change goes to it at once, and the fastest black and white
+     * mode over greys too (FR-004c). Set before GLASSINE_EPDD, eink.conf and the FIFO: they override */
+    pol.debounce_ms = 0;
+    be_ctrl.a2_any = 1;
+#endif
     mo_init(&mo, PW);
     pol.log = vlog;
     if (getenv("GLASSINE_EPDD")) apply_cmd(getenv("GLASSINE_EPDD"));

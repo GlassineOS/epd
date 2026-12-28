@@ -61,7 +61,7 @@ The desktop daemon's rules (when to update, how, when to clean up) sit above a p
 back end ([`specs/001-panel-back-ends`](specs/001-panel-back-ends/spec.md)). `make`
 builds it with the engine; `make glassine-epdd-desktop-ctrl` builds it for a panel
 with a controller of its own, without engine, GPU or pen code, and `make install-ctrl`
-installs that one as `glassine-epdd-desktop`.
+installs that one as `glassine-epdd-desktop`; `make check-ctrl` tests it.
 
 The controller build names its back end with `backend=` in `epd.conf` (`mxc-epdc`, the
 default it holds; `sim` only in test builds) and takes `rotation=ccw` or `cw` (the
@@ -69,7 +69,9 @@ latter turned by 180 degrees). The controller drives whole updates: of the pen, 
 drive, the GPU and the ingest settings it has none, and answers each in its log
 (`...: not a setting of this panel`). `settle=melt` (default) settles a picture into
 four greys without a flash where the controller has that mode, `settle=gc16` into
-sixteen. This build is new and has not been tried on a device.
+sixteen. It starts with `debounce_ms=0` (a change goes to the panel at once) and
+`a2=any` (its fastest black and white mode over greys too); `eink.conf` and the control
+FIFO can set both.
 
 ## Per-app settings
 
@@ -104,6 +106,7 @@ Other components depend on these names; changing one is a coordinated change.
 ```sh
 make                      # the programs (C compiler, libdrm; the desktop daemon also EGL)
 make check                # host tests; GPU tests skip without a render node
+make check-ctrl           # the policy and the controller build's tests only
 WBF=panel.wbf make check  # also the tests that need a real panel's waveform
 ```
 

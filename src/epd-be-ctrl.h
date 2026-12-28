@@ -414,9 +414,10 @@ static const epd_be_ops ctrl_ops = {
  * open is a failed back end, tried again like one that fails later (scenario 6) */
 static inline epd_backend *epd_be_ctrl_open(epd_be_ctrl *e, epd_ctrl *c, int w, int h, int flip)
 {
-    int settle = e->settle, balance = e->balance;   /* (settings: kept) */
+    int settle = e->settle, a2_any = e->a2_any, balance = e->balance;      /* (settings: kept) */
     memset(e, 0, sizeof *e);
     e->settle = settle;
+    e->a2_any = a2_any;
     e->balance = balance;
     e->c = c;
     e->flip = flip;
