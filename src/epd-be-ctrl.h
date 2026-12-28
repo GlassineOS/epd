@@ -206,7 +206,7 @@ static void ctrl_pump(epd_be_ctrl *e)
         for (int k = 0; k < e->nf && !taken; k++) taken = ctrl_overlap(a, e->f[k].a);
         if (taken) { i++; continue; }
         int full = e->q[i].full == EPD_FULL_ALL;
-        unsigned push = e->c->push && !full && e->q[i].flags & EPD_UPD_SETTLE ? EPD_CTRL_PUSH : 0;
+        unsigned push = e->c->push && !full && e->q[i].wave == EPD_WAVE_CLEAN ? EPD_CTRL_PUSH : 0;    /* (every clean-up, a window's flash too: it drives only what changes) */
         if (push && e->nf) { i++; continue; }           /* (waits for rest) */
         ctrl_look l = ctrl_scan(e, a, full);
         if (l.any || push) {                            /* (what moved may be all there already) */

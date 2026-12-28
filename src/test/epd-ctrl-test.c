@@ -329,6 +329,19 @@ static void t_push(void)
     }
     assert(sim.pushed > 0 && !sim.bad && ctl.pushes < 3);
     check_panel();
+    /* a flash of an area (a window went: no EPD_UPD_SETTLE) cleans too, on its own and
+     * where it takes in a clean-up that waits */
+    for (int waits = 0; waits < 2; waits++) {
+        ctl.balance = 100;
+        fill(40, 40, 16, 16, waits ? 0xff : 0x00);
+        upd(40, 40, 16, 16, EPD_WAVE_FAST, 0, 0);
+        if (waits) upd(40, 40, 16, 16, EPD_WAVE_CLEAN, 0, EPD_UPD_SETTLE);
+        unsigned long had = sim.pushed;
+        upd(32, 32, 32, 32, EPD_WAVE_CLEAN, EPD_FULL_CHANGED, 0);
+        drain();
+        assert(sim.pushed >= had + 16 * 16 && !sim.bad);
+        check_panel();
+    }
     /* pushed to black, then made white by a clean update: owed, and paid at sleep */
     ctl.balance = 100;
     fill(100, 40, 16, 16, 0x00);
