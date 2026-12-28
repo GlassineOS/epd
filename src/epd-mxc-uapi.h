@@ -84,7 +84,7 @@
 #ifndef _UAPI_MXC_EPDC_DRM_H_
 #define _UAPI_MXC_EPDC_DRM_H_
 
-#include <drm/drm.h>
+#include <drm.h>
 
 #if defined(__cplusplus)
 extern "C" {

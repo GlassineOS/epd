@@ -109,7 +109,7 @@ c -o $B/epd-ctrl-test epd-ctrl-test.c
 $B/epd-ctrl-test 2>"$V/ct" || { cat "$V/ct"; false; }
 # the daemon built without engine, GPU and pen: with the driver's back end it links without them,
 # and end to end on the simulated controller (real time, about 40 s)
-$CC -O2 -w -DEPDD_NO_ENGINE -DEPDD_BE_MXC -o $B/glassine-epdd-desktop-ctrl ../glassine-epdd-desktop.c ../epd-wl.c \
+$CC -O2 -w -DEPDD_NO_ENGINE -DEPDD_BE_MXC -I/usr/include/libdrm -o $B/glassine-epdd-desktop-ctrl ../glassine-epdd-desktop.c ../epd-wl.c \
     ../epd-policy.c ../epd-motion.c -lm -lpthread
 $CC -O2 -Wall -Wno-unused -DEPDD_NO_ENGINE -DEPDD_BE_SIM -o $B/epdd-ctrl-test epdd-ctrl-test.c ../epd-wl.c \
     ../epd-policy.c ../epd-motion.c -lm -lpthread \

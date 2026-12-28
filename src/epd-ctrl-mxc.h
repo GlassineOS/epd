@@ -21,9 +21,9 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
-#include <drm/drm.h>
-#include <drm/drm_fourcc.h>
-#include <drm/drm_mode.h>
+#include <drm.h>
+#include <drm_fourcc.h>
+#include <drm_mode.h>
 #include "epd-ctrl.h"
 #include "epd-mxc-uapi.h"
 
