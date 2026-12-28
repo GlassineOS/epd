@@ -15,12 +15,14 @@
 #define H 108
 static uint8_t pic[H][W];
 static epd_sim sim;
+static int rgb;             /* the next start()s: four bytes a pixel */
 static epd_be_ctrl ctl;
 static epd_backend *be;
 
 static void start(unsigned waves, int running, int flip)
 {
     epd_ctrl *c = epd_sim_init(&sim, W, H);
+    sim.rgb = rgb;
     if (waves) c->waves = waves;
     if (running) c->max_running = running;
     memset(pic, 0xff, sizeof pic);
@@ -123,6 +125,7 @@ static unsigned long sent(int m) { return ctl.sent[m]; }
 static void t_modes(void)
 {
     start(0, 0, 0);
+    ctl.settle = CTRL_SETTLE_GREY4;             /* (the end of this test changes it) */
     sim.c.push = 0;                             /* (t_push has that) */
     upd(0, 0, W, H, EPD_WAVE_CLEAN, 0, 0);
     drain();
@@ -363,6 +366,9 @@ int main(void)
     t_first_is_full();
     t_overlap();
     t_limits();
+    rgb = 1;
+    t_modes();
+    rgb = 0;
     t_modes();
     t_fallback();
     t_busy();
@@ -371,7 +377,9 @@ int main(void)
     t_open();
     t_push();
     t_sleep();
-    for (uint32_t s = 1; s <= 6; s++) t_random((int)(s & 1), s <= 2 ? 1 : s <= 4 ? 4 : 0, s);
+    for (rgb = 0; rgb < 2; rgb++) {
+        for (uint32_t s = 1; s <= 6; s++) t_random((int)(s & 1), s <= 2 ? 1 : s <= 4 ? 4 : 0, s);
+    }
     printf("epd-ctrl: ok (the controller back end on the simulated controller)\n");
     return 0;
 }

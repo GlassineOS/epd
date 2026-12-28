@@ -24,6 +24,7 @@
 typedef struct {
     epd_ctrl c;
     int w, h;                           /* set before open (sim_init) */
+    int rgb;                            /* a driver that takes XRGB8888 only (set before open) */
     uint8_t *panel, *belief;            /* 8 bit, 16 levels in the high nibble */
     uint8_t *last;                      /* the content submitted, as the driver's copy of it */
     int8_t *rec;                        /* push: bit 0 moved, the rest pushes to white minus to black */
@@ -146,7 +147,7 @@ static int sim_submit(epd_ctrl *c, epd_area a, int wave, int full, uint64_t cook
     *u = (struct sim_upd){ .a = a, .wave = wave, .full = full, .cookie = cookie, .px = malloc((size_t)a.w * a.h) };
     if (!u->px) return -ENOMEM;
     for (int y = 0; y < a.h; y++)                   /* (copied now, as the driver does) */
-        for (int x = 0; x < a.w; x++) u->px[(size_t)y * a.w + x] = (uint8_t)c->fb[(size_t)(a.y + y) * c->fb_stride + a.x + x];
+        for (int x = 0; x < a.w; x++) u->px[(size_t)y * a.w + x] = c->fb[((size_t)(a.y + y) * c->fb_stride + a.x + x) * c->fb_cpp];
     sim_note(s, a, u->px, wave, full, flags);
     s->n++;
     s->submits++;
@@ -170,7 +171,8 @@ static int sim_open(epd_ctrl *c)
     if (s->fail_open) return -s->fail_open;
     size_t n = (size_t)s->w * s->h;
     if (!c->fb) {
-        c->fb = calloc(n, 4);
+        c->fb_cpp = s->rgb ? 4 : 1;
+        c->fb = calloc(n, c->fb_cpp);
         s->panel = malloc(n);
         s->belief = malloc(n);
         s->last = malloc(n);

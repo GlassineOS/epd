@@ -98,6 +98,15 @@ static inline int ctrl_bw(uint8_t v) { return (v >> 4) == 0 || (v >> 4) == 15; }
 /* the nearest of the four greys GC4 shows */
 static inline uint8_t ctrl_grey4(uint8_t v) { return (uint8_t)((v + 40) / 80 * 80); }
 
+/* 8 pixels of the same 16 greys */
+static inline int ctrl_same8(const uint8_t *a, const uint8_t *b)
+{
+    uint64_t p, q;
+    memcpy(&p, a, 8);
+    memcpy(&q, b, 8);
+    return !((p ^ q) & 0xf0f0f0f0f0f0f0f0ull);
+}
+
 /* what an update of a changes, and what modes can take it there */
 typedef struct { int any, to_bw, from_bw; } ctrl_look;
 
@@ -108,7 +117,11 @@ static ctrl_look ctrl_scan(const epd_be_ctrl *e, epd_area a, int full)
     for (int y = a.y; y < a.y + a.h; y++) {
         const uint8_t *n = e->content + (size_t)y * e->stride, *o = e->asked + (size_t)y * w, *s = e->shown + (size_t)y * w;
         for (int x = a.x; x < a.x + a.w; x++) {
-            if (!full && (n[x] >> 4) == (o[x] >> 4)) continue;
+            if (!full) {
+                while (x + 8 <= a.x + a.w && ctrl_same8(n + x, o + x)) x += 8;
+                if (x >= a.x + a.w) break;
+                if ((n[x] >> 4) == (o[x] >> 4)) continue;
+            }
             l.any = 1;
             if (!ctrl_bw(n[x])) l.to_bw = 0;
             if (!ctrl_bw(s[x])) l.from_bw = 0;
@@ -133,21 +146,68 @@ static int ctrl_mode(const epd_be_ctrl *e, int wave, unsigned flags, ctrl_look l
     return EPD_CW_GC16;
 }
 
-/* a's pixels into the framebuffer as mode shows them; commit: the controller took them */
-static void ctrl_fill(epd_be_ctrl *e, epd_area a, int mode, int full, int commit)
+/* n greys into the framebuffer from panel pixel x, y on (turned, where the panel is) */
+static void ctrl_put(epd_be_ctrl *e, int x, int y, const uint8_t *v, int n)
 {
-    const int w = e->be.caps.width, h = e->be.caps.height;
+    const int w = e->be.caps.width, h = e->be.caps.height, flip = e->flip;
+    size_t at = (size_t)(flip ? h - 1 - y : y) * e->c->fb_stride + (flip ? w - 1 - x : x);
+    int i = 0;
+    if (e->c->fb_cpp == 1) {
+        uint8_t *fb = e->c->fb + at;
+        if (!flip) { memcpy(fb, v, n); return; }
+        for (; i + 8 <= n; i += 8) {
+            uint64_t p;
+            memcpy(&p, v + i, 8);
+            p = __builtin_bswap64(p);
+            memcpy(fb - i - 7, &p, 8);
+        }
+        for (; i < n; i++) fb[-i] = v[i];
+        return;
+    }
+    uint32_t *fb = (uint32_t *)(void *)e->c->fb + at;
+    for (; i < n; i++) fb[flip ? -i : i] = v[i] * 0x010101u;
+}
+
+/* a's pixels into the framebuffer as mode shows them */
+static void ctrl_fill(epd_be_ctrl *e, epd_area a, int mode, int full)
+{
+    const int w = e->be.caps.width;
+    uint8_t v[256];
+    for (int y = a.y; y < a.y + a.h; y++) {
+        const uint8_t *n = e->content + (size_t)y * e->stride + a.x;
+        const uint8_t *o = e->asked + (size_t)y * w + a.x, *s = e->shown + (size_t)y * w + a.x;
+        for (int x = 0; x < a.w;) {
+            int k = a.w - x < (int)sizeof v ? a.w - x : (int)sizeof v;
+            memcpy(v, s + x, k);
+            for (int i = 0; i < k; i++) {
+                if (!full) {
+                    while (i + 8 <= k && ctrl_same8(n + x + i, o + x + i)) i += 8;
+                    if (i >= k) break;
+                    if (!((n[x + i] ^ o[x + i]) & 0xf0)) continue;
+                }
+                v[i] = mode == EPD_CW_GC4 ? ctrl_grey4(n[x + i]) : n[x + i];
+            }
+            ctrl_put(e, a.x + x, y, v, k);
+            x += k;
+        }
+    }
+}
+
+/* the controller took them: what each pixel was asked for and shows now */
+static void ctrl_took(epd_be_ctrl *e, epd_area a, int mode, int full)
+{
+    const int w = e->be.caps.width;
     for (int y = a.y; y < a.y + a.h; y++) {
         const uint8_t *n = e->content + (size_t)y * e->stride;
         uint8_t *o = e->asked + (size_t)y * w, *s = e->shown + (size_t)y * w;
-        uint32_t *fb = e->c->fb + (size_t)(e->flip ? h - 1 - y : y) * e->c->fb_stride;
         for (int x = a.x; x < a.x + a.w; x++) {
-            uint8_t v = s[x];
-            if (full || (n[x] >> 4) != (o[x] >> 4)) {
-                v = mode == EPD_CW_GC4 ? ctrl_grey4(n[x]) : n[x];
-                if (commit) { o[x] = n[x]; s[x] = v; }
+            if (!full) {
+                while (x + 8 <= a.x + a.w && ctrl_same8(n + x, o + x)) x += 8;
+                if (x >= a.x + a.w) break;
+                if (!((n[x] ^ o[x]) & 0xf0)) continue;
             }
-            fb[e->flip ? w - 1 - x : x] = v * 0x010101u;
+            o[x] = n[x];
+            s[x] = mode == EPD_CW_GC4 ? ctrl_grey4(n[x]) : n[x];
         }
     }
 }
@@ -167,10 +227,7 @@ static void ctrl_balance(epd_be_ctrl *e)
 {
     const int w = e->be.caps.width, h = e->be.caps.height;
     int mode = e->settle == CTRL_SETTLE_GREY4 && e->c->waves >> EPD_CW_GC4 & 1 ? EPD_CW_GC4 : EPD_CW_GC16;
-    for (int y = 0; y < h; y++) {
-        uint32_t *fb = e->c->fb + (size_t)(e->flip ? h - 1 - y : y) * e->c->fb_stride;
-        for (int x = 0; x < w; x++) fb[e->flip ? w - 1 - x : x] = e->shown[(size_t)y * w + x] * 0x010101u;
-    }
+    for (int y = 0; y < h; y++) ctrl_put(e, 0, y, e->shown + (size_t)y * w, w);
     int r = e->c->submit(e->c, (epd_area){ 0, 0, w, h }, mode, 0, ++e->cookie, EPD_CTRL_BALANCE);
     if (r == -EBUSY) { e->busy = 1; return; }
     if (r == -EOPNOTSUPP) e->c->push = 0;
@@ -194,14 +251,14 @@ static void ctrl_pump(epd_be_ctrl *e)
         ctrl_look l = ctrl_scan(e, a, full);
         if (l.any || push) {                            /* (what moved may be all there already) */
             int mode = ctrl_mode(e, e->q[i].wave, e->q[i].flags, l);
-            ctrl_fill(e, a, mode, full, 0);
+            ctrl_fill(e, a, mode, full);
             epd_area d = a;
             if (e->flip) { d.x = e->be.caps.width - a.x - a.w; d.y = e->be.caps.height - a.y - a.h; }
             int r = e->c->submit(e->c, d, mode, full, ++e->cookie, push);
             if (r == -EBUSY) { e->busy = 1; return; }
             if (r == -EOPNOTSUPP && push) { e->c->push = 0; continue; }
             if (r) { ctrl_fail(e, "submit", r); return; }
-            ctrl_fill(e, a, mode, full, 1);
+            ctrl_took(e, a, mode, full);
             ctrl_flight(e, a, mode);
             if (push && e->balance >= 0 && ++e->pushes >= (e->balance ? e->balance : CTRL_BALANCE_EVERY)) e->balance_due = 1;
         }

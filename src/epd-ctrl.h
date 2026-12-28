@@ -31,8 +31,9 @@ struct epd_ctrl {
     int max_running;                    /* updates it drives at once */
     int push;                           /* takes EPD_CTRL_PUSH and EPD_CTRL_BALANCE, only while nothing runs */
     int ms[EPD_CW_N];                   /* about how long each takes */
-    uint32_t *fb;                       /* XRGB8888, the panel's size */
+    uint8_t *fb;                        /* the panel's size */
     int fb_stride;                      /* pixels a row */
+    int fb_cpp;                         /* bytes a pixel: 1 grey, 4 XRGB8888 */
 
     /* (re)open: sets the above. 0 or -errno */
     int (*open)(epd_ctrl *c);

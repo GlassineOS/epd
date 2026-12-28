@@ -109,20 +109,30 @@ static int mxc_modeset(epd_mxc *m)
     con.prop_values_ptr = (uintptr_t)vals;
     con.encoders_ptr = (uintptr_t)cenc;
     if ((r = mxc_ioctl(m->fd, DRM_IOCTL_MODE_GETCONNECTOR, &con))) return r;
-    struct drm_mode_create_dumb d = { .width = modes[0].hdisplay, .height = modes[0].vdisplay, .bpp = 32 };
-    if ((r = mxc_ioctl(m->fd, DRM_IOCTL_MODE_CREATE_DUMB, &d))) return r;
-    m->handle = d.handle;
-    m->size = d.size;
-    struct drm_mode_fb_cmd2 f = { .width = d.width, .height = d.height, .pixel_format = DRM_FORMAT_XRGB8888,
-                                  .handles = { d.handle }, .pitches = { d.pitch } };
-    if ((r = mxc_ioctl(m->fd, DRM_IOCTL_MODE_ADDFB2, &f))) return r;
-    m->fb_id = f.fb_id;
+    /* grey, a byte a pixel; a driver before that takes XRGB8888 only */
+    struct drm_mode_create_dumb d;
+    for (int cpp = 1;; cpp = 4) {
+        d = (struct drm_mode_create_dumb){ .width = modes[0].hdisplay, .height = modes[0].vdisplay, .bpp = (uint32_t)cpp * 8 };
+        if ((r = mxc_ioctl(m->fd, DRM_IOCTL_MODE_CREATE_DUMB, &d))) return r;
+        m->handle = d.handle;
+        m->size = d.size;
+        struct drm_mode_fb_cmd2 f = { .width = d.width, .height = d.height, .pixel_format = cpp == 1 ? DRM_FORMAT_R8 : DRM_FORMAT_XRGB8888,
+                                      .handles = { d.handle }, .pitches = { d.pitch } };
+        r = mxc_ioctl(m->fd, DRM_IOCTL_MODE_ADDFB2, &f);
+        m->c.fb_cpp = cpp;
+        m->fb_id = f.fb_id;
+        if (!r) break;
+        if (cpp == 4) return r;
+        struct drm_mode_destroy_dumb x = { .handle = m->handle };
+        mxc_ioctl(m->fd, DRM_IOCTL_MODE_DESTROY_DUMB, &x);
+        m->handle = m->fb_id = 0;
+    }
     struct drm_mode_map_dumb map = { .handle = d.handle };
     if ((r = mxc_ioctl(m->fd, DRM_IOCTL_MODE_MAP_DUMB, &map))) return r;
     void *p = mmap(NULL, m->size, PROT_READ | PROT_WRITE, MAP_SHARED, m->fd, (off_t)map.offset);
     if (p == MAP_FAILED) return -errno;
     m->c.fb = p;
-    m->c.fb_stride = (int)(d.pitch / 4);
+    m->c.fb_stride = (int)d.pitch / m->c.fb_cpp;
     m->c.width = (int)d.width;
     m->c.height = (int)d.height;
     memset(p, 0xff, m->size);

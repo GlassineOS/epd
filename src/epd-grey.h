@@ -114,6 +114,39 @@ static inline void epd_grey_rect_scalar_mode(const uint8_t *lut, int lum, uint8_
     }
 }
 
+/* the same bytes, for a processor without the NEON form below (a Cortex-A9): neutral greys
+ * and a colour repeated from the pixel before come from a table, so few pixels take the
+ * square root; in tiles of 32 x 32, so neither the rows read nor the columns written
+ * (one pixel of w is pw bytes on) leave the first cache */
+#define EPD_GREY_TILE 32
+static inline void epd_grey_rect_tiled_mode(const uint8_t *lut, int lum, uint8_t *dst, int pw, const uint32_t *px,
+                                            int stride, int x, int y, int w, int h)
+{
+    if ((long)w * h < 1024) { epd_grey_rect_scalar_mode(lut, lum, dst, pw, px, stride, x, y, w, h); return; }
+    uint8_t g[256];
+    for (uint32_t v = 0; v < 256; v++) g[v] = epd_grey_px_mode(lut, lum, v * 0x010101u);
+    uint32_t last = 0;
+    uint8_t lg = g[0];
+    for (int ty = 0; ty < h; ty += EPD_GREY_TILE) {
+        int th = h - ty < EPD_GREY_TILE ? h - ty : EPD_GREY_TILE;
+        for (int tx = 0; tx < w; tx += EPD_GREY_TILE) {
+            int tw = w - tx < EPD_GREY_TILE ? w - tx : EPD_GREY_TILE;
+            for (int j = 0; j < th; j++) {
+                const uint32_t *row = px + (size_t)(ty + j) * stride + tx;
+                uint8_t *d = dst + (size_t)(x + tx) * pw + (pw - 1 - (y + ty + j));
+                for (int i = 0; i < tw; i++, d += pw) {
+                    uint32_t c = row[i] & 0xffffffu;
+                    if (c != last) {
+                        last = c;
+                        lg = (c ^ c >> 8) & 0xffffu ? epd_grey_px_mode(lut, lum, c) : g[c & 0xff];
+                    }
+                    *d = lg;
+                }
+            }
+        }
+    }
+}
+
 static inline void epd_grey_rect_scalar(const uint8_t *lut, uint8_t *dst, int pw, const uint32_t *px, int stride,
                                         int x, int y, int w, int h)
 {
@@ -223,7 +256,7 @@ static inline void epd_grey_rect_band_mode(const uint8_t *lut, int lum, uint8_t 
     if (h8 < h) epd_grey_rect_scalar_mode(lut, lum, dst, pw, px + (size_t)h8 * stride, stride, x, y + h8, w, h - h8);
 #else
     (void)band;
-    epd_grey_rect_scalar_mode(lut, lum, dst, pw, px, stride, x, y, w, h);
+    epd_grey_rect_tiled_mode(lut, lum, dst, pw, px, stride, x, y, w, h);
 #endif
 }
 
