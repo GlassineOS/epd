@@ -28,6 +28,7 @@
 #include <string.h>
 #include "epd-backend.h"
 #include "epd-ctrl.h"
+#include "epd-ctrl-row.h"
 
 #define CTRL_QUEUE 64
 #define CTRL_FLIGHT 64
@@ -94,40 +95,17 @@ static void ctrl_fail(epd_be_ctrl *e, const char *what, int err)
     fprintf(stderr, "glassine-epdd-desktop: %s: the panel failed (%s): off, trying again in %d s\n", e->c->name, e->why, e->retry_ms / 1000);
 }
 
-static inline int ctrl_bw(uint8_t v) { return (v >> 4) == 0 || (v >> 4) == 15; }
-/* the nearest of the four greys GC4 shows */
-static inline uint8_t ctrl_grey4(uint8_t v) { return (uint8_t)((v + 40) / 80 * 80); }
-
-/* 8 pixels of the same 16 greys */
-static inline int ctrl_same8(const uint8_t *a, const uint8_t *b)
-{
-    uint64_t p, q;
-    memcpy(&p, a, 8);
-    memcpy(&q, b, 8);
-    return !((p ^ q) & 0xf0f0f0f0f0f0f0f0ull);
-}
-
 /* what an update of a changes, and what modes can take it there */
 typedef struct { int any, to_bw, from_bw; } ctrl_look;
 
 static ctrl_look ctrl_scan(const epd_be_ctrl *e, epd_area a, int full)
 {
-    ctrl_look l = { 0, 1, 1 };
     const int w = e->be.caps.width;
-    for (int y = a.y; y < a.y + a.h; y++) {
-        const uint8_t *n = e->content + (size_t)y * e->stride, *o = e->asked + (size_t)y * w, *s = e->shown + (size_t)y * w;
-        for (int x = a.x; x < a.x + a.w; x++) {
-            if (!full) {
-                while (x + 8 <= a.x + a.w && ctrl_same8(n + x, o + x)) x += 8;
-                if (x >= a.x + a.w) break;
-                if ((n[x] >> 4) == (o[x] >> 4)) continue;
-            }
-            l.any = 1;
-            if (!ctrl_bw(n[x])) l.to_bw = 0;
-            if (!ctrl_bw(s[x])) l.from_bw = 0;
-        }
-    }
-    return l;
+    unsigned r = 0;
+    /* (all three seen: the rest can add nothing) */
+    for (int y = a.y; y < a.y + a.h && r != (ROW_ANY | ROW_TO_GREY | ROW_FROM_GREY); y++)
+        r |= row_look(e->content + (size_t)y * e->stride + a.x, e->asked + (size_t)y * w + a.x, e->shown + (size_t)y * w + a.x, a.w, full);
+    return (ctrl_look){ !!(r & ROW_ANY), !(r & ROW_TO_GREY), !(r & ROW_FROM_GREY) };
 }
 
 /* the controller's mode for a wanted one */
@@ -176,19 +154,10 @@ static void ctrl_fill(epd_be_ctrl *e, epd_area a, int mode, int full)
     for (int y = a.y; y < a.y + a.h; y++) {
         const uint8_t *n = e->content + (size_t)y * e->stride + a.x;
         const uint8_t *o = e->asked + (size_t)y * w + a.x, *s = e->shown + (size_t)y * w + a.x;
-        for (int x = 0; x < a.w;) {
-            int k = a.w - x < (int)sizeof v ? a.w - x : (int)sizeof v;
-            memcpy(v, s + x, k);
-            for (int i = 0; i < k; i++) {
-                if (!full) {
-                    while (i + 8 <= k && ctrl_same8(n + x + i, o + x + i)) i += 8;
-                    if (i >= k) break;
-                    if (!((n[x + i] ^ o[x + i]) & 0xf0)) continue;
-                }
-                v[i] = mode == EPD_CW_GC4 ? ctrl_grey4(n[x + i]) : n[x + i];
-            }
+        for (int x = 0, k; x < a.w; x += k) {
+            k = a.w - x < (int)sizeof v ? a.w - x : (int)sizeof v;
+            row_shows(v, n + x, o + x, s + x, k, mode == EPD_CW_GC4, full);
             ctrl_put(e, a.x + x, y, v, k);
-            x += k;
         }
     }
 }
@@ -197,19 +166,8 @@ static void ctrl_fill(epd_be_ctrl *e, epd_area a, int mode, int full)
 static void ctrl_took(epd_be_ctrl *e, epd_area a, int mode, int full)
 {
     const int w = e->be.caps.width;
-    for (int y = a.y; y < a.y + a.h; y++) {
-        const uint8_t *n = e->content + (size_t)y * e->stride;
-        uint8_t *o = e->asked + (size_t)y * w, *s = e->shown + (size_t)y * w;
-        for (int x = a.x; x < a.x + a.w; x++) {
-            if (!full) {
-                while (x + 8 <= a.x + a.w && ctrl_same8(n + x, o + x)) x += 8;
-                if (x >= a.x + a.w) break;
-                if (!((n[x] ^ o[x]) & 0xf0)) continue;
-            }
-            o[x] = n[x];
-            s[x] = mode == EPD_CW_GC4 ? ctrl_grey4(n[x]) : n[x];
-        }
-    }
+    for (int y = a.y; y < a.y + a.h; y++)
+        row_took(e->content + (size_t)y * e->stride + a.x, e->asked + (size_t)y * w + a.x, e->shown + (size_t)y * w + a.x, a.w, mode == EPD_CW_GC4, full);
 }
 
 /* one submitted: keep its area until its event */

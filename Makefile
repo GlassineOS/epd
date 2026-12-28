@@ -30,7 +30,7 @@ glassine-epdd-desktop: $(DESKTOP_SRC) $(S)/epd-adapter.h
 		-lEGL -lm -lpthread -ldrm
 
 CTRL_SRC = $(S)/glassine-epdd-desktop.c $(S)/epd-wl.c $(S)/epd-policy.c $(S)/epd-motion.c
-glassine-epdd-desktop-ctrl: $(CTRL_SRC) $(S)/epd-adapter.h $(S)/epd-backend.h $(S)/epd-ctrl.h $(S)/epd-be-ctrl.h \
+glassine-epdd-desktop-ctrl: $(CTRL_SRC) $(S)/epd-adapter.h $(S)/epd-backend.h $(S)/epd-ctrl.h $(S)/epd-ctrl-row.h $(S)/epd-be-ctrl.h \
 		$(S)/epd-ctrl-mxc.h $(S)/epd-mxc-uapi.h $(S)/epd-ctrl-sim.h
 	$(CC) $(CFLAGS) $(WARN) $(DRM_CFLAGS) -DEPDD_NO_ENGINE -DEPDD_BE_MXC -o $@ $(CTRL_SRC) -lm -lpthread
 

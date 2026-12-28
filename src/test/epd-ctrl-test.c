@@ -122,6 +122,29 @@ static void t_limits(void)
 }
 
 static unsigned long sent(int m) { return ctl.sent[m]; }
+/* the rows' fast form (NEON, where this processor has it) against the plain one */
+static void t_rows(void)
+{
+    uint8_t n[90], o[90], s[90], o2[90], s2[90], v[90], v2[90];
+    uint32_t r = 7;
+    for (int k = 0; k < 20000; k++) {
+        for (int i = 0; i < 90; i++) {
+            r = r * 1664525u + 1013904223u;
+            n[i] = (uint8_t)(r >> 24);
+            if (k % 3) n[i] = n[i] > 127 ? 0xff : 0;
+            o[i] = r >> 8 & 3 || k % 7 == 0 ? n[i] ^ (r >> 12 & 15) : (uint8_t)(r >> 16);
+            s[i] = (uint8_t)(k % 2 ? r >> 9 : r >> 10 & 1 ? 0xff : 0);
+        }
+        int at = k % 5, w = k % 85, g = k >> 1 & 1, full = k % 11 == 0;
+        memcpy(o2, o, 90); memcpy(s2, s, 90); memset(v, 1, 90); memset(v2, 1, 90);
+        assert(row_look(n + at, o + at, s + at, w, full) == row_look_c(n + at, o + at, s + at, w, full));
+        row_shows(v + at, n + at, o + at, s + at, w, g, full);
+        row_shows_c(v2 + at, n + at, o + at, s + at, w, g, full);
+        row_took(n + at, o + at, s + at, w, g, full);
+        row_took_c(n + at, o2 + at, s2 + at, w, g, full);
+        assert(!memcmp(v, v2, 90) && !memcmp(o, o2, 90) && !memcmp(s, s2, 90));
+    }
+}
 static void t_modes(void)
 {
     start(0, 0, 0);
@@ -366,6 +389,7 @@ int main(void)
     t_first_is_full();
     t_overlap();
     t_limits();
+    t_rows();
     rgb = 1;
     t_modes();
     rgb = 0;

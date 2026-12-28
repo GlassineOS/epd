@@ -125,8 +125,9 @@ static inline void epd_grey_rect_tiled_mode(const uint8_t *lut, int lum, uint8_t
     if ((long)w * h < 1024) { epd_grey_rect_scalar_mode(lut, lum, dst, pw, px, stride, x, y, w, h); return; }
     uint8_t g[256];
     for (uint32_t v = 0; v < 256; v++) g[v] = epd_grey_px_mode(lut, lum, v * 0x010101u);
-    uint32_t last = 0;
-    uint8_t lg = g[0];
+    uint32_t last = 0, met[256] = { 0 };        /* colours met: a tinted page's text has few */
+    uint8_t lg = g[0], mg[256];
+    mg[0] = g[0];                               /* (black's place is 0, and nothing else is 0) */
     for (int ty = 0; ty < h; ty += EPD_GREY_TILE) {
         int th = h - ty < EPD_GREY_TILE ? h - ty : EPD_GREY_TILE;
         for (int tx = 0; tx < w; tx += EPD_GREY_TILE) {
@@ -138,7 +139,11 @@ static inline void epd_grey_rect_tiled_mode(const uint8_t *lut, int lum, uint8_t
                     uint32_t c = row[i] & 0xffffffu;
                     if (c != last) {
                         last = c;
-                        lg = (c ^ c >> 8) & 0xffffu ? epd_grey_px_mode(lut, lum, c) : g[c & 0xff];
+                        if ((c ^ c >> 8) & 0xffffu) {
+                            uint32_t k = c * 0x9e3779b1u >> 24;
+                            if (met[k] != c) { met[k] = c; mg[k] = epd_grey_px_mode(lut, lum, c); }
+                            lg = mg[k];
+                        } else lg = g[c & 0xff];
                     }
                     *d = lg;
                 }
