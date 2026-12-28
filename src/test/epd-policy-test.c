@@ -1312,6 +1312,7 @@ static void scenario_page_melt(int settle)         /* settle=melt on top: it cha
     burst(&p, &now, one(page), win, PM_AUTO, j);
     idle_until(&p, &now, now + 3000, j);
     CHECK(count(j, WF_GC16, M_SCREEN) == 0 && count(j, WF_GC16, M_PART) == 1, "page melt, held: the next page flashed again");
+    CHECK(p.pages_n == 1, "page melt, held: %u pages counted after the flash, not 1", p.pages_n);
     burst_pages = 0;
     free(j);
 }

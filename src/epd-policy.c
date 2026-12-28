@@ -867,6 +867,7 @@ static void cleanup(policy *p, int64_t now, actions *out)
             box b = { 0, 0, p->W, p->H };
             grab(out, b);
             send_gc16n(p, out, b, M_SCREEN, who, SEND_WFLASH, now);
+            p->pages_n = 0;                     /* (counted from here: the pages turned while it waited are clean too) */
             list_drop_inside(&p->ptr_dirty, b);
             p->calm.n = 0;
         }
