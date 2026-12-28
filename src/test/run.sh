@@ -107,6 +107,16 @@ $B/epdd-submit-test
 # overlap, newest content, fallback modes, failure and recovery
 c -o $B/epd-ctrl-test epd-ctrl-test.c
 $B/epd-ctrl-test 2>"$V/ct" || { cat "$V/ct"; false; }
+# the daemon built without engine, GPU and pen: with the driver's back end it links without them,
+# and end to end on the simulated controller (real time, about 40 s)
+$CC -O2 -w -DEPDD_NO_ENGINE -DEPDD_BE_MXC -o $B/glassine-epdd-desktop-ctrl ../glassine-epdd-desktop.c ../epd-wl.c \
+    ../epd-policy.c ../epd-motion.c -lm -lpthread
+$CC -O2 -Wall -Wno-unused -DEPDD_NO_ENGINE -DEPDD_BE_SIM -o $B/epdd-ctrl-test epdd-ctrl-test.c ../epd-wl.c \
+    ../epd-policy.c ../epd-motion.c -lm -lpthread \
+    -Wl,--wrap=open,--wrap=fopen,--wrap=stat,--wrap=mkdir,--wrap=chown,--wrap=chmod,--wrap=unlink,--wrap=mkfifo,--wrap=opendir
+mkdir "$V/ctrl"
+timeout 120 $B/epdd-ctrl-test "$V/ctrl" 2>"$V/ec" || { tail -20 "$V/ec"; false; }
+grep -E '^(check:|epdd-ctrl)' "$V/ec"
 
 # the group of the FIFO, the profile directory, eink.conf and the socket: named once
 c -o $B/epd-group-test epd-group-test.c

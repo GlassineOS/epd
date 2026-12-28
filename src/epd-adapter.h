@@ -10,7 +10,10 @@
  * trailing blanks and the line end are dropped (a value keeps its inner
  * blanks). Unknown keys are ignored: other tools read their own from the
  * same file. The keys:
- *   panel_width, panel_height  the panel's native size (the engine's, so far)
+ *   panel_width, panel_height  the panel's native size (the engine drives 1872x1404
+ *                 only; a controller's build takes up to that)
+ *   backend       which panel back end, of those the build holds: engine,
+ *                 mxc-epdc, sim (specs/001-panel-back-ends). No key: the build's
  *   panel_width_mm  the panel's width in mm (0 = not given): the pen's default width
  *                 (epd-penstyle.h) and the shell's interface size read it; no key,
  *                 the density of the Note Air's panel (EPD_AD_PX_PER_MM)
@@ -62,6 +65,7 @@ typedef struct {
     int width, height, rot, temp_scale;
     double width_mm;                    /* 0: not given */
     char waveform[256];
+    char backend[16];                   /* "": the build's */
     char temp[EPD_AD_N][256];           /* a list ends at its first empty entry */
     char light[EPD_AD_N][256];
     char sleep_text[64];
@@ -119,6 +123,7 @@ static inline void epd_adapter_parse(epd_adapter *a, FILE *f)
         else if (!strcmp(l, "rotation")) a->rot = !strcmp(v, "cw") ? EPD_ROT_CW : !strcmp(v, "none") ? EPD_ROT_NONE : EPD_ROT_CCW;
         else if (!strcmp(l, "waveform"))
             snprintf(a->waveform, sizeof a->waveform, "%s", *v && strlen(v) < sizeof a->waveform ? v : EPD_AD_WAVEFORM);
+        else if (!strcmp(l, "backend")) snprintf(a->backend, sizeof a->backend, "%.15s", v);
         else if (!strcmp(l, "temperature")) epd_ad_entry(a->temp[0], sizeof a->temp[0], &nt, v);
         else if (!strcmp(l, "temperature_scale")) a->temp_scale = atoi(v) > 0 ? atoi(v) : 1;
         else if (!strcmp(l, "frontlight")) epd_ad_entry(a->light[0], sizeof a->light[0], &nl, v);

@@ -18,6 +18,9 @@ track of what the panel shows.
 | `src/epd-drm.c` | streams drive frames to the panel through DRM (mainline kernel) |
 | `src/epd-gpu.c`, `src/epd-stagger.c` | the engine's passes on the GPU (EGL / GLES compute) and the staggered fast steps |
 | `src/epd-policy.c`, `src/epd-motion.c` | the refresh policy: which mode, when to clean up, motion |
+| `src/epd-backend.h`, `src/epd-be-engine.h` | the panel back end boundary, and the engine behind it ([Back ends](#back-ends)) |
+| `src/epd-ctrl.h`, `src/epd-be-ctrl.h` | a panel with its own display controller: the device interface and the back end over it |
+| `src/epd-ctrl-mxc.h`, `src/epd-ctrl-sim.h`, `src/epd-mxc-uapi.h` | the i.MX EPDC's ioctls (a copy of GlassineOS/linux's header) and a simulated controller |
 | `src/epd-ingest.c`, `src/epd-wl.c` | frame ingest from the Wayland compositor's e-ink output backend |
 | `src/epd-brush.c` | pen preview brushes |
 | `src/epd-penstyle.c` | the user's default pen ink: the `@pen*` globals of `eink.conf` -> a brush (a brush that tapers at the start of a stroke, charcoal's mask of full-ink specks) |
@@ -48,8 +51,25 @@ and `glassine-epd-show` let `GLASSINE_EPDD_WBF` override the waveform and run on
 defaults without the file; `glassine-epdd` needs the file (`-c PATH` names another one,
 default `/etc/glassine/epd.conf`; `-s PATH` the socket, default `/dev/socket/glassine-epd`;
 it exits with 1 if the file can't be loaded: [`docs/daemon-options.md`](docs/daemon-options.md)). The engine itself is still
-built for one panel geometry (1872 × 1404, `src/epd-engine.h`); making that a runtime
-setting is open work.
+built for one panel geometry (1872 × 1404, `src/epd-engine.h`): the desktop daemon
+refuses another size with a message naming both. The engine-less build takes its size
+from the file, up to 1872 × 1404.
+
+## Back ends
+
+The desktop daemon's rules (when to update, how, when to clean up) sit above a panel
+back end ([`specs/001-panel-back-ends`](specs/001-panel-back-ends/spec.md)). `make`
+builds it with the engine; `make glassine-epdd-desktop-ctrl` builds it for a panel
+with a controller of its own, without engine, GPU or pen code, and `make install-ctrl`
+installs that one as `glassine-epdd-desktop`.
+
+The controller build names its back end with `backend=` in `epd.conf` (`mxc-epdc`, the
+default it holds; `sim` only in test builds) and takes `rotation=ccw` or `cw` (the
+latter turned by 180 degrees). The controller drives whole updates: of the pen, the
+drive, the GPU and the ingest settings it has none, and answers each in its log
+(`...: not a setting of this panel`). `settle=melt` (default) settles a picture into
+four greys without a flash where the controller has that mode, `settle=gc16` into
+sixteen. This build is new and has not been tried on a device.
 
 ## Runtime interfaces
 

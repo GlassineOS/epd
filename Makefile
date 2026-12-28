@@ -1,5 +1,7 @@
 # glassine-epdd: the recovery's panel daemon (CPU engine, static)
 # glassine-epd-show: shows a PGM on the panel (boot splash, static)
+# glassine-epdd-desktop-ctrl: the same daemon without the engine, for a panel with a controller of
+#   its own (specs/001-panel-back-ends); installed by install-ctrl as glassine-epdd-desktop
 # glassine-epdlab: blind synthetic panel tests (raw drive frames; the desktop daemon hands its process over)
 # glassine-epdd-desktop: the desktop session's panel daemon (GPU engine; its frames come from sway)
 CC ?= cc
@@ -27,6 +29,14 @@ glassine-epdd-desktop: $(DESKTOP_SRC) $(S)/epd-adapter.h
 	$(CC) $(CFLAGS) -fvect-cost-model=cheap -Wall -DEPD_GPU -DEGL_NO_X11 $(DRM_CFLAGS) -o $@ $(DESKTOP_SRC) \
 		-lEGL -lm -lpthread -ldrm
 
+CTRL_SRC = $(S)/glassine-epdd-desktop.c $(S)/epd-wl.c $(S)/epd-policy.c $(S)/epd-motion.c
+glassine-epdd-desktop-ctrl: $(CTRL_SRC) $(S)/epd-adapter.h $(S)/epd-backend.h $(S)/epd-ctrl.h $(S)/epd-be-ctrl.h \
+		$(S)/epd-ctrl-mxc.h $(S)/epd-mxc-uapi.h $(S)/epd-ctrl-sim.h
+	$(CC) $(CFLAGS) $(WARN) -DEPDD_NO_ENGINE -DEPDD_BE_MXC -o $@ $(CTRL_SRC) -lm -lpthread
+
+install-ctrl: glassine-epdd-desktop-ctrl
+	install -Dm755 glassine-epdd-desktop-ctrl $(DESTDIR)$(PREFIX)/sbin/glassine-epdd-desktop
+
 check:
 	sh $(S)/test/run.sh
 
@@ -40,6 +50,6 @@ install: all
 	install -Dm644 $(S)/glassine-epd-output-proto.h $(DESTDIR)$(PREFIX)/include/glassine/glassine-epd-output-proto.h
 
 clean:
-	rm -f glassine-epdd glassine-epd-show glassine-epdlab glassine-epdd-desktop
+	rm -f glassine-epdd glassine-epd-show glassine-epdlab glassine-epdd-desktop glassine-epdd-desktop-ctrl
 
-.PHONY: all check install clean
+.PHONY: all check install install-ctrl clean
