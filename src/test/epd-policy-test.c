@@ -1286,20 +1286,20 @@ static void scenario_page_melt(int settle)         /* settle=melt on top: it cha
     burst(&p, &now, one(page), win, PM_AUTO, j);
     const actions *o = &j->log[j->n - 1];
     CHECK(count(j, WF_DU, M_PART) == settle && (!settle || o->a[0].n == DU_DIRECT), "page melt: an app without pages= got the cut step");
-    /* a panel with its own controller (no engine, no cuts): black and white at once too */
+    /* a panel with its own controller (page_hold): black and white at once too */
     idle_until(&p, &now, now + 3000, j);
-    p.has_engine = 0;
+    p.page_hold = 1;
     burst_pages = PAGES_FLASH;
     p.pages_n = 0;
     j->n = 0;
     burst(&p, &now, one(page), win, PM_AUTO, j);
     o = &j->log[j->n - 1];
-    CHECK(o->n == 1 && o->a[0].wf == WF_DU && o->a[0].n == 0, "page melt: no engine: not black and white alone (%d actions)", o->n);
+    CHECK(o->n == 1 && o->a[0].wf == WF_DU, "page melt, held: not black and white alone (%d actions)", o->n);
     /* turned on every 400 ms: no greys in between, one time after the last */
     for (int i = 0; i < 4; i++) { idle_until(&p, &now, now + 400, j); burst(&p, &now, one(page), win, PM_AUTO, j); }
-    CHECK(count(j, WF_GC16, M_PART) == 0 && count(j, WF_DU, M_PART) == 5, "page melt: no engine: %d greys between quick pages", count(j, WF_GC16, M_PART));
+    CHECK(count(j, WF_GC16, M_PART) == 0 && count(j, WF_DU, M_PART) == 5, "page melt, held: %d greys between quick pages", count(j, WF_GC16, M_PART));
     idle_until(&p, &now, now + 3000, j);
-    CHECK(count(j, WF_GC16, M_PART) == 1 && p.state == S_IDLE, "page melt: no engine: %d greys after the last page, %s", count(j, WF_GC16, M_PART), state_name(p.state));
+    CHECK(count(j, WF_GC16, M_PART) == 1 && p.state == S_IDLE, "page melt, held: %d greys after the last page, %s", count(j, WF_GC16, M_PART), state_name(p.state));
     /* the Nth page's flash shows its greys itself, and what waited before it: nothing comes after */
     p.pages_n = PAGES_FLASH - 2;
     j->n = 0;
@@ -1308,7 +1308,7 @@ static void scenario_page_melt(int settle)         /* settle=melt on top: it cha
     burst(&p, &now, one(page), win, PM_AUTO, j);
     idle_until(&p, &now, now + 3000, j);
     CHECK(count(j, WF_GC16, M_AREA) == 1 && count(j, WF_GC16, M_PART) == 0 && !p.page_wait,
-          "page melt: no engine: %d flashes, %d greys after it", count(j, WF_GC16, M_AREA), count(j, WF_GC16, M_PART));
+          "page melt, held: %d flashes, %d greys after it", count(j, WF_GC16, M_AREA), count(j, WF_GC16, M_PART));
     burst_pages = 0;
     free(j);
 }

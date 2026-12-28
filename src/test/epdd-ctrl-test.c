@@ -238,6 +238,7 @@ int main(int argc, char **argv)
     char *av[] = { "glassine-epdd-desktop", NULL };
     int r = desktop_main(1, av);
     pthread_join(th, NULL);
+    assert(pol.has_engine && pol.page_hold);    /* (pages: black and white at once, the greys at rest) */
     assert(!r && !be_sim.powered);      /* (a normal end: the panel off) */
     fprintf(stderr, "epdd-ctrl: ok\n");
     return 0;

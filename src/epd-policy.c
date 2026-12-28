@@ -1238,31 +1238,30 @@ static int fast_exact(policy *p, actions *out, boxlist *ch, int64_t t)
  * (paint=gc16) or a quality app: they asked for exact paints only */
 static int page_melts(const policy *p, const burst_in *in)
 {
-    return p->page_melt && in->pages && !in->calm && auto_paint(p, in->pm) && !single(p);
+    return p->page_melt && in->pages && p->has_engine && !in->calm && auto_paint(p, in->pm) && !single(p);
 }
 /* the new page at once: a cut A2 of what changed, then the exact picture over
  * the same box: the melt, or (flash) the flash that clears the partials' ghosts.
  * Nothing waits for the cleanup. The cut leaves the pixels short of the rail:
  * the melt's rail frames (melt_rail) take the stale ones too, as at a run's end.
- * (without the engine there are no cuts: the controller's fastest black and
- * white, and its clean-up of what moved behind it) */
+ * page_hold (a panel with its own controller): the greys wait for a rest */
 static int page_paint(policy *p, actions *out, box b, int flash, int64_t t)
 {
-    if (!p->has_engine && !flash) {
+    if (p->page_hold && !flash) {
         /* a controller doesn't let go of pixels it drives: greys right behind the page
          * would hold up the next one. They come when no page has for page_quiet ms */
-        send_n(p, out, b, WF_DU, M_PART, 0, t);
+        send_n(p, out, b, WF_DU, M_PART, p->a2len[0], t);
         list_add(&p->calm, b);
         p->page_wait = 1;
         pending(p);
         if (p->log) p->log("page: black and white, the greys later\n");
         return p->dith ? C_DITHER : C_THRESH;
     }
-    send_n(p, out, b, WF_DU, M_PART, p->has_engine ? p->a2len[0] : 0, t);
+    send_n(p, out, b, WF_DU, M_PART, p->a2len[0], t);
     grab(out, b);
     if (flash) send_gc16n(p, out, b, M_AREA, G_FOREIGN, SEND_WFLASH, t);
     else send_gc16n(p, out, b, M_PART, G_FOREIGN, SEND_MELT, t);
-    if (p->log) p->log("page: A2/%d + %s\n", p->has_engine ? p->a2len[0] : 0, flash ? "flash" : "melt");
+    if (p->log) p->log("page: A2/%d + %s\n", p->a2len[0], flash ? "flash" : "melt");
     return p->dith ? C_DITHER : C_THRESH;
 }
 

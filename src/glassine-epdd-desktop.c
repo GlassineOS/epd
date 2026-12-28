@@ -4745,6 +4745,7 @@ int main(int argc, char **argv)
     caps_write(pbe->caps.name);
     /* (two-step page turns: a fast black and white, the greys behind it) */
     pol.has_engine = 1;
+    pol.page_hold = 1;                  /* (it drives an update to its end: greys right behind a page would hold up the next) */
     if (!getenv("GLASSINE_EPDD") || !strstr(getenv("GLASSINE_EPDD"), "quiet_ms=")) apply_cmd("quiet_ms=0");
     boost_set(0);
     boosts = 0;
