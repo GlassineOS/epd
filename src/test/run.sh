@@ -103,6 +103,11 @@ $B/epd-adapter-test ../../conf/epd.conf.onyx-noteair
 c -D_GNU_SOURCE -o $B/epdd-submit-test epdd-submit-test.c
 $B/epdd-submit-test
 
+# the back end for a panel with its own controller, on the simulated one (specs/001-panel-back-ends):
+# overlap, newest content, fallback modes, failure and recovery
+c -o $B/epd-ctrl-test epd-ctrl-test.c
+$B/epd-ctrl-test 2>"$V/ct" || { cat "$V/ct"; false; }
+
 # the group of the FIFO, the profile directory, eink.conf and the socket: named once
 c -o $B/epd-group-test epd-group-test.c
 $B/epd-group-test
