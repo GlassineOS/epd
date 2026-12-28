@@ -535,6 +535,7 @@
 #include "epd-refresh.h"
 #include "epd-motion.h"
 #include "epd-drm.h"
+#include "epd-be-engine.h"
 #include "epd-adapter.h"
 #include "epd-upd.h"
 #include "epd-stagger.h"
@@ -571,9 +572,14 @@ struct panel_update {
 };
 
 static int verbose;
-/* the engine reads its pixels straight from `shadow` (which is what an update
- * shows, see commit) and copies them at submit */
+/* the panel, through the boundary (epd-backend.h): everything the daemon shows
+ * goes to it. It reads the pixels straight from `shadow` (which is what an
+ * update shows, see commit). NULL: not open, or closed for a reexec */
+static epd_backend *pbe;
+/* the engine back end's stream, for the engine's own settings, counters and
+ * diagnostics; NULL on another back end */
 static epd_stream *eng;
+static epd_be_engine be_engine = { .a2 = 1, .levels = "/run/glassine-epdd-desktop.levels" };
 static epd_rect mixtick_r;              /* (mixtick=: w 0 off) */
 static int64_t mixtick_at;
 static int mixtick_ms = 1000;
@@ -593,7 +599,6 @@ static void wl_lazy_set(int on);
 static int wl_ahead = 2, wl_ahead_ms = 23;  /* ahead=off|run|predict (0/1/2), ahead_ms= (sway: early DONE in runs) */
 static box last_rd;                         /* the last burst's damage (portrait): the run's area */
 static int64_t wl_done_at;
-static int eng_a2 = 1;              /* a2=on|off: DU updates as A2 where all black/white */
 /* payback for every cut A2 (user, "panel mode is orthogonal to it
  * all and should always be active for anything A2"): matched cuts with the
  * panel model's DC-aware lengths, preemption and healing; the knobs stay for
@@ -612,7 +617,7 @@ static int dizzy_form_layered = 0;              /* dizzy_form=block|layered: the
 static int eng_keepalive_ms = 2000; /* keepalive=N: link + rails stay up N ms after input */
 static int boost_ms;                /* boost=N: CPU clocks up to N ms after input, see boost_set */
 static int boost_run;               /* boost_run=on: the boost lasts while a motion run does, see boost_tick */
-#define ENG_LEVELS "/run/glassine-epdd-desktop.levels"
+#define ENG_LEVELS be_engine.levels
 static volatile sig_atomic_t quit_sig;
 static ps_style user_pen;           /* the user's default pen ink (glassine-settings > Pen; epd-penstyle.h) */
 static void ink_rebuild(void);
@@ -911,8 +916,8 @@ static void apply_cmd(const char *cmd)
     if (strstr(cmd, "ahead=predict")) wl_ahead = 2;
     if (strstr(cmd, "ahead=off")) wl_ahead = 0;
     if ((v = strstr(cmd, "ahead_ms="))) { wl_ahead_ms = atoi(v + 9); if (wl_ahead_ms < 0) wl_ahead_ms = 0; }
-    if (strstr(cmd, "a2=on")) eng_a2 = 1;
-    if (strstr(cmd, "a2=off")) eng_a2 = 0;
+    if (strstr(cmd, "a2=on")) be_engine.a2 = 1;
+    if (strstr(cmd, "a2=off")) be_engine.a2 = 0;
     if ((v = strstr(cmd, "keepalive="))) eng_keepalive_ms = atoi(v + 10);
     if ((v = strstr(cmd, "boost="))) boost_ms = atoi(v + 6);
     if (strstr(cmd, "boost_run=on")) boost_run = 1;
@@ -1067,7 +1072,7 @@ static int eng_wait_box(box b);
  * still-anim hold never fired, each run ended ~0.3-1.2 s after its first DU) */
 static int eng_wait(const boxlist *pd)
 {
-    if (!eng || !pol.pace || pol.state != S_RUN) return -1;
+    if (!pbe || !pol.pace || pol.state != S_RUN) return -1;
     if (!pd->n) return eng_wait_box(last_rd);
     box b = pd->b[0];
     for (int i = 1; i < pd->n; i++) b = box_union(b, pd->b[i]);
@@ -1075,10 +1080,10 @@ static int eng_wait(const boxlist *pd)
 }
 static int eng_wait_box(box b)
 {
-    if (!eng || box_empty(b)) return -1;
+    if (!pbe || box_empty(b)) return -1;
     /* screen (portrait) -> panel rect, as send does */
-    epd_rect r = { PW - b.y1, b.x0, b.y1 - b.y0, b.x1 - b.x0 };
-    int w = epd_stream_free_ms(eng, r) - (int)(lead_ms + 12);
+    epd_area r = { PW - b.y1, b.x0, b.y1 - b.y0, b.x1 - b.x0 };
+    int w = pbe->ops->free_ms(pbe, r) - (int)(lead_ms + 12);
     return w > 0 ? w : 0;
 }
 
@@ -1105,33 +1110,25 @@ static epd_ingest *ing;
 static pthread_t main_th;
 static int ing_main(void) { return pthread_equal(pthread_self(), main_th); }
 
-static void eng_update(const struct panel_update *u)
+static void be_update(const struct panel_update *u)
 {
     double t0 = tsec();
     if (now_ms() - eng_temp_ms > 60000) {           /* waveforms change per ~3 C */
         eng_temp_ms = now_ms();
-        epd_stream_set_temp(eng, temp_override > -100 ? temp_override : epd_adapter_celsius(&adapter, NULL));
+        pbe->ops->set_temp(pbe, temp_override > -100 ? temp_override : epd_adapter_celsius(&adapter, NULL));
     }
-    const int melt = u->waveform_mode != WF_DU4 && u->waveform_mode != WF_DU && (send_gcf & SEND_MELT) && __atomic_load_n(&epd_settle_melt, __ATOMIC_RELAXED);
-    int rail_n = melt ? __atomic_load_n(&epd_melt_rail, __ATOMIC_RELAXED) : 0;      /* melt_rail: N frames into the own rail for black/white targets (0: the GC16's cells) */
-    if (rail_n < 0) rail_n = 0;
-    if (rail_n > 8) rail_n = 8;
-    int mode = u->waveform_mode == WF_DU4 ? EPD_DU4 : u->waveform_mode != WF_DU ?
-               (melt ? EPD_MODE_A2LEN(EPD_MELT, rail_n) | (send_gcf & SEND_CALM ? EPD_MODE_DIRECT : 0) : EPD_GC16) :
-               send_a2len == DU_DIRECT ? EPD_DU | EPD_MODE_DIRECT :
-               eng_a2 || send_a2len ? EPD_MODE_A2LEN(EPD_A2_OR_DU, send_a2len) : EPD_DU;
-    /* update_mode 2 (engine only): a flash of just the pixels that need one (epd_submit full 2) */
-    epd_rect r = { u->x, u->y, u->width, u->height };
-    int full = u->update_mode == 2 ? 2 : u->update_mode == 1;
-    if (rail_n && full == 0) full = 2;      /* (melt_rail: the stale pixels' rail frames, not only the changed ones') */
-    if (full == 1 && send_sleep) full = 3;
-    if ((send_gcf & SEND_WFLASH) && (full == 0 || full == 2)) full += EPD_FULL_WIN;   /* (dc_pay_flash) */
-    if (send_ink) epd_stream_submit_ink(eng, r, mode, full);
-    else if (send_gcf & SEND_MELT) epd_stream_submit_runend(eng, r, mode, full);     /* (a run's end, melt or GC16: run_end_preempt) */
-    else epd_stream_submit(eng, r, mode, full);
+    epd_be_update n = {
+        .a = { u->x, u->y, u->width, u->height },
+        .wave = u->waveform_mode == WF_DU4 ? EPD_WAVE_GREY4 : u->waveform_mode != WF_DU ? EPD_WAVE_CLEAN : EPD_WAVE_FAST,
+        .cut = send_a2len,
+        .full = u->update_mode == 2 ? EPD_FULL_CHANGED : u->update_mode == 1 ? EPD_FULL_ALL : EPD_FULL_NONE,
+        .flags = (send_gcf & SEND_MELT ? EPD_UPD_SETTLE : 0) | (send_gcf & SEND_CALM ? EPD_UPD_CALM : 0) |
+                 (send_gcf & SEND_WFLASH ? EPD_UPD_WFLASH : 0) | (send_ink ? EPD_UPD_INK : 0) | (send_sleep ? EPD_UPD_SLEEP : 0),
+    };
+    pbe->ops->update(pbe, &n);
     tm.submit += tsec() - t0;
     tm.sub++;
-    if (MP_ON && pthread_equal(pthread_self(), main_thread)) {     /* (the pen thread's submits: not the burst's) */
+    if (eng && MP_ON && pthread_equal(pthread_self(), main_thread)) {     /* (the pen thread's submits: not the burst's) */
         double lk, tg;
         epd_stream_last_submit(eng, &lk, &tg);
         mcur[MF_APPEND] += (float)lk; mcur[MF_SUBS] += 1;
@@ -1140,18 +1137,18 @@ static void eng_update(const struct panel_update *u)
 
 static void panel_submit(const struct panel_update *u, const char *what)
 {
-    if (!eng) return;                   /* (closed for a reexec that then failed) */
-    eng_update(u);
+    if (!pbe) return;                 /* (closed for a reexec that then failed) */
+    be_update(u);
     /* a2 = the cut (0: uncut); busy = how long the area is taken from now
      * on (the engine's epd_stream_free_ms, payback runs excluded) */
     /* hand-off = lock (the wait for the inbox or the stream thread) +
      * engine (epd_submit, on the drive thread): */
     if (verbose) {
-        double lk, tg;
-        epd_stream_last_submit(eng, &lk, &tg);
+        double lk = 0, tg = 0;
+        if (eng) epd_stream_last_submit(eng, &lk, &tg);
         fprintf(stderr, "update %s %s panel x=%d y=%d w=%d h=%d t=%lld a2 %d busy %d ms, hand-off lock %.1f engine %.1f ms\n", u->waveform_mode == WF_DU ? "DU  " : "GC16",
                 what, u->x, u->y, u->width, u->height, (long long)(now_ms() % 1000000), send_a2len,
-                epd_stream_free_ms(eng, (epd_rect){ u->x, u->y, u->width, u->height }), lk, tg);
+                pbe->ops->free_ms(pbe, (epd_area){ u->x, u->y, u->width, u->height }), lk, tg);
     }
 }
 
@@ -1200,7 +1197,7 @@ static unsigned long boosts;
 
 static void boost_set(int on)
 {
-    if (!eng) return;
+    if (!pbe) return;
     for (int i = 0; i < 8; i++) {
         char p[96], v[32] = "";
         snprintf(p, sizeof p, "/sys/devices/system/cpu/cpufreq/policy%d/cpuinfo_%s_freq", i, on ? "max" : "min");
@@ -1252,14 +1249,14 @@ static void on_input(void)
 {
     pol_input(&pol, now_ms());
     boost();
-    if (eng && eng_keepalive_ms > 0) epd_stream_keepalive(eng, eng_keepalive_ms);
+    if (pbe && eng_keepalive_ms > 0) pbe->ops->keepalive(pbe, eng_keepalive_ms);
 }
 
 /* the engine's DU frame cut (the policy only asks with no DU in flight) */
 static void set_cut(int n)
 {
-    if (!eng) { pol.cut_cur = -1; return; }     /* not set: ask again next time */
-    epd_stream_set_cut(eng, n);
+    if (!pbe) { pol.cut_cur = -1; return; }   /* not set: ask again next time */
+    pbe->ops->set_cut(pbe, n);
     if (verbose) fprintf(stderr, "cut %d\n", n);
 }
 
@@ -3746,7 +3743,7 @@ static void *pen_thread(void *arg)
              * the stroke's first ink doesn't wait the ~75 ms link wake-up */
             if ((p->touch || p->tool_pen) && now_ms() - pen_input_ms >= 100) {   /* ~360 reports/s: not each */
                 pen_input_ms = now_ms();
-                if (eng && eng_keepalive_ms > 0) epd_stream_keepalive(eng, eng_keepalive_ms);
+                if (pbe && eng_keepalive_ms > 0) pbe->ops->keepalive(pbe, eng_keepalive_ms);
             }
         }
         /* the halo after the core, once a frame old, or at the lift */
@@ -3842,9 +3839,9 @@ static void on_quit(int sig) { (void)sig; quit_sig = 1; }
 /* engine: wait for the running updates, rails down, keep the levels */
 static void eng_close(void)
 {
-    if (!eng) return;
-    epd_stream_save_levels(eng, ENG_LEVELS);
-    epd_stream_close(eng);
+    if (!pbe) return;
+    pbe->ops->close(pbe);
+    pbe = NULL;
     eng = NULL;
 }
 
@@ -3870,7 +3867,7 @@ static int ghost_limit = GH_LIMIT;
 static struct { int64_t look; unsigned long notes; double ms, max; gh_debt d; } gst;
 static void refresh_note(const action *a)
 {
-    if (!eng) return;
+    if (!pbe) return;
     double t0 = tsec();
     int64_t now = now_ms();
     gh_box b = { PW - a->b.y1, a->b.x0, PW - a->b.y0, a->b.x1 };
@@ -3959,9 +3956,9 @@ static struct {
 static int is_grab(const action *a) { return a->kind == A_GRAB || a->kind == A_GRAB_ALL; }
 static int grab_busy(box b)
 {
-    if (!eng || box_empty(b)) return 0;
-    epd_rect r = { PW - b.y1, b.x0, b.y1 - b.y0, b.x1 - b.x0 };      /* portrait -> panel, as send */
-    return epd_stream_unclaimed(eng, r);
+    if (!pbe || box_empty(b)) return 0;
+    epd_area r = { PW - b.y1, b.x0, b.y1 - b.y0, b.x1 - b.x0 };      /* portrait -> panel, as send */
+    return pbe->ops->unclaimed(pbe, r);
 }
 static box dfr_box(const action *a)
 {
@@ -4409,6 +4406,12 @@ int main(int argc, char **argv)
     /* the device (no file: the defaults, the Note Air's) */
     if (epd_adapter_load(&adapter, EPD_ADAPTER_CONF) && verbose)
         fprintf(stderr, "glassine-epdd-desktop: no %s: the adapter's defaults\n", EPD_ADAPTER_CONF);
+    /* the engine is built for one panel: refuse another, with both sizes */
+    if (adapter.width != EPD_W || adapter.height != EPD_H) {
+        fprintf(stderr, "glassine-epdd-desktop: %s says the panel is %dx%d; the engine drives %dx%d only\n",
+                EPD_ADAPTER_CONF, adapter.width, adapter.height, EPD_W, EPD_H);
+        return 1;
+    }
     set_gamma(1.8);
     pol_init(&pol, PH, PW);
     rf_init(&rf);
@@ -4455,8 +4458,9 @@ int main(int argc, char **argv)
         claim_state_conf();             /* (eink.conf's @claim_state=: before the engine opens) */
         eng = epd_stream_open(wbf, epd_adapter_celsius(&adapter, NULL), hv ? atoi(hv) : 1);
         if (!eng) { fprintf(stderr, "glassine-epdd-desktop: the engine did not open\n"); return 1; }
-        epd_stream_set_content(eng, shadow, PW);   /* (every update's content: the committed grey) */
-        pol.has_engine = 1;             /* motion=adaptive: WF_DU4, A2 cuts */
+        pbe = epd_be_engine_bind(&be_engine, eng);
+        pbe->ops->set_content(pbe, shadow, PW);     /* (every update's content: the committed grey) */
+        pol.has_engine = (pbe->caps.features & EPD_CAP_CUT) != 0;     /* motion=adaptive: WF_DU4, A2 cuts */
         /* the engine knobs set before it existed (GLASSINE_EPDD) */
         epd_stream_set_matched(eng, eng_matched);
         epd_stream_set_matched_rule(eng, eng_matched_from, eng_matched_cap);
@@ -5002,7 +5006,7 @@ int main(int argc, char **argv)
             if (dfr.n && (pol.state == S_ASLEEP || pol.state == S_PAUSED)) { dfr.forced++; dfr_step(1); }
             /* asleep / paused: the link fully down once the banner is out, no warm
              * idle (a suspend or another panel owner follows) */
-            if (eng) epd_stream_park(eng, pol.state == S_ASLEEP || pol.state == S_PAUSED);
+            if (pbe) pbe->ops->sleep(pbe, pol.state == S_ASLEEP || pol.state == S_PAUSED);
             /* gamma/ink (daemon side); the policy's settings are applied again: harmless */
             apply_cmd(cmd);
             live_note(cmd);
@@ -5024,8 +5028,8 @@ int main(int argc, char **argv)
             wl_check_active();
             pol_recut(&pol, now_ms(), &out);
         }
-        if (eng && epd_stream_levels_lost(eng)) {   /* the GPU hung with the engine state on it */
-            fprintf(stderr, "glassine-epdd-desktop: panel levels lost with the GPU: full flash\n");
+        if (pbe && pbe->ops->lost(pbe)) {     /* (the engine: the GPU hung with its state on it) */
+            fprintf(stderr, "glassine-epdd-desktop: the panel may not show the picture: full flash\n");
             pol.want_full = 1;
         }
         touch_recheck();

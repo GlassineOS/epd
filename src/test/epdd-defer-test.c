@@ -94,7 +94,8 @@ int main(void)
     pol.has_engine = 1;
     static struct epd_stream *fake;
     eng = fake = epd_stream_open("none", 24, 0);
-    epd_stream_set_content(eng, shadow, PW);
+    pbe = epd_be_engine_bind(&be_engine, eng);
+    pbe->ops->set_content(pbe, shadow, PW);
     memset(shadow, 0xff, sizeof shadow);
     memset(app, 0xff, sizeof app);
     wlsrc = app; wl_base = app; wl_st = PW;
