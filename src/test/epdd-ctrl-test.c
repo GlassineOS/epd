@@ -164,6 +164,11 @@ static void *client(void *arg)
              .format = 0x20203852u /* R8 */ }, fd);
     close(fd);
 
+    /* what Settings reads to hide the per-app choices this panel has not */
+    FILE *cf = fopen("/run/glassine-epdd-desktop.caps", "r");
+    char all[600] = "";
+    assert(cf && fread(all, 1, sizeof all - 1, cf) > 0 && !fclose(cf));
+    assert(strstr(all, "backend=sim\n") && strstr(all, "\nmode=auto,quality,fast\n") && strstr(all, "\nink=\n"));
     ctl("settle=gc16");                 /* (all 16 greys at rest: the panel can equal the picture) */
     /* settings this panel has not: answered, nothing else */
     ctl("cut=16 motion=adaptive stagger=on pen=fast matched=1");

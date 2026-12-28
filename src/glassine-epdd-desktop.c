@@ -4592,6 +4592,20 @@ static epd_mxc be_mxc;
 #ifdef EPDD_BE_SIM
 static epd_sim be_sim;
 #endif
+/* What a per-app line of eink.conf can do on this panel, for Settings to hide
+ * the rest (a value list per key; an empty one: not here). The engine's build
+ * writes none: everything is there */
+#define CAPS "/run/glassine-epdd-desktop.caps"
+static void caps_write(const char *name)
+{
+    FILE *f = fopen(CAPS, "w");
+    if (!f) return;
+    fprintf(f, "backend=%s\nmode=auto,quality,fast\ntouch=auto,quality,fast\npages=on,off,N\nmotion=always\n"
+               "busy=auto,on,off\ndither=blue,bayer,dizzy\nink=\nbrush=\neraser=\npaint=\ncurve=\n", name);
+    fchmod(fileno(f), 0644);
+    fclose(f);
+}
+
 static epd_backend *panel_open(void)
 {
     epd_ctrl *c = NULL;
@@ -4726,6 +4740,7 @@ int main(int argc, char **argv)
     pbe = panel_open();
     if (!pbe) return 1;
     pbe->ops->set_content(pbe, shadow, PW);
+    caps_write(pbe->caps.name);
     /* (two-step page turns: a fast black and white, the greys behind it) */
     pol.has_engine = 1;
     if (!getenv("GLASSINE_EPDD") || !strstr(getenv("GLASSINE_EPDD"), "quiet_ms=")) apply_cmd("quiet_ms=0");
