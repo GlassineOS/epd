@@ -861,11 +861,19 @@ static void cleanup(policy *p, int64_t now, actions *out)
      * their greys */
     if (p->calm.n) {
         list_fold(&p->calm, 3);
+        if (p->page_flash) {
+            /* every pixel of the panel: a controller's M_AREA drives only what changed, and what
+             * the pages left stands in pixels that did not (the margins too) */
+            box b = { 0, 0, p->W, p->H };
+            grab(out, b);
+            send_gc16n(p, out, b, M_SCREEN, who, SEND_WFLASH, now);
+            list_drop_inside(&p->ptr_dirty, b);
+            p->calm.n = 0;
+        }
         for (int i = 0; i < p->calm.n; i++) {
             box b = p->calm.b[i];
             grab(out, b);
-            if (p->page_flash) send_gc16n(p, out, b, M_AREA, who, SEND_WFLASH, now);
-            else calm_settle(p, out, b, who, now);
+            calm_settle(p, out, b, who, now);
             list_drop_inside(&p->ptr_dirty, b);
         }
         p->calm.n = 0;

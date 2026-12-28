@@ -1304,14 +1304,14 @@ static void scenario_page_melt(int settle)         /* settle=melt on top: it cha
     p.pages_n = PAGES_FLASH - 2;
     j->n = 0;
     for (int i = 0; i < 4; i++) { burst(&p, &now, one(page), win, PM_AUTO, j); idle_until(&p, &now, now + 300, j); }
-    CHECK(count(j, WF_GC16, M_AREA) == 0 && count(j, WF_DU, M_PART) == 4, "page melt, held: a flash between quick pages");
+    CHECK(count(j, WF_GC16, M_SCREEN) == 0 && count(j, WF_DU, M_PART) == 4, "page melt, held: a flash between quick pages");
     idle_until(&p, &now, now + 3000, j);
-    CHECK(count(j, WF_GC16, M_AREA) == 1 && count(j, WF_GC16, M_PART) == 0 && !p.page_wait && !p.page_flash,
-          "page melt, held: %d flashes, %d greys at rest", count(j, WF_GC16, M_AREA), count(j, WF_GC16, M_PART));
+    CHECK(count(j, WF_GC16, M_SCREEN) == 1 && count(j, WF_GC16, M_PART) == 0 && !p.page_wait && !p.page_flash,
+          "page melt, held: %d flashes, %d greys at rest", count(j, WF_GC16, M_SCREEN), count(j, WF_GC16, M_PART));
     j->n = 0;
     burst(&p, &now, one(page), win, PM_AUTO, j);
     idle_until(&p, &now, now + 3000, j);
-    CHECK(count(j, WF_GC16, M_AREA) == 0 && count(j, WF_GC16, M_PART) == 1, "page melt, held: the next page flashed again");
+    CHECK(count(j, WF_GC16, M_SCREEN) == 0 && count(j, WF_GC16, M_PART) == 1, "page melt, held: the next page flashed again");
     burst_pages = 0;
     free(j);
 }
