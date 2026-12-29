@@ -59,6 +59,7 @@ typedef struct {
     int nf;
     uint64_t cookie;
     int busy;                           /* the controller said EBUSY */
+    int hold;                           /* the panel keeps what it shows: no picture of the desktop yet */
     int fresh;                          /* nothing is known of the panel: the next update is all of it */
     int lost;
     char why[96];                       /* failed: why ("" fine) */
@@ -265,7 +266,7 @@ static void ctrl_update(epd_backend *b, const epd_be_update *u)
     if (a.y < 0) { a.h += a.y; a.y = 0; }
     if (a.w > b->caps.width - a.x) a.w = b->caps.width - a.x;
     if (a.h > b->caps.height - a.y) a.h = b->caps.height - a.y;
-    if (a.w <= 0 || a.h <= 0 || *e->why || !e->content) return;     /* (failed: all of it is painted after the retry) */
+    if (a.w <= 0 || a.h <= 0 || *e->why || !e->content || e->hold) return;     /* (failed: all of it is painted after the retry) */
     /* a flash of what needs one: this back end has no record of that, so what changed (the refresher's full refresh clears ghosts) */
     int wave = u->wave, full = u->full == EPD_FULL_ALL ? EPD_FULL_ALL : EPD_FULL_NONE;
     unsigned flags = u->flags;
