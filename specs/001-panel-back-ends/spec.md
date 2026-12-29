@@ -126,6 +126,11 @@ running. It tries again at a bounded rate and never leaves the panel's high volt
 
 ### Removed
 
+- **FR-016**: A daemon with such a back end MUST say at start, in
+  `/run/glassine-epdd-desktop.caps`, which `eink.conf` settings have an effect on this panel:
+  the per-app keys with their values, and each whole-panel setting it reads as `@key=` with the
+  value that holds while `eink.conf` has no such line. Settings shows no other control. The
+  engine build writes no file.
 - **FR-012**: Reading the screen from an X11 session and the interface of the Note Air's
   original kernel are removed, with their settings, documentation and tests. A device's
   settings or a command that still names one MUST get a clear message, not silence.

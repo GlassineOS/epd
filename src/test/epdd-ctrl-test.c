@@ -198,9 +198,13 @@ static void *client(void *arg)
 
     /* what Settings reads to hide the per-app choices this panel has not */
     FILE *cf = fopen("/run/glassine-epdd-desktop.caps", "r");
-    char all[600] = "";
+    char all[1000] = "";
     assert(cf && fread(all, 1, sizeof all - 1, cf) > 0 && !fclose(cf));
     assert(strstr(all, "backend=sim\n") && strstr(all, "\nmode=auto,quality,fast\n") && strstr(all, "\nink=\n"));
+    /* the globals it reads, each with what holds without an eink.conf line; none of the engine's */
+    assert(strstr(all, "\n@dither=on\n") && strstr(all, "\n@debounce_ms=0\n") && strstr(all, "\n@settle=melt\n"));
+    assert(!strstr(all, "@mmax") && !strstr(all, "@payback") && !strstr(all, "@hammer_top") && !strstr(all, "@gpu") &&
+           !strstr(all, "@boost_run"));
     ctl("settle=gc16");                 /* (all 16 greys at rest: the panel can equal the picture) */
     /* settings this panel has not: answered, nothing else */
     ctl("cut=16 motion=adaptive stagger=on pen=fast matched=1");

@@ -4599,16 +4599,26 @@ static epd_mxc be_mxc;
 #ifdef EPDD_BE_SIM
 static epd_sim be_sim;
 #endif
-/* What a per-app line of eink.conf can do on this panel, for Settings to hide
- * the rest (a value list per key; an empty one: not here). The engine's build
- * writes none: everything is there */
+/* What eink.conf can do on this panel, for Settings to hide the rest: a value
+ * list per per-app key (an empty one: not here), and "@key=VALUE" per global it
+ * reads, VALUE being what holds while eink.conf has no such line. Written before
+ * eink.conf is read. The engine's build writes none: everything is there.
+ * A global that is added to panel_settings' list belongs here too. */
 #define CAPS "/run/glassine-epdd-desktop.caps"
 static void caps_write(const char *name)
 {
+    static const char *const ahead[] = { "off", "run", "predict" };
     FILE *f = fopen(CAPS, "w");
     if (!f) return;
     fprintf(f, "backend=%s\nmode=auto,quality,fast\ntouch=auto,quality,fast\npages=on,off,N\nmotion=always\n"
                "busy=auto,on,off\ndither=blue,bayer,dizzy\nink=\nbrush=\neraser=\npaint=\ncurve=\n", name);
+    fprintf(f, "@dither=%s\n@dither_pattern=%s\n@dizzy_reuse=%s\n@idle_ms=%d\n@debounce_ms=%d\n@debounce_osk=%d\n"
+               "@settle=%s\n@grey=%s\n@pointer=%s\n@ahead=%s\n",
+            pol.dither_runs ? "on" : "off", epd_dither_name(dither_pattern), dz_reuse ? "on" : "off", pol.idle_ms,
+            pol.debounce_ms, pol.debounce_osk, be_ctrl.settle == CTRL_SETTLE_GREY4 ? "melt" : "gc16",
+            grey_lum ? "luminance" : "luma", ptr_mode ? "on" : "off", ahead[wl_ahead]);
+    /* (it only lengthens a boost: nothing without boost=N, which eink.conf can't set) */
+    if (boost_ms > 0) fprintf(f, "@boost_run=%s\n", boost_run ? "on" : "off");
     fchmod(fileno(f), 0644);
     fclose(f);
 }
