@@ -642,7 +642,6 @@ active reader
  117732 claim  #138 grey 465cc2725c908126
  117732 submit #139 mode 0x2 full 1 0,0 1808x1404 grey 465cc2725c908126
  117740 frame 101, 1 rects (first 0,64 1404x1808) said 3
- 117750 submit #140 mode 0x864 full 0 0,0 1808x1404 grey 465cc2725c908126
  117750 to sway: DONE 101
  117760 frame 102, 1 rects (first 0,64 1404x1808) said 3
  117780 frame 103, 1 rects (first 0,64 1404x1808) said 3
@@ -654,8 +653,9 @@ active reader
  117840 frame 106, 1 rects (first 0,64 1404x1808) said 3
  117840 to sway: DONE 105
  117852 claim  #139 grey 465cc2725c908126
+ 117852 submit #140 mode 0x2 full 1 0,0 1808x1404 grey 465cc2725c908126
+ 117852 to sway: DONE 106
  117860 frame 107, 1 rects (first 0,64 1404x1808) said 3
- 117860 to sway: DONE 106
  117880 frame 108, 1 rects (first 0,64 1404x1808) said 3
  117880 to sway: DONE 107
  117900 frame 109, 1 rects (first 0,64 1404x1808) said 3
@@ -664,10 +664,10 @@ active reader
  118860 submit #141 mode 0x2 full 1 0,0 1808x1404 grey 465cc2725c908126
  118860 submit #142 mode 0x864 full 0 0,0 1808x1404 grey 465cc2725c908126
  118860 to sway: DONE 109
- 118980 claim  #141 grey 465cc2725c908126
- 119988 claim  #142 grey 465cc2725c908126
- 119988 submit #143 mode 0x2 full 1 0,0 1808x1404 grey 465cc2725c908126
- 120108 claim  #143 grey 465cc2725c908126
+ 119868 claim  #141 grey 465cc2725c908126
+ 120860 submit #143 mode 0x2 full 1 0,0 1808x1404 grey 465cc2725c908126
+ 120876 claim  #142 grey 465cc2725c908126
+ 120996 claim  #143 grey 465cc2725c908126
 == end ==
  127900 close
  127900 exit 0, 143 updates

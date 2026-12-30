@@ -172,7 +172,10 @@ enum { BUSY_AUTO = 0, BUSY_ON = 1, BUSY_OFF = 2 };
 #define RUN_FLOOR_MS 24         /* pace=engine: bursts at least this far apart (two drive frames) */
 #define ENG_HOLD_MAX_MS 1500    /* pace=engine: a run's quiet starts when the engine is free, at most this long after the last damage */
 #define ENG_PACE_MAX_MS 1000    /* pace=engine: the engine's wait holds a read at most this long after the last one */
-#define PAGE_QUIET_MS 600       /* page_turn=melt with page_hold: a page's greys come this long after the last page */
+#define PAGE_FAST_MS 700        /* page_turn=melt: a page this soon after the last one is leafing. Its greys (0.45 s of
+                                 * panel and more) would hold up the next page, so they wait for a rest: ... */
+#define PAGE_REST_MS 250        /* ... the gap between the last two pages and this much more */
+#define PAGE_QUIET_MS 600       /* page_quiet of a panel with its own controller */
 #define POPUP_MS 1000           /* a popup mapped or gone this recently: no debounce, no flash, black/white first (hinted) */
 #define GTW ((1404 + GTILE - 1) / GTILE)
 #define GTH ((1872 + GTILE - 1) / GTILE)
@@ -291,9 +294,13 @@ typedef struct {
     int ink_clean;              /* ink_clean=damage (1, default): see INK_DEBT_PAUSE_MS; =stroke (0): a
                                  * GC16 partial after every stroke (the old behaviour) */
     int page_melt;              /* page_turn=melt|gc16 (pages= apps): 1 a cut black/white step, the melt behind it; 0 one GC16 partial */
-    int page_hold;              /* the caller's panel has its own controller: a page's greys wait for a rest of ... */
-    int page_quiet, page_wait;  /* ... page_quiet=MS (PAGE_QUIET_MS); they wait now */
-    int page_flash;             /* ... and end in the flash of every Nth page */
+    int page_quiet;             /* page_quiet=MS: the greys of a page turned calmly wait this long too; 0: right behind it */
+    int page_whole;             /* a waiting page's flash takes the whole panel (a controller's M_AREA drives only what
+                                 * changed, and what pages left stands in pixels that did not, the margins too) */
+    int64_t page_t;             /* the last page's paint */
+    int page_wait, page_rest;   /* pages' greys wait, for this rest */
+    box page_box;               /* ... where those pages were */
+    int page_flash, page_all;   /* ... and end in a flash, one the app asked for: every pixel of its area (M_ALL) */
     int popup_dither;           /* fast_exact's DU: 1 dithered greys (popupdu=dither, default), 0 thresholded (popupdu=bw) */
     double du_max, flash_min;
     int adaptive;               /* motion=adaptive (engine only: has_engine) */
@@ -394,8 +401,9 @@ typedef struct {
  * no still floor; small changes a thresholded DU (cleaned later), large a GC16 partial;
  * pages: the app's pages= (see PAGES below; 0 = off);
  * content: what the app said the frames of this burst are (CONTENT_*, see below; 0 = nothing);
- * flash: with CONTENT_FLASH, the area that frame damaged, changed or not (else empty) */
-typedef struct { int64_t now; boxlist ch; box pwin; int pm; int moving; double speed; int busy; int dither; int always; int pages; int calm; int content; box flash; } burst_in;
+ * flash: with CONTENT_FLASH, the area that frame damaged, changed or not (else empty);
+ * own_flash: this app says its flashes itself: none after every Nth page */
+typedef struct { int64_t now; boxlist ch; box pwin; int pm; int moving; double speed; int busy; int dither; int always; int pages; int calm; int content; box flash; int own_flash; } burst_in;
 /* content hints (glassine_ink_surface_v1.set_content, through sway's FRAME): the app
  * says what a frame is, so nothing has to be found out from the frames. The policy
  * decides no UI question here: what is a page is the app's call.
@@ -412,7 +420,7 @@ typedef struct { int64_t now; boxlist ch; box pwin; int pm; int moving; double s
  * traces: every pixel of the area it said (burst_in.flash, clipped to the window)
  * and of what changed is driven (M_ALL), whether it changed or not; a frame that
  * changes nothing flashes too (only this kind). Behind the cut step where pages
- * melt; page_hold: with the greys (nothing changed and no greys waiting: at
+ * melt; with the greys where those wait (nothing changed and no greys waiting: at
  * once). The pages= count starts anew. Inside a run's window: the run's cleanup,
  * then the frame with its flash.
  * CONTENT_UI the app's controls changed: painted as the shell's calm surfaces
