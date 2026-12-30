@@ -38,6 +38,7 @@ key wins.
 | Key | Meaning | Default (the parser's) |
 |---|---|---|
 | `panel_width`, `panel_height` | the panel's native size | 1872, 1404 |
+| `panel_color` | `yes`: the panel shows colour; anything else: no. For programs that draw (e.g. KOReader's defaults); **no daemon uses it yet** | `no` |
 | `rotation` | portrait surface → panel: `ccw`, `cw` or `none` (anything else: `ccw`) | `ccw` |
 | `waveform` | the waveform file; empty or too long (256 bytes or more) gives the default | `/waveform/eink_waveform.wbf` |
 | `temperature` | files tried in turn; the first that reads gives value ÷ `temperature_scale` °C; none reads: 24 °C | the battery's two sysfs files |

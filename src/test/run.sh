@@ -30,6 +30,9 @@ have_gl=0; printf '#include <EGL/egl.h>\n#include <gbm.h>\nint main(void){return
 ctrl_tests() {
 # the back end for a panel with its own controller, on the simulated one (specs/001-panel-back-ends):
 # overlap, newest content, fallback modes, failure and recovery
+# a commit's rows, vectorized and a pixel at a time (on armv7 the NEON form it chooses at run time)
+c -o $B/epd-commit-row-test epd-commit-row-test.c
+$B/epd-commit-row-test
 c -o $B/epd-ctrl-test epd-ctrl-test.c
 $B/epd-ctrl-test 2>"$V/ct" || { cat "$V/ct"; false; }
 # the daemon built without engine, GPU and pen: with the driver's back end it links without them,
@@ -57,6 +60,8 @@ c -o $B/epd-ghost-test epd-ghost-test.c -lm
 $B/epd-ghost-test
 c -o $B/epd-refresh-test epd-refresh-test.c
 $B/epd-refresh-test
+c -o $B/epd-said-test ../epd-policy.c epd-said-test.c -lm
+$B/epd-said-test
 c -o $B/epd-policy-parity2 ../epd-policy.c ref/wrap.c epd-policy-parity2.c -lm
 $B/epd-policy-parity2 100 5000
 PARITY2_SELFTEST=1 $B/epd-policy-parity2 1 3000 | tail -1
