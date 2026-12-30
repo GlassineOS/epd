@@ -2014,62 +2014,7 @@ static void dither_table(void)
 }
 static struct { unsigned long n, serial, gpu; double ms, max, lk; unsigned long long px; } dzs;  /* (stats; lk: the part under buf_mu; gpu: dots made there) */
 
-/* commit's rows, branch-free (byte masks: 0xff = true), so they vectorize;
- * shadow = what the pixel becomes */
-#define M8(c) ((uint8_t)-(uint8_t)(c))
-__attribute__((optimize("O3")))
-static long commit_bw_row(uint8_t *restrict sh, const uint8_t *restrict g, int n)
-{
-    unsigned left = 0;
-    for (int i = 0; i < n; i++) {
-        uint8_t v = g[i], s = sh[i], hv = v >> 4;
-        uint8_t keep = M8(((s ^ v) >> 4) != 0) & M8(hv != 0) & M8(hv != 15);
-        left += keep & 1;
-        sh[i] = (uint8_t)((s & keep) | (v & ~keep));
-    }
-    return left;
-}
-/* greys to q (C_Q4: ordered dither to 0/85/170/255, else black/white at thr);
- * !all: an unchanged pixel stays */
-__attribute__((optimize("O3")))
-static void commit_q4_row(uint8_t *restrict sh, const uint8_t *restrict g, const uint8_t *restrict thr, int n, uint8_t all)
-{
-    for (int i = 0; i < n; i++) {
-        uint8_t v = g[i], s = sh[i], hv = v >> 4;
-        uint16_t t3 = (uint16_t)(v * 3);
-        uint16_t k = (uint16_t)((t3 >= 255) + (t3 >= 510) + (t3 >= 765));
-        k = (uint16_t)(k + ((uint16_t)(t3 - k * 255) > thr[i]));
-        uint8_t q = (uint8_t)(k * 85);
-        uint8_t bw = M8(hv == 0) | M8(hv == 15), stay = M8(s == v) & (uint8_t)~all;
-        uint8_t nv = (uint8_t)((v & bw) | (q & ~bw));
-        sh[i] = (uint8_t)((s & stay) | (nv & ~stay));
-    }
-}
-__attribute__((optimize("O3")))
-static void commit_bw2_row(uint8_t *restrict sh, const uint8_t *restrict g, const uint8_t *restrict thr, int n, uint8_t all)
-{
-    for (int i = 0; i < n; i++) {
-        uint8_t v = g[i], s = sh[i], hv = v >> 4;
-        uint8_t q = M8(v > thr[i]);
-        uint8_t bw = M8(hv == 0) | M8(hv == 15), stay = M8(s == v) & (uint8_t)~all;
-        uint8_t nv = (uint8_t)((v & bw) | (q & ~bw));
-        sh[i] = (uint8_t)((s & stay) | (nv & ~stay));
-    }
-}
-
-/* commit_bw2_row with dizzy's dots l (levels 0 / 30, maybe | EPD_DZ_FIXED)
- * for the threshold (restrict: the plain loop in commit_dizzy didn't
- * vectorize, 16 ms a commit on the device) */
-static void commit_dz_row(uint8_t *restrict sh, const uint8_t *restrict g, const uint8_t *restrict l, int n, uint8_t all)
-{
-    for (int i = 0; i < n; i++) {
-        uint8_t v = g[i], s = sh[i], hv = v >> 4;
-        uint8_t q = M8((l[i] & 0x7f) != 0);
-        uint8_t bw = M8(hv == 0) | M8(hv == 15), stay = M8(s == v) & (uint8_t)~all;
-        uint8_t nv = (uint8_t)((v & bw) | (q & ~bw));
-        sh[i] = (uint8_t)((s & stay) | (nv & ~stay));
-    }
-}
+#include "epd-commit-row.h"     /* commit's rows: greys as black and white, or four greys */
 
 /* dizzy's bands: the rect cut at every DZ_BAND-th panel row, each band its
  * own rect (error stays in it: the seams are rect edges, invisible), run on
