@@ -323,9 +323,9 @@ $B/epd-wl-test 2>/dev/null
 
 # the desktop daemon's vectorized scan + commit vs the per-pixel reference
 sh extract-scan-commit.sh ../glassine-epdd-desktop.c > "$V/scan-commit.inc"
-c -DLIVE='"'"$V/scan-commit.inc"'"' -o $B/scan-commit-test scan-commit-test.c ../epd-policy.c -lm -lpthread
+c -I.. -DLIVE='"'"$V/scan-commit.inc"'"' -o $B/scan-commit-test scan-commit-test.c ../epd-policy.c -lm -lpthread
 $B/scan-commit-test
-c -DEPD_HOST -I/usr/include/libdrm -DLIVE='"'"$V/scan-commit.inc"'"' -o $B/epd-stream-test-scan ../epd-drm.c ../epd-engine.c ../epd-policy.c epd-stream-test.c -lm -lpthread
+c -DEPD_HOST -I.. -I/usr/include/libdrm -DLIVE='"'"$V/scan-commit.inc"'"' -o $B/epd-stream-test-scan ../epd-drm.c ../epd-engine.c ../epd-policy.c epd-stream-test.c -lm -lpthread
 GLASSINE_UPD_STEPS=12 $B/epd-stream-test-scan "$WBF" 1 host > "$V/stream-scan.log" 2>&1 && grep "epd-stream host: update: .*: \|epd-stream host: ok" "$V/stream-scan.log" || { tail -30 "$V/stream-scan.log"; false; }
 
 # the device configuration: fixed reference values (ref/unified-ref.txt). Recorded from one commit
