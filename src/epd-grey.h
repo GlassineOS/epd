@@ -21,7 +21,8 @@
  * arm64: NEON in 8 x 8 blocks, banded (epd_grey_rect_band) (vld4 deinterleave, widening multiply-add, the
  * LUT (and luminance's S) as four 64-byte tbl/tbx tables, an 8 x 8 byte
  * transpose), the edges scalar; same bytes as the scalar form
- * (test/wl-convert-bench, test/epd-grey-test). */
+ * (test/wl-convert-bench, test/epd-grey-test).
+ * 32-bit ARM with NEON: epd-grey-a9.h, asked at run time; without it the tiled scalar form. */
 #ifndef EPD_GREY_H
 #define EPD_GREY_H
 
@@ -114,7 +115,7 @@ static inline void epd_grey_rect_scalar_mode(const uint8_t *lut, int lum, uint8_
     }
 }
 
-/* the same bytes, for a processor without the NEON form below (a Cortex-A9): neutral greys
+/* the same bytes, for a processor without NEON: neutral greys
  * and a colour repeated from the pixel before come from a table, so few pixels take the
  * square root; in tiles of 32 x 32, so neither the rows read nor the columns written
  * (one pixel of w is pw bytes on) leave the first cache */
@@ -237,6 +238,8 @@ static inline void epd_grey_block8(const uint8x16x4_t *t, const uint8x16x4_t *sq
 }
 #endif
 
+#include "epd-grey-a9.h"
+
 /* band: source rows per pass (a multiple of 8). The rotation turns a source
  * row into a panel column, so a pass over 8 rows wrote 8 bytes into each of
  * up to 1404 panel rows 1872 bytes apart (2.6 MB, partial cache lines, a TLB
@@ -261,6 +264,12 @@ static inline void epd_grey_rect_band_mode(const uint8_t *lut, int lum, uint8_t 
     if (h8 < h) epd_grey_rect_scalar_mode(lut, lum, dst, pw, px + (size_t)h8 * stride, stride, x, y + h8, w, h - h8);
 #else
     (void)band;
+#ifdef EPD_GREY_NEON32
+    if ((long)w * h >= 1024 && epd_grey_have_neon()) {
+        epd_grey_neon_rect(lut, lum, dst, pw, px, stride, x, y, w, h, EPD_GREY_A9_ROWS, EPD_GREY_A9_PLD);
+        return;
+    }
+#endif
     epd_grey_rect_tiled_mode(lut, lum, dst, pw, px, stride, x, y, w, h);
 #endif
 }
