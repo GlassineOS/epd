@@ -172,6 +172,9 @@ enum { BUSY_AUTO = 0, BUSY_ON = 1, BUSY_OFF = 2 };
 #define RUN_FLOOR_MS 24         /* pace=engine: bursts at least this far apart (two drive frames) */
 #define ENG_HOLD_MAX_MS 1500    /* pace=engine: a run's quiet starts when the engine is free, at most this long after the last damage */
 #define ENG_PACE_MAX_MS 1000    /* pace=engine: the engine's wait holds a read at most this long after the last one */
+#define PAGE_FAST_MS 700        /* page_turn=melt: a page this soon after the last one is leafing. Its greys (0.45 s of
+                                 * panel) would hold up the next page, so they wait for a rest: ... */
+#define PAGE_REST_MS 250        /* ... the gap between the last two pages and this much more */
 #define PAGE_QUIET_MS 600       /* page_turn=melt with page_hold: a page's greys come this long after the last page */
 #define POPUP_MS 1000           /* a popup mapped or gone this recently: no debounce, no flash, black/white first (hinted) */
 #define GTW ((1404 + GTILE - 1) / GTILE)
@@ -294,6 +297,9 @@ typedef struct {
     int page_hold;              /* the caller's panel has its own controller: a page's greys wait for a rest of ... */
     int page_quiet, page_wait;  /* ... page_quiet=MS (PAGE_QUIET_MS); they wait now */
     int page_flash;             /* ... and end in the flash of every Nth page */
+    int page_all;               /* ... which the app asked for: every pixel of its area (M_ALL) */
+    int64_t page_t;             /* the last page's paint */
+    int page_rest;              /* without page_hold: the rest the leafed pages' greys wait for */
     int popup_dither;           /* fast_exact's DU: 1 dithered greys (popupdu=dither, default), 0 thresholded (popupdu=bw) */
     double du_max, flash_min;
     int adaptive;               /* motion=adaptive (engine only: has_engine) */
@@ -394,8 +400,9 @@ typedef struct {
  * no still floor; small changes a thresholded DU (cleaned later), large a GC16 partial;
  * pages: the app's pages= (see PAGES below; 0 = off);
  * content: what the app said the frames of this burst are (CONTENT_*, see below; 0 = nothing);
- * flash: with CONTENT_FLASH, the area that frame damaged, changed or not (else empty) */
-typedef struct { int64_t now; boxlist ch; box pwin; int pm; int moving; double speed; int busy; int dither; int always; int pages; int calm; int content; box flash; } burst_in;
+ * flash: with CONTENT_FLASH, the area that frame damaged, changed or not (else empty);
+ * own_flash: this app says its flashes itself: none after every Nth page */
+typedef struct { int64_t now; boxlist ch; box pwin; int pm; int moving; double speed; int busy; int dither; int always; int pages; int calm; int content; box flash; int own_flash; } burst_in;
 /* content hints (glassine_ink_surface_v1.set_content, through sway's FRAME): the app
  * says what a frame is, so nothing has to be found out from the frames. The policy
  * decides no UI question here: what is a page is the app's call.

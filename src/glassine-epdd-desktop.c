@@ -5398,6 +5398,10 @@ int main(int argc, char **argv)
                 in.always = pr->always;
                 in.pages = pr->pages;
                 in.content = said_at(big);
+                /* an app that says a flash once says them all: pages=on counts none for it (a number of the person's own stays) */
+                static char flasher[sizeof pr->match];
+                if (in.content == CONTENT_FLASH && pr->pages) memcpy(flasher, pr->match, sizeof flasher);
+                in.own_flash = pr->pages == PAGES_FLASH && *flasher && !strcmp(flasher, pr->match);
                 if (flash_held && in.content == CONTENT_FLASH) in.content = CONTENT_PAGE;
                 in.flash = flash;
                 if (verbose && in.content) fprintf(stderr, "content: the app said %s (%d,%d-%d,%d)\n", epd_said_name(in.content),

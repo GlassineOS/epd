@@ -171,7 +171,7 @@ static void forget(policy *p)
 {
     p->dirty.n = 0; p->calm.n = 0; p->inked.n = 0; p->ink_rec.n = 0; p->ink_held = 0;
     p->inkd.n = 0; p->inkr.n = 0; p->ink_debt.n = 0;
-    p->page_wait = p->page_flash = 0;   /* (a full refresh, sleep: a page's flash is done with) */
+    p->page_wait = p->page_flash = p->page_all = 0;   /* (a full refresh, sleep: a page's flash is done with) */
     memset(p->ink_tile, 0, sizeof p->ink_tile); p->ink_tiles = 0;
     p->cand.n = 0; p->stale.n = 0; p->popup.n = 0; p->ptr_dirty.n = 0;
     p->run_bursts = 0; p->run_box = (box){0}; p->run_win = (box){0};
@@ -489,7 +489,10 @@ static int clean_wait_run(const policy *p, int64_t now)
 static int clean_wait_run1(const policy *p, int64_t now)
 {
     int64_t act = p->c.input_t > p->last_busy ? p->c.input_t : p->last_busy;     /* busy content = input */
-    if (p->page_wait && p->state != S_RUN) return p->page_quiet > p->idle_ms ? p->page_quiet : p->idle_ms;
+    if (p->page_wait && p->state != S_RUN) {
+        int w = p->page_hold ? p->page_quiet : p->page_rest;
+        return w > p->idle_ms ? w : p->idle_ms;
+    }
     if (p->run_wait <= 0 || p->state != S_RUN || now - act >= RW_INPUT_MS) return p->idle_ms;
     if (holds_run(p, now)) return -1;
     int g = 0;
@@ -772,7 +775,7 @@ static void cleanup(policy *p, int64_t now, actions *out)
         p->run_cut = 0; p->run_always = 0; p->run_said = 0;
         p->m_w = 0; p->m_level = LV_GC16; p->m_down_since = 0;
         p->stall_t = 0;
-        p->page_wait = p->page_flash = 0;
+        p->page_wait = p->page_flash = p->page_all = 0;
         to(p, S_IDLE);
         cut(p, out, cut_rest(p), now);
         return;
@@ -863,7 +866,7 @@ static void cleanup(policy *p, int64_t now, actions *out)
      * their greys */
     if (p->calm.n || p->page_flash) {
         list_fold(&p->calm, 3);
-        if (p->page_flash) {
+        if (p->page_flash && p->page_hold) {
             /* every pixel of the panel: a controller's M_AREA drives only what changed, and what
              * the pages left stands in pixels that did not (the margins too) */
             box b = { 0, 0, p->W, p->H };
@@ -872,11 +875,13 @@ static void cleanup(policy *p, int64_t now, actions *out)
             p->pages_n = 0;                     /* (counted from here: the pages turned while it waited are clean too) */
             list_drop_inside(&p->ptr_dirty, b);
             p->calm.n = 0;
-        }
+        } else if (p->page_flash) p->pages_n = 0;
         for (int i = 0; i < p->calm.n; i++) {
             box b = p->calm.b[i];
             grab(out, b);
-            calm_settle(p, out, b, who, now);
+            if (p->page_flash) send_gc16n(p, out, b, p->page_all ? M_ALL : M_AREA, who, SEND_WFLASH, now);
+            else if (p->page_wait && !p->page_hold) send_gc16n(p, out, b, M_PART, who, SEND_MELT, now);
+            else calm_settle(p, out, b, who, now);
             list_drop_inside(&p->ptr_dirty, b);
         }
         p->calm.n = 0;
@@ -907,7 +912,7 @@ static void cleanup(policy *p, int64_t now, actions *out)
         }
         p->ptr_dirty.n = 0;
     }
-    p->dirty.n = 0; p->ink_held = 0; p->page_wait = p->page_flash = 0;
+    p->dirty.n = 0; p->ink_held = 0; p->page_wait = p->page_flash = p->page_all = 0;
     p->run_bursts = 0; p->run_box = (box){0}; p->run_win = (box){0};
     p->run_cut = 0; p->run_always = 0; p->run_said = 0;
     p->m_w = 0; p->m_level = LV_GC16; p->m_down_since = 0;
@@ -1171,7 +1176,8 @@ static int calm_melt(const policy *p, const burst_in *in)
 {
     return p->melt && p->burst_auto && in->pm != PM_QUALITY && !in->pages && !single(p);
 }
-static int pages_every(const burst_in *in) { return in->pages > 0 ? in->pages : PAGES_FLASH; }
+/* a flash after how many pages: the app's pages=N; none (in effect) where the app says its flashes itself */
+static int pages_every(const burst_in *in) { return in->own_flash ? 1 << 30 : in->pages > 0 ? in->pages : PAGES_FLASH; }
 
 static int page_melts(const policy *p, const burst_in *in);
 /* which row a burst is: pure, no state changes */
@@ -1199,7 +1205,7 @@ static int classify(const policy *p, const burst_in *in, const boxlist *ch, cons
     if (said(p, in, CONTENT_FLASH)) return R_FLASH;
     if (said(p, in, CONTENT_PAGE)) {
         /* a reader's page: the same fast paint as one nobody said anything about, whatever its size */
-        if (page_melts(p, in)) return !hinted(p, t) && (p->pages_n + 1) % (unsigned)in->pages == 0 ? R_FLASH : R_PAGE;
+        if (page_melts(p, in)) return !hinted(p, t) && (p->pages_n + 1) % (unsigned)pages_every(in) == 0 ? R_FLASH : R_PAGE;
         return calm_melt(p, in) ? (f->flash || f->wide ? R_CALM_LARGE : R_DU) : R_SAID_PAGE;
     }
     if (!in->calm && auto_paint(p, pm) &&
@@ -1217,7 +1223,7 @@ static int classify(const policy *p, const burst_in *in, const boxlist *ch, cons
         (p->m_min != LV_GC16 || (single(p) && !f->flash))) return R_STILL_FLOOR;
     if (calm_melt(p, in)) return f->flash || f->wide ? R_CALM_LARGE : R_DU;
     if (p->burst_auto && f->flash && f->tail) return R_TAIL_LARGE;       /* the run end just flashed: no second flash */
-    if (p->burst_auto && f->flash && in->pages && (p->pages_n + 1) % (unsigned)in->pages) return R_PAGE;   /* a page change, no flash */
+    if (p->burst_auto && f->flash && in->pages && (p->pages_n + 1) % (unsigned)pages_every(in)) return R_PAGE;   /* a page change, no flash */
     if (in->calm && f->flash) return R_CALM_LARGE;                       /* a large shell change, no flash */
     if (p->burst_auto && f->flash) return R_FLASH;
     if (pm == PM_QUALITY || (p->burst_auto && f->wide)) return R_GC16;
@@ -1266,15 +1272,23 @@ static int page_melts(const policy *p, const burst_in *in)
  * Nothing waits for the cleanup. The cut leaves the pixels short of the rail:
  * the melt's rail frames (melt_rail) take the stale ones too, as at a run's end.
  * flash: 0, or the flash's mode (M_AREA, M_ALL).
- * page_hold (a panel with its own controller): the greys wait for a rest */
+ * page_hold (a panel with its own controller): the greys wait for a rest.
+ * So do they on every panel while the reader leafs (PAGE_FAST_MS): the next
+ * page's step waited for the last one's melt, 4 pages a second fell more than
+ * a second behind, and most were never seen */
 static int page_paint(policy *p, actions *out, box b, int flash, int64_t t)
 {
-    if (p->page_hold) {
+    int64_t gap = t - p->page_t;
+    int leafing = p->page_t > 0 && gap < PAGE_FAST_MS;
+    p->page_t = t;
+    p->page_rest = leafing ? (int)gap + PAGE_REST_MS : 0;
+    if (p->page_hold || leafing) {
         /* a controller doesn't let go of pixels it drives: greys right behind the page
          * would hold up the next one. They come when no page has for page_quiet ms */
         send_n(p, out, b, WF_DU, M_PART, p->a2len[0], t);
         list_add(&p->calm, b);
         p->page_wait = 1;
+        if (flash == M_ALL) p->page_all = 1;
         if (flash) p->page_flash = 1;           /* (the Nth page's flash too, however many pages come before the rest) */
         pending(p);
         if (p->log) p->log("page: black and white, the %s later\n", p->page_flash ? "flash" : "greys");
@@ -1298,8 +1312,9 @@ static int flash_paint(policy *p, const burst_in *in, actions *out, boxlist *ch,
 {
     int asked = said(p, in, CONTENT_FLASH), changed = in->ch.n > 0;
     int mode = asked ? M_ALL : M_AREA;
-    if (p->page_hold && asked && !changed && p->page_wait) {     /* a page's greys wait: one flash, with them */
-        p->page_flash = 1;
+    if (asked && !changed && p->page_wait) {     /* a page's greys wait: one flash, with them */
+        p->page_flash = p->page_all = 1;
+        list_add(&p->calm, all);
         pending(p);
         return C_ALL;
     }
@@ -1319,7 +1334,7 @@ static int flash_paint(policy *p, const burst_in *in, actions *out, boxlist *ch,
     send_gc16n(p, out, b, mode, G_FOREIGN, SEND_WFLASH, t);
     if (!box_empty(inb) && !box_empty(outb)) send_gc16n(p, out, outb, M_PART, G_FOREIGN, SEND_WFLASH, t);
     gc16_cleans(p, ch);
-    if (asked && !p->calm.n) p->page_wait = p->page_flash = 0;   /* (it flashed the waiting page too) */
+    if (asked && !p->calm.n) p->page_wait = p->page_flash = p->page_all = 0;   /* (it flashed the waiting page too) */
     return C_ALL;
 }
 
@@ -1474,7 +1489,7 @@ static int burst(policy *p, const burst_in *in, actions *out)
     case R_SAID_END: {
         /* a said flash, or the Nth said page: the run's cleanup first, then the frame with its flash */
         int flash = said(p, in, CONTENT_FLASH);
-        if (said_page && ++p->pages_n % (unsigned)in->pages == 0) flash = 1;
+        if (said_page && ++p->pages_n % (unsigned)pages_every(in) == 0) flash = 1;
         if (flash) {
             if (p->log) p->log("run end: a frame that asks for the flash\n");
             cleanup(p, t, out);
@@ -1544,7 +1559,7 @@ static int burst(policy *p, const burst_in *in, actions *out)
         if (page_melts(p, in)) { how = page_paint(p, out, all, 0, t); if (!p->page_wait) gc16_cleans(p, &ch); return how; }
         send_gc16(p, out, all, M_PART, G_FOREIGN, t);
         gc16_cleans(p, &ch);
-        if (p->log) p->log("page: GC16 partial (%u of %d before a flash)\n", p->pages_n % (unsigned)in->pages, in->pages);
+        if (p->log) p->log("page: GC16 partial (%u of %d before a flash)\n", p->pages_n % (unsigned)pages_every(in), pages_every(in));
         return how;
     case R_FLASH:
         p->pages_n = 0;

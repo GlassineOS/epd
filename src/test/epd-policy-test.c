@@ -375,6 +375,7 @@ static void idle_until(policy *p, int64_t *now, int64_t until, journal *j)
     }
 }
 static int burst_moving;                 /* the motion estimate the next bursts carry */
+static int burst_own;                    /* ... and it says its flashes itself */
 static int burst_pages;                  /* the app's pages= the next bursts carry */
 static int burst_calm;                   /* the shell's calm (burst_in.calm) the next bursts carry */
 static int burst_content;                /* what the app said the next bursts are (CONTENT_*) */
@@ -392,7 +393,7 @@ static void burst(policy *p, int64_t *now, boxlist ch, box pwin, int pm, journal
     jadd(j, &o);
     if (st == STEP_BURST) {
         actions b = {0};
-        burst_in in = { *now, ch, pwin, pm, burst_moving, burst_speed, BUSY_AUTO, 0, 0, burst_pages, burst_calm, burst_content, burst_flash };
+        burst_in in = { *now, ch, pwin, pm, burst_moving, burst_speed, BUSY_AUTO, 0, 0, burst_pages, burst_calm, burst_content, burst_flash , burst_own };
         burst_how = pol_burst(p, &in, &b);
         jadd(j, &b);
     }
@@ -1269,7 +1270,7 @@ static void scenario_page_melt(int settle)         /* settle=melt on top: it cha
               "page melt %d: the exact half is mode %d n %d (flash %d)", i, o->a[2].mode, o->a[2].n, fl);
         CHECK(burst_how == C_THRESH || burst_how == C_DITHER, "page melt %d: commit %d", i, burst_how);
         CHECK(p.state == S_IDLE, "page melt %d: ends %s", i, state_name(p.state));
-        if (i & 1) idle_until(&p, &now, now + 3000, j); else now += 150;       /* (every other turn lands in the melt) */
+        if (i & 1) idle_until(&p, &now, now + 3000, j); else now += PAGE_FAST_MS;      /* (not leafing: see scenario_leafing) */
         CHECK(updates(j) == 2, "page melt %d: %d updates (want 2)", i, updates(j));
     }
     j->n = 0;                           /* a menu: over du_max, under flash_min */
@@ -1520,6 +1521,59 @@ static void scenario_said_page(int hold, int settle)
     burst_content = CONTENT_NONE;
     burst_pages = 0;
     free(ja); free(jb);
+}
+
+/* leafing (pages under PAGE_FAST_MS apart), without page_hold: each page after the
+ * first is black and white alone, the greys come once at the rest, with the flash if
+ * one fell due; calm pages keep theirs right behind. An app that says its flashes
+ * itself (own_flash) gets no other */
+static void scenario_leafing(int settle, int content)
+{
+    policy p; reader(&p, 0, settle);
+    int64_t now = 1000;
+    journal *j = calloc(1, sizeof *j);
+    idle_until(&p, &now, 3000, j);
+    box win = { 0, 0, W, H }, page = { 20, 20, W - 20, H - 20 };
+    burst_pages = PAGES_FLASH; burst_content = content;
+    static const int gaps[] = { 150, 250, 400, PAGE_FAST_MS - 50 };
+    for (int g = 0; g < 4; g++) {
+        burst_own = 1;
+        j->n = 0;
+        for (int i = 0; i < 20; i++) { burst(&p, &now, one(page), win, PM_AUTO, j); if (i < 19) idle_until(&p, &now, now + gaps[g], j); }
+        CHECK(cut_steps(j, &p) == 20 && count(j, WF_GC16, M_PART) == 1 && count(j, WF_GC16, M_AREA) == 0,
+              "leafing %d ms: %d steps, %d greys, %d flashes before the rest", gaps[g], cut_steps(j, &p), count(j, WF_GC16, M_PART), count(j, WF_GC16, M_AREA));
+        int64_t last = now;
+        idle_until(&p, &now, now + gaps[g] + PAGE_REST_MS - 20, j);
+        CHECK(count(j, WF_GC16, M_PART) == 1, "leafing %d ms: the greys came before the rest", gaps[g]);
+        idle_until(&p, &now, last + 3000, j);
+        CHECK(count(j, WF_GC16, M_PART) == 2 && count(j, WF_GC16, M_AREA) + count(j, WF_GC16, M_SCREEN) + count(j, WF_GC16, M_ALL) == 0 &&
+              !p.page_wait && p.state == S_IDLE, "leafing %d ms: %d greys at the rest (%s)", gaps[g], count(j, WF_GC16, M_PART), state_name(p.state));
+        /* the daemon's own count: one flash, of the page and not the screen, at the rest */
+        burst_own = 0; p.pages_n = 1;
+        j->n = 0;
+        for (int i = 0; i < PAGES_FLASH; i++) { burst(&p, &now, one(page), win, PM_AUTO, j); idle_until(&p, &now, now + 150, j); }
+        CHECK(count(j, WF_GC16, M_AREA) == 0, "leafing: the count's flash came between pages");
+        idle_until(&p, &now, now + 3000, j);
+        CHECK(count(j, WF_GC16, M_AREA) == 1 && count(j, WF_GC16, M_SCREEN) == 0 && count(j, WF_GC16, M_PART) == 1 && !p.page_flash && p.pages_n == 0,
+              "leafing: %d flashes, %d greys, counted %u", count(j, WF_GC16, M_AREA), count(j, WF_GC16, M_PART), p.pages_n);
+    }
+    /* a flash the app says while leafing waits too, and drives every pixel */
+    burst_own = 1;
+    j->n = 0;
+    burst(&p, &now, one(page), win, PM_AUTO, j); idle_until(&p, &now, now + 200, j);
+    burst_content = CONTENT_FLASH;
+    burst(&p, &now, one(page), win, PM_AUTO, j); idle_until(&p, &now, now + 200, j);
+    burst_content = content;
+    burst(&p, &now, one(page), win, PM_AUTO, j);
+    CHECK(count(j, WF_GC16, M_ALL) == 0, "leafing: a said flash came between pages");
+    idle_until(&p, &now, now + 3000, j);
+    CHECK(count(j, WF_GC16, M_ALL) == 1 && !p.page_all && !p.page_flash, "leafing: %d said flashes at the rest", count(j, WF_GC16, M_ALL));
+    /* calm pages: the greys right behind each, however many, no flash */
+    j->n = 0;
+    for (int i = 0; i < 3 * PAGES_FLASH; i++) { burst(&p, &now, one(page), win, PM_AUTO, j); idle_until(&p, &now, now + 1500, j); }
+    CHECK(count(j, WF_GC16, M_PART) == 3 * PAGES_FLASH && count(j, WF_GC16, M_AREA) == 0, "calm pages: %d greys, %d flashes", count(j, WF_GC16, M_PART), count(j, WF_GC16, M_AREA));
+    burst_own = 0; burst_pages = 0; burst_content = CONTENT_NONE;
+    free(j);
 }
 
 static void scenario_said_kinds(int settle)
@@ -3663,6 +3717,7 @@ int main(void)
     scenario_page_melt(1);
     scenario_content();
     for (int hold = 0; hold < 2; hold++) { scenario_said_page(hold, 0); scenario_said_page(hold, 1); }
+    for (int k = 0; k < 4; k++) scenario_leafing(k & 1, k & 2 ? CONTENT_PAGE : CONTENT_NONE);
     scenario_said_kinds(0);
     scenario_said_kinds(1);
     scenario_held_flash(0);

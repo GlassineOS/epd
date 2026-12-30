@@ -472,6 +472,13 @@ same box right behind it. A new page's step takes the pixels of a melt still goi
 every change over `du_max`, so a nearly empty page and a menu too. Every Nth page of `pages=N` still ends in a flash
 of the box, behind the same black/white step.
 
+**Leafing.** A page less than 0.7 s after the last one is black and white alone: its greys would hold up the next page.
+They come once, when no page has come for the last gap and 0.25 s more, with the flash if one fell due meanwhile.
+`page_quiet` is for a panel with its own controller, where every page waits.
+
+**An app that says `flash` itself** (below) gets no flash from the count of `pages=on`: it knows when it wants one. A
+number other than the default (`pages=N`) still counts for it too.
+
 **What the app says about a frame** (`glassine_ink_surface_v1.set_content`, `hints=on|off`, default on). No debounce
 hold for any of `page`, `flash` and `ui`, and none of them starts a motion run or a press.
 
