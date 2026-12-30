@@ -30,6 +30,9 @@ have_gl=0; printf '#include <EGL/egl.h>\n#include <gbm.h>\nint main(void){return
 ctrl_tests() {
 # the back end for a panel with its own controller, on the simulated one (specs/001-panel-back-ends):
 # overlap, newest content, fallback modes, failure and recovery
+# a commit's rows, vectorized and a pixel at a time (on armv7 the NEON form it chooses at run time)
+c -o $B/epd-commit-row-test epd-commit-row-test.c
+$B/epd-commit-row-test
 c -o $B/epd-ctrl-test epd-ctrl-test.c
 $B/epd-ctrl-test 2>"$V/ct" || { cat "$V/ct"; false; }
 # the i.MX driver's side of it, on a made-up kernel: when the panel is switched on
@@ -60,6 +63,8 @@ c -o $B/epd-ghost-test epd-ghost-test.c -lm
 $B/epd-ghost-test
 c -o $B/epd-refresh-test epd-refresh-test.c
 $B/epd-refresh-test
+c -o $B/epd-said-test ../epd-policy.c epd-said-test.c -lm
+$B/epd-said-test
 c -o $B/epd-policy-parity2 ../epd-policy.c ref/wrap.c epd-policy-parity2.c -lm
 $B/epd-policy-parity2 100 5000
 PARITY2_SELFTEST=1 $B/epd-policy-parity2 1 3000 | tail -1
@@ -321,9 +326,9 @@ $B/epd-wl-test 2>/dev/null
 
 # the desktop daemon's vectorized scan + commit vs the per-pixel reference
 sh extract-scan-commit.sh ../glassine-epdd-desktop.c > "$V/scan-commit.inc"
-c -DLIVE='"'"$V/scan-commit.inc"'"' -o $B/scan-commit-test scan-commit-test.c ../epd-policy.c -lm -lpthread
+c -I.. -DLIVE='"'"$V/scan-commit.inc"'"' -o $B/scan-commit-test scan-commit-test.c ../epd-policy.c -lm -lpthread
 $B/scan-commit-test
-c -DEPD_HOST -I/usr/include/libdrm -DLIVE='"'"$V/scan-commit.inc"'"' -o $B/epd-stream-test-scan ../epd-drm.c ../epd-engine.c ../epd-policy.c epd-stream-test.c -lm -lpthread
+c -DEPD_HOST -I.. -I/usr/include/libdrm -DLIVE='"'"$V/scan-commit.inc"'"' -o $B/epd-stream-test-scan ../epd-drm.c ../epd-engine.c ../epd-policy.c epd-stream-test.c -lm -lpthread
 GLASSINE_UPD_STEPS=12 $B/epd-stream-test-scan "$WBF" 1 host > "$V/stream-scan.log" 2>&1 && grep "epd-stream host: update: .*: \|epd-stream host: ok" "$V/stream-scan.log" || { tail -30 "$V/stream-scan.log"; false; }
 
 # the device configuration: fixed reference values (ref/unified-ref.txt). Recorded from one commit

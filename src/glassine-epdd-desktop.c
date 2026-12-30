@@ -193,7 +193,11 @@
  * the cleanup then reads. eink.conf: @deadband=T
  * hints=on|off what apps say their frames are (sway: the ink protocol's
  * set_content) is followed (default on): a page at once,
- * exact, in one refresh, no debounce hold; a step of a
+ * exact, in one refresh, no debounce hold (in a pages=
+ * app painted as any page turn, page_turn=); a flash as a
+ * page with every pixel of its damaged area driven,
+ * changed or not (epd-said.h); the app's controls (ui) like the
+ * shell's, never a run or a flash; a step of a
  * movement as a run, ended by the first other frame there
  * (CONTENT_* in epd-policy.h). off: such frames are
  * treated as any other. eink.conf: @hints=off
@@ -538,6 +542,7 @@
 #include "epd-policy.h"
 #include "epd-ghost.h"
 #include "epd-refresh.h"
+#include "epd-said.h"
 #include "epd-motion.h"
 #include "epd-backend.h"
 /* Which back ends a build holds (FR-005): the engine, unless -DEPDD_NO_ENGINE;
@@ -640,8 +645,7 @@ static void dz_prep_drop(void);
 #endif
 static int wl_lazy = 1;             /* lazy=on|off: convert a frame only when it is read (epd_wl_set_damage) */
 static int band_t;                  /* deadband=T (0..16; sway's GPU) */
-static struct { int kind; box b; } said;   /* what an app said its newest frame is (wl_hint) */
-static int wl_hints = 1;            /* hints=on|off */
+static epd_said said;               /* what an app said its newest frame is (wl_hint, epd-said.h) */
 static void band_push(void);
 static void wl_lazy_set(int on);
 static int wl_ahead = 2, wl_ahead_ms = 23;  /* ahead=off|run|predict (0/1/2), ahead_ms= (sway: early DONE in runs) */
@@ -1031,8 +1035,7 @@ static void apply_cmd(const char *cmd)
     if (strstr(cmd, "ingwait=on")) ingest_wait = 1;
     if (strstr(cmd, "ingwait=off")) ingest_wait = 0;
 #endif
-    if (strstr(cmd, "hints=on")) wl_hints = 1;
-    if (strstr(cmd, "hints=off")) { wl_hints = 0; said.kind = 0; }
+    epd_said_cmd(&said, cmd);
     if (strstr(cmd, "lazy=on")) wl_lazy_set(1);
     if (strstr(cmd, "lazy=off")) wl_lazy_set(0);
     if (strstr(cmd, "ahead=run")) wl_ahead = 1;
@@ -1322,8 +1325,8 @@ static void send_u(box b, int wf, int mode)
         u.x = PW - b.y1; u.y = b.x0; u.width = b.y1 - b.y0; u.height = b.x1 - b.x0;
     }
     u.waveform_mode = wf;
-    u.update_mode = mode == M_SCREEN ? 1 : mode == M_AREA ? 2 : 0;
-    panel_submit(&u, mode == M_SCREEN ? "FULL " : mode == M_AREA ? "flash" : "part ");
+    u.update_mode = mode == M_SCREEN || mode == M_ALL ? 1 : mode == M_AREA ? 2 : 0;
+    panel_submit(&u, mode == M_SCREEN ? "FULL " : mode == M_AREA ? "flash" : mode == M_ALL ? "all  " : "part ");
 }
 
 /* Input boost: a touch, pen or key raises every cpufreq policy's minimum to its
@@ -1807,27 +1810,17 @@ static void wl_damage(void *ctx, const epd_wl_rect *r, int n)
     for (int k = 0; k < n; k++) list_add(&wl_dmg, (box){ r[k].x, r[k].y, r[k].x + r[k].w, r[k].y + r[k].h });
 }
 
-/* what an app said its frames are (glassine_ink_surface_v1.set_content, through sway's
- * FRAME): the newest said frame not yet painted, kind (CONTENT_*) and where it holds.
- * A later frame nobody said anything about, changing something there, takes it back:
- * the burst is then what the newest frame is. The policy gets it with the burst
- * (burst_in.content) and with the damage (no debounce hold); "hints=off" ignores them */
-static unsigned long said_n[3];
-
+/* what an app said its frames are (the rules: epd-said.h). The policy gets it
+ * with the burst (burst_in.content, .flash) and with the damage (no debounce hold) */
 static void wl_hint(void *ctx, int kind, epd_wl_rect hr, const epd_wl_rect *r, int n)
 {
     (void)ctx;
-    if (!wl_hints) return;
-    if (kind == CONTENT_PAGE || kind == CONTENT_MOTION) {
-        said.kind = kind;
-        said.b = (box){ hr.x, hr.y, hr.x + hr.w, hr.y + hr.h };
-        said_n[kind]++;
-        return;
-    }
-    for (int k = 0; k < n && said.kind; k++)
-        if (!box_empty(box_clip((box){ r[k].x, r[k].y, r[k].x + r[k].w, r[k].y + r[k].h }, said.b))) said.kind = 0;
+    box d[GLASSINE_EPD_MAXRECT];
+    if (n > GLASSINE_EPD_MAXRECT) n = GLASSINE_EPD_MAXRECT;
+    for (int k = 0; k < n; k++) d[k] = (box){ r[k].x, r[k].y, r[k].x + r[k].w, r[k].y + r[k].h };
+    epd_said_frame(&said, kind, (box){ hr.x, hr.y, hr.x + hr.w, hr.y + hr.h }, d, n);
 }
-static int said_at(box b) { return said.kind && !box_empty(box_clip(b, said.b)) ? said.kind : 0; }
+static int said_at(box b) { return epd_said_at(&said, b); }
 
 /* the dead band's true frames : their rects, until the main
  * loop has compared them with the panel (true_frames). Not damage */
@@ -2021,62 +2014,7 @@ static void dither_table(void)
 }
 static struct { unsigned long n, serial, gpu; double ms, max, lk; unsigned long long px; } dzs;  /* (stats; lk: the part under buf_mu; gpu: dots made there) */
 
-/* commit's rows, branch-free (byte masks: 0xff = true), so they vectorize;
- * shadow = what the pixel becomes */
-#define M8(c) ((uint8_t)-(uint8_t)(c))
-__attribute__((optimize("O3")))
-static long commit_bw_row(uint8_t *restrict sh, const uint8_t *restrict g, int n)
-{
-    unsigned left = 0;
-    for (int i = 0; i < n; i++) {
-        uint8_t v = g[i], s = sh[i], hv = v >> 4;
-        uint8_t keep = M8(((s ^ v) >> 4) != 0) & M8(hv != 0) & M8(hv != 15);
-        left += keep & 1;
-        sh[i] = (uint8_t)((s & keep) | (v & ~keep));
-    }
-    return left;
-}
-/* greys to q (C_Q4: ordered dither to 0/85/170/255, else black/white at thr);
- * !all: an unchanged pixel stays */
-__attribute__((optimize("O3")))
-static void commit_q4_row(uint8_t *restrict sh, const uint8_t *restrict g, const uint8_t *restrict thr, int n, uint8_t all)
-{
-    for (int i = 0; i < n; i++) {
-        uint8_t v = g[i], s = sh[i], hv = v >> 4;
-        uint16_t t3 = (uint16_t)(v * 3);
-        uint16_t k = (uint16_t)((t3 >= 255) + (t3 >= 510) + (t3 >= 765));
-        k = (uint16_t)(k + ((uint16_t)(t3 - k * 255) > thr[i]));
-        uint8_t q = (uint8_t)(k * 85);
-        uint8_t bw = M8(hv == 0) | M8(hv == 15), stay = M8(s == v) & (uint8_t)~all;
-        uint8_t nv = (uint8_t)((v & bw) | (q & ~bw));
-        sh[i] = (uint8_t)((s & stay) | (nv & ~stay));
-    }
-}
-__attribute__((optimize("O3")))
-static void commit_bw2_row(uint8_t *restrict sh, const uint8_t *restrict g, const uint8_t *restrict thr, int n, uint8_t all)
-{
-    for (int i = 0; i < n; i++) {
-        uint8_t v = g[i], s = sh[i], hv = v >> 4;
-        uint8_t q = M8(v > thr[i]);
-        uint8_t bw = M8(hv == 0) | M8(hv == 15), stay = M8(s == v) & (uint8_t)~all;
-        uint8_t nv = (uint8_t)((v & bw) | (q & ~bw));
-        sh[i] = (uint8_t)((s & stay) | (nv & ~stay));
-    }
-}
-
-/* commit_bw2_row with dizzy's dots l (levels 0 / 30, maybe | EPD_DZ_FIXED)
- * for the threshold (restrict: the plain loop in commit_dizzy didn't
- * vectorize, 16 ms a commit on the device) */
-static void commit_dz_row(uint8_t *restrict sh, const uint8_t *restrict g, const uint8_t *restrict l, int n, uint8_t all)
-{
-    for (int i = 0; i < n; i++) {
-        uint8_t v = g[i], s = sh[i], hv = v >> 4;
-        uint8_t q = M8((l[i] & 0x7f) != 0);
-        uint8_t bw = M8(hv == 0) | M8(hv == 15), stay = M8(s == v) & (uint8_t)~all;
-        uint8_t nv = (uint8_t)((v & bw) | (q & ~bw));
-        sh[i] = (uint8_t)((s & stay) | (nv & ~stay));
-    }
-}
+#include "epd-commit-row.h"     /* commit's rows: greys as black and white, or four greys */
 
 /* dizzy's bands: the rect cut at every DZ_BAND-th panel row, each band its
  * own rect (error stays in it: the seams are rect edges, invisible), run on
@@ -5255,8 +5193,9 @@ int main(int argc, char **argv)
                         tmw.n, tmw.px, tmw.s * 1e3, tmw.max * 1e3, tmw.px ? tmw.s * 1e9 / tmw.px : 0);
                 memset(&tmw, 0, sizeof tmw);
                 if (band_t || true_n) fprintf(stderr, "glassine-epdd-desktop: deadband=%d: %lu true frames, %lu with something to clean\n", band_t, true_n, true_changed);
-                if (said_n[CONTENT_PAGE] || said_n[CONTENT_MOTION] || !wl_hints)
-                    fprintf(stderr, "glassine-epdd-desktop: hints=%s: %lu frames said page, %lu motion\n", wl_hints ? "on" : "off", said_n[CONTENT_PAGE], said_n[CONTENT_MOTION]);
+                if (said.n[CONTENT_PAGE] || said.n[CONTENT_MOTION] || said.n[CONTENT_FLASH] || said.n[CONTENT_UI] || said.off)
+                    fprintf(stderr, "glassine-epdd-desktop: hints=%s: %lu frames said page, %lu motion, %lu flash, %lu ui\n", said.off ? "off" : "on",
+                            said.n[CONTENT_PAGE], said.n[CONTENT_MOTION], said.n[CONTENT_FLASH], said.n[CONTENT_UI]);
                 true_n = true_changed = 0;
 #ifdef EPDD_ENGINE
                 fprintf(stderr, "glassine-epdd-desktop: ingest_view=%s: %lu frames read in place (whole-buffer sync avg %.2f ms), "
@@ -5434,9 +5373,15 @@ int main(int argc, char **argv)
             /* app profile (E-ink Center): the window under the largest changed
              * rect; after a touch gesture its "touch" mode wins */
             int burst_dither = -1;          /* (the app's dither=) */
-            if (in.ch.n) {
-                box big = in.ch.b[0];
-                for (int i = 1; i < in.ch.n; i++) if (box_area(in.ch.b[i]) > box_area(big)) big = in.ch.b[i];
+            /* a said flash in this read: painted even where nothing changed (the
+             * app's full refresh). Part of it held back: that read flashes */
+            box flash = epd_said_flash(&said, pend.b, pend.n);
+            int flash_held = !box_empty(epd_said_flash(&said, dfr_hold.b, dfr_hold.n)) || !box_empty(epd_said_flash(&said, dfr_holdt.b, dfr_holdt.n));
+            if (flash_held) flash = (box){0};
+            if (in.ch.n || !box_empty(flash)) {
+                box big = flash;
+                if (box_empty(big))
+                    for (int i = 0; i < in.ch.n; i++) if (box_area(in.ch.b[i]) > box_area(big)) big = in.ch.b[i];
                 const profile *pr = &defprof;
                 pr = wl_profile_at(big, &in.pwin);
                 /* the motion estimate (epd-motion): moving = a run; the app's
@@ -5457,7 +5402,9 @@ int main(int argc, char **argv)
                 in.always = pr->always;
                 in.pages = pr->pages;
                 in.content = said_at(big);
-                if (verbose && in.content) fprintf(stderr, "content: the app said %s (%d,%d-%d,%d)\n", in.content == CONTENT_PAGE ? "page" : "motion",
+                if (flash_held && in.content == CONTENT_FLASH) in.content = CONTENT_PAGE;
+                in.flash = flash;
+                if (verbose && in.content) fprintf(stderr, "content: the app said %s (%d,%d-%d,%d)\n", epd_said_name(in.content),
                                                    said.b.x0, said.b.y0, said.b.x1, said.b.y1);
                 if (pr == &shellprof) {         /* the bar, a shell popup: never motion */
                     in.calm = 1;
@@ -5535,7 +5482,8 @@ int main(int argc, char **argv)
         } else if (st != STEP_NONE && !held) pend.n = 0;   /* held: the damage waits for the settled read */
         for (int i = 0; i < dfr_hold.n; i++) list_add(&pend, dfr_hold.b[i]);   /* (the damage held for dfr: read once its area is free) */
         for (int i = 0; i < dfr_holdt.n; i++) list_add(&tapd, dfr_holdt.b[i]);
-        if (st != STEP_NONE && !held) said.kind = 0;        /* (painted, or void: the next frames say for themselves) */
+        if (st != STEP_NONE && !held && box_empty(epd_said_flash(&said, dfr_hold.b, dfr_hold.n)))
+            epd_said_painted(&said, dfr_holdt.b, dfr_holdt.n);
         /* the pointer where it is now (after the burst: its reads had the stamp) */
         int ptr_t = wl ? ptr_step(now_ms()) : -1;
         if (wl && ptr_mode && ptr.img && !ptr_vis && !inking && pen_ago < PTR_PEN_MS) ptr_t = (int)(PTR_PEN_MS - pen_ago);
