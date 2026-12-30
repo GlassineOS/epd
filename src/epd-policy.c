@@ -148,7 +148,7 @@ static void send_n(policy *p, actions *o, box b, int wf, int mode, int n, int64_
     }
     if (mode == M_SCREEN) { memset(p->ghost, 0, sizeof p->ghost); p->cand.n = p->stale.n = 0; }
     else if (wf == WF_DU) ghost_note(p, b, 1);
-    else if (mode == M_AREA) {
+    else if (mode == M_AREA || mode == M_ALL) {
         ghost_note(p, b, 0);
         list_drop_inside(&p->cand, b);
         list_drop_inside(&p->stale, b);
@@ -171,6 +171,7 @@ static void forget(policy *p)
 {
     p->dirty.n = 0; p->calm.n = 0; p->inked.n = 0; p->ink_rec.n = 0; p->ink_held = 0;
     p->inkd.n = 0; p->inkr.n = 0; p->ink_debt.n = 0;
+    p->page_wait = p->page_flash = 0;   /* (a full refresh, sleep: a page's flash is done with) */
     memset(p->ink_tile, 0, sizeof p->ink_tile); p->ink_tiles = 0;
     p->cand.n = 0; p->stale.n = 0; p->popup.n = 0; p->ptr_dirty.n = 0;
     p->run_bursts = 0; p->run_box = (box){0}; p->run_win = (box){0};
@@ -771,6 +772,7 @@ static void cleanup(policy *p, int64_t now, actions *out)
         p->run_cut = 0; p->run_always = 0; p->run_said = 0;
         p->m_w = 0; p->m_level = LV_GC16; p->m_down_since = 0;
         p->stall_t = 0;
+        p->page_wait = p->page_flash = 0;
         to(p, S_IDLE);
         cut(p, out, cut_rest(p), now);
         return;
@@ -859,7 +861,7 @@ static void cleanup(policy *p, int64_t now, actions *out)
     }
     /* the calm paints (settle=melt): black and white already, they melt into
      * their greys */
-    if (p->calm.n) {
+    if (p->calm.n || p->page_flash) {
         list_fold(&p->calm, 3);
         if (p->page_flash) {
             /* every pixel of the panel: a controller's M_AREA drives only what changed, and what
@@ -991,7 +993,8 @@ static void ink_debt_clean(policy *p, int64_t now, actions *out)
 /* the idle cleanup has work (pol_step runs it, pol_timeout wakes for it) */
 static int clean_waits(const policy *p)
 {
-    return p->dirty.n || p->calm.n || p->inkd.n || p->inkr.n || p->run_bursts || p->stale.n || p->ptr_dirty.n;
+    /* (page_flash: still owed when another paint took the page's greys) */
+    return p->dirty.n || p->calm.n || p->inkd.n || p->inkr.n || p->run_bursts || p->stale.n || p->ptr_dirty.n || p->page_flash;
 }
 /* the pen is up and nothing of its strokes waits (previews, their cleanup, a re-render) */
 static int pen_quiet(const policy *p, int inking) { return !inking && !p->inked.n && !p->inkd.n && !p->inkr.n; }
@@ -1182,7 +1185,7 @@ static int classify(const policy *p, const burst_in *in, const boxlist *ch, cons
      * the one GC16 partial after the last re-render (Rnote GC16
      * partial, its second re-render under it started a run = cut A2, run-end
      * flash: 3 refreshes per stroke) */
-    if (p->ink_redraw && auto_paint(p, pm) && pm != PM_FAST &&
+    if (p->ink_redraw && auto_paint(p, pm) && pm != PM_FAST && !said(p, in, CONTENT_FLASH) &&
         !engaged(p, in, t) && t - p->c.ink_t < POST_INK_MS && in_ink(p, ch)) return R_INK_RE;
     /* calm (the shell's bar and popups, "all interaction
      * here should be Calm"): a tap's highlight was a press = dithered DU or the
@@ -1262,6 +1265,7 @@ static int page_melts(const policy *p, const burst_in *in)
  * the same box: the melt, or (flash) the flash that clears the partials' ghosts.
  * Nothing waits for the cleanup. The cut leaves the pixels short of the rail:
  * the melt's rail frames (melt_rail) take the stale ones too, as at a run's end.
+ * flash: 0, or the flash's mode (M_AREA, M_ALL).
  * page_hold (a panel with its own controller): the greys wait for a rest */
 static int page_paint(policy *p, actions *out, box b, int flash, int64_t t)
 {
@@ -1278,7 +1282,7 @@ static int page_paint(policy *p, actions *out, box b, int flash, int64_t t)
     }
     send_n(p, out, b, WF_DU, M_PART, p->a2len[0], t);
     grab(out, b);
-    if (flash) send_gc16n(p, out, b, M_AREA, G_FOREIGN, SEND_WFLASH, t);
+    if (flash) send_gc16n(p, out, b, flash, G_FOREIGN, SEND_WFLASH, t);
     else send_gc16n(p, out, b, M_PART, G_FOREIGN, SEND_MELT, t);
     if (p->log) p->log("page: A2/%d + %s\n", p->a2len[0], flash ? "flash" : "melt");
     return p->dith ? C_DITHER : C_THRESH;
@@ -1286,22 +1290,36 @@ static int page_paint(policy *p, actions *out, box b, int flash, int64_t t)
 
 /* the flash of what changed. Only the window being repainted flashes; whatever
  * changed elsewhere in the same burst (terminal cursor, panel clock) gets a
- * non-flashing partial GC16. Returns the commit: exact, or page_paint's */
+ * non-flashing partial GC16. Returns the commit: exact, or page_paint's.
+ * A said flash: the app asks for earlier pages' traces to go, so every pixel of
+ * the area it said and of what changed in the window is driven (M_ALL),
+ * changed or not */
 static int flash_paint(policy *p, const burst_in *in, actions *out, boxlist *ch, box all, int64_t t)
 {
-    if (page_melts(p, in) && box_inside(all, in->pwin)) {
-        int how = page_paint(p, out, all, 1, t);
-        if (!p->page_wait) gc16_cleans(p, ch);
-        return how;
+    int asked = said(p, in, CONTENT_FLASH), changed = in->ch.n > 0;
+    int mode = asked ? M_ALL : M_AREA;
+    if (p->page_hold && asked && !changed && p->page_wait) {     /* a page's greys wait: one flash, with them */
+        p->page_flash = 1;
+        pending(p);
+        return C_ALL;
     }
-    box inb = {0}, outb = {0};
+    box inb = asked ? box_clip(in->flash, in->pwin) : (box){0}, outb = {0};
     for (int i = 0; i < ch->n; i++) {
         inb = box_union(inb, box_clip(ch->b[i], in->pwin));
         if (!box_inside(ch->b[i], in->pwin)) outb = box_union(outb, ch->b[i]);
     }
-    send_gc16n(p, out, box_empty(inb) ? all : inb, M_AREA, G_FOREIGN, SEND_WFLASH, t);
+    /* (page_hold with nothing changed and no greys waiting: at once, no step) */
+    if (page_melts(p, in) && box_inside(all, in->pwin) && !(p->page_hold && !changed)) {
+        int how = page_paint(p, out, asked ? inb : all, mode, t);
+        if (!p->page_wait) gc16_cleans(p, ch);
+        return how;
+    }
+    box b = box_empty(inb) ? all : inb;
+    if (asked) grab(out, b);            /* (what stands in black and white there gets its greys) */
+    send_gc16n(p, out, b, mode, G_FOREIGN, SEND_WFLASH, t);
     if (!box_empty(inb) && !box_empty(outb)) send_gc16n(p, out, outb, M_PART, G_FOREIGN, SEND_WFLASH, t);
     gc16_cleans(p, ch);
+    if (asked && !p->calm.n) p->page_wait = p->page_flash = 0;   /* (it flashed the waiting page too) */
     return C_ALL;
 }
 
@@ -1403,12 +1421,16 @@ static int burst(policy *p, const burst_in *in, actions *out)
     }
     f.flash = area / screen >= p->flash_min && !hinted(p, t);
     f.wide = maxr / screen > p->du_max;
+    /* a said flash counts where nothing changed too: the area the app said, in
+     * its window. After the facts above: it is no change of content */
+    box said_area = said(p, in, CONTENT_FLASH) ? box_clip(in->flash, in->pwin) : (box){0};
+    if (!ch.n && !box_empty(said_area)) { list_add(&ch, said_area); all = said_area; }
     int row = classify(p, in, &ch, &f, t);
     /* the commit for the rows that keep it (binary unless the sized choice is a GC16) */
     int how = row == R_NONE || pm == PM_QUALITY || (p->burst_auto && (f.flash || f.wide)) ? C_ALL : C_BW;
-    for (int i = 0; i < ch.n; i++)              /* what changed where a window just (dis)appeared gets its flash at the cleanup */
+    for (int i = 0; i < in->ch.n; i++)          /* what changed where a window just (dis)appeared gets its flash at the cleanup */
         for (int k = 0; k < p->cand.n; k++) {
-            box s = box_clip(ch.b[i], p->cand.b[k]);
+            box s = box_clip(in->ch.b[i], p->cand.b[k]);
             if (!box_empty(s)) {
                 if (p->log) p->log("stale %d,%d-%d,%d\n", s.x0, s.y0, s.x1, s.y1);
                 list_add(&p->stale, s);

@@ -97,6 +97,7 @@ static uint64_t hash(const uint8_t *p, int stride, int w, int h)
 #define NUPD 4096
 static struct { epd_rect r; int mode, full, claimed; int64_t end; } u[NUPD];
 static int nu, first_live;
+static int nfull;               /* submits that drive every pixel (epd_submit full 1) */
 
 static int ov(epd_rect a, epd_rect b) { return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h; }
 static int dur(int i)
@@ -129,6 +130,7 @@ static uint32_t submit(const char *how, epd_rect r, int mode, int full)
     u[nu].r = r;
     u[nu].mode = mode;
     u[nu].full = full;
+    nfull += full == 1;
     out("submit%s #%d mode %#x full %d %d,%d %dx%d grey %016llx", how, nu + 1, (unsigned)mode, full, r.x, r.y, r.w, r.h,
         (unsigned long long)area_hash(r));
     return (uint32_t)++nu;
@@ -450,6 +452,19 @@ static void do_page_then_ui(int n)     /* two said frames before a paint: the pa
     glyph(40, SH - 30, 300 + n);
     frame(1, &foot, GLASSINE_EPD_HINT_UI, body);
 }
+/* a said frame with the picture as it is (a reader's full refresh, or a needless one) */
+static void do_again(int kind) { frame(1, &body, kind, body); }
+/* what was submitted since the last mark */
+static int mark_nu, mark_full, unmet;
+static void do_mark(int a) { (void)a; mark_nu = nu; mark_full = nfull; }
+static void expect(const char *what, int ok)
+{
+    if (!ok) { out("BAD: %s: %d submits, %d of every pixel", what, nu - mark_nu, nfull - mark_full); unmet++; }
+}
+static void do_nothing_sent(int a) { (void)a; expect("an unchanged frame", nu == mark_nu); do_mark(0); }
+static void do_flashed(int a) { (void)a; expect("an unchanged flash", nfull == mark_full + 1); do_mark(0); }
+/* two a second for a flash that takes longer: each waits for the last, none piles up */
+static void do_flashed_some(int sent) { expect("repeated flashes", nfull > mark_full && nfull <= mark_full + sent); do_mark(0); }
 static void do_ui_said(int i)
 {
     rect r = { 100, 300 + 200 * i, 500, i ? 1200 : 80 };
@@ -582,6 +597,15 @@ static void session(void)
     after(2000, do_ctl, 14);
     after(100, do_flash_said, 63);
     after(2000, do_ctl, 15);
+    after(2000, do_mark, 0);
+    after(0, do_again, 0);
+    after(1000, do_again, GLASSINE_EPD_HINT_PAGE);
+    after(1000, do_again, GLASSINE_EPD_HINT_UI);
+    after(2000, do_nothing_sent, 0);
+    after(0, do_again, GLASSINE_EPD_HINT_FLASH);
+    after(3000, do_flashed, 0);
+    for (int i = 0; i < 10; i++) after(20, do_again, GLASSINE_EPD_HINT_FLASH);
+    after(5000, do_flashed_some, 4);
     after(5000, do_part, 11);
     after(0, do_quit, 0);
 }
@@ -634,6 +658,7 @@ int main(int argc, char **argv)
     int r = desktop_main(1, av);
     out("exit %d, %d updates", r, nu);
     if (content) out("content at the end %016llx", (unsigned long long)hash(content, PW, PW, PH));
+    if (unmet) r = 1;
     if (next_step != nstep) { out("BAD: %d of %d steps ran", next_step, nstep); r = 1; }
     fclose(rec);
     return r;

@@ -181,7 +181,7 @@ enum { BUSY_AUTO = 0, BUSY_ON = 1, BUSY_OFF = 2 };
 enum { WF_DU = 1, WF_GC16 = 2, WF_DU4 = 3 };   /* WF_DU4: engine only (motion=adaptive) */
 /* partial / full-screen flash / flash of just the area (the driver widens every
  * flashing update to the whole panel: glassine-epdd-desktop does M_AREA as two partials) */
-enum { M_PART = 0, M_SCREEN = 1, M_AREA = 2 };
+enum { M_PART = 0, M_SCREEN = 1, M_AREA = 2, M_ALL = 3 };     /* M_ALL: every pixel of the area, changed or not */
 enum { A_SEND, A_GRAB, A_GRAB_ALL, A_CUT, A_BANNER };
 /* A_GRAB: copy X's pixels of b into the panel buffer (changed ones);
  * A_GRAB_ALL: every pixel of b; A_SEND: SEND_UPDATE b with wf/mode;
@@ -393,8 +393,9 @@ typedef struct {
  * calm: the shell's own surfaces (bar, popups): never motion — no press, no run,
  * no still floor; small changes a thresholded DU (cleaned later), large a GC16 partial;
  * pages: the app's pages= (see PAGES below; 0 = off);
- * content: what the app said the frames of this burst are (CONTENT_*, see below; 0 = nothing) */
-typedef struct { int64_t now; boxlist ch; box pwin; int pm; int moving; double speed; int busy; int dither; int always; int pages; int calm; int content; } burst_in;
+ * content: what the app said the frames of this burst are (CONTENT_*, see below; 0 = nothing);
+ * flash: with CONTENT_FLASH, the area that frame damaged, changed or not (else empty) */
+typedef struct { int64_t now; boxlist ch; box pwin; int pm; int moving; double speed; int busy; int dither; int always; int pages; int calm; int content; box flash; } burst_in;
 /* content hints (glassine_ink_surface_v1.set_content, through sway's FRAME): the app
  * says what a frame is, so nothing has to be found out from the frames. The policy
  * decides no UI question here: what is a page is the app's call.
@@ -408,9 +409,12 @@ typedef struct { int64_t now; boxlist ch; box pwin; int pm; int moving; double s
  * PAGES_FLASH). Inside a run's window it is the run's end picture: the run's
  * cleanup takes it (one refresh, the cleanup's rules).
  * CONTENT_FLASH a page that asks for the flash which clears earlier pages'
- * traces: the flash of what changed, whatever its size (behind the cut step where
- * pages melt; page_hold: with the greys), and the pages= count starts anew.
- * Inside a run's window: the run's cleanup, then the frame with its flash.
+ * traces: every pixel of the area it said (burst_in.flash, clipped to the window)
+ * and of what changed is driven (M_ALL), whether it changed or not; a frame that
+ * changes nothing flashes too (only this kind). Behind the cut step where pages
+ * melt; page_hold: with the greys (nothing changed and no greys waiting: at
+ * once). The pages= count starts anew. Inside a run's window: the run's cleanup,
+ * then the frame with its flash.
  * CONTENT_UI the app's controls changed: painted as the shell's calm surfaces
  * (small: a DU; large: no flash), no page, not counted. Inside a run's window it
  * ends the run, a finger's run too: the app says this is no motion.

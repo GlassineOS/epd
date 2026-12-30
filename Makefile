@@ -25,13 +25,13 @@ glassine-epdlab: $(S)/glassine-epdlab.c $(S)/epd-engine.c $(S)/epd-drm.c $(S)/ep
 DESKTOP_SRC = $(S)/glassine-epdd-desktop.c $(S)/epd-wl.c $(S)/epd-ingest.c $(S)/epd-policy.c \
 	$(S)/epd-motion.c $(S)/epd-engine.c $(S)/epd-drm.c $(S)/epd-gpu.c $(S)/epd-stagger.c \
 	$(S)/epd-brush.c $(S)/epd-penstyle.c
-glassine-epdd-desktop: $(DESKTOP_SRC) $(S)/epd-adapter.h
+glassine-epdd-desktop: $(DESKTOP_SRC) $(S)/epd-adapter.h $(S)/epd-said.h
 	$(CC) $(CFLAGS) -fvect-cost-model=cheap -Wall -DEPD_GPU -DEGL_NO_X11 $(DRM_CFLAGS) -o $@ $(DESKTOP_SRC) \
 		-lEGL -lm -lpthread -ldrm
 
 CTRL_SRC = $(S)/glassine-epdd-desktop.c $(S)/epd-wl.c $(S)/epd-policy.c $(S)/epd-motion.c
 glassine-epdd-desktop-ctrl: $(CTRL_SRC) $(S)/epd-adapter.h $(S)/epd-backend.h $(S)/epd-ctrl.h $(S)/epd-ctrl-row.h $(S)/epd-be-ctrl.h \
-		$(S)/epd-ctrl-mxc.h $(S)/epd-mxc-uapi.h $(S)/epd-ctrl-sim.h
+		$(S)/epd-ctrl-mxc.h $(S)/epd-mxc-uapi.h $(S)/epd-ctrl-sim.h $(S)/epd-said.h
 	$(CC) $(CFLAGS) $(WARN) $(DRM_CFLAGS) -DEPDD_NO_ENGINE -DEPDD_BE_MXC -o $@ $(CTRL_SRC) -lm -lpthread
 
 install-ctrl: glassine-epdd-desktop-ctrl

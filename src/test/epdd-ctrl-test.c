@@ -114,6 +114,23 @@ static void page(unsigned n, int off)
             buf[(size_t)y * W + x] = (uint8_t)v;
         }
 }
+/* a said frame over the whole screen: the damage and, after it, where it holds */
+static void sway_said(uint32_t kind)
+{
+    struct glassine_epd_msg m = { .type = GLASSINE_EPD_FRAME, .id = 1, .seq = (uint32_t)++seq, .nrect = 1, .stride = kind };
+    m.rect[0] = m.rect[1] = (struct glassine_epd_rect){ 0, 0, W, H };
+    msg_send(&m, -1);
+    answers();
+}
+/* a ghost the picture doesn't know of, in every pixel of a patch */
+static void ghost_put(void) { for (int y = 100; y < 200; y++) memset(be_sim.panel + (size_t)y * W + 100, 0x80, 100); }
+static long ghost_left(void)
+{
+    long n = 0;
+    for (int y = 100; y < 200; y++)
+        for (int x = 100; x < 200; x++) n += be_sim.panel[(size_t)y * W + x] != (shadow[(size_t)y * W + x] & 0xf0);
+    return n;
+}
 static void ctl(const char *line)
 {
     assert(write(ctl_pipe[1], line, strlen(line)) > 0 && write(ctl_pipe[1], "\n", 1) == 1);
@@ -225,6 +242,43 @@ static void *client(void *arg)
         wait_ms(5);
     }
     at_rest("after overlapping areas");
+
+    /* a said flash with nothing changed (a reader's full refresh): sent, and it
+     * drives every pixel. Anything else with nothing changed: nothing sent */
+    page(1, 0);
+    sway_frame(0, 0, W, H);
+    at_rest("before the unchanged frames");
+    unsigned long n0 = be_sim.submits;
+    ghost_put();
+    sway_frame(0, 0, W, H);
+    sway_said(GLASSINE_EPD_HINT_PAGE);
+    sway_said(GLASSINE_EPD_HINT_UI);
+    wait_ms(3000);
+    assert(be_sim.submits == n0 && ghost_left() == 100 * 100);
+    sway_said(GLASSINE_EPD_HINT_FLASH);
+    wait_ms(3000);
+    fprintf(stderr, "check: unchanged flash: %lu submits, %ld ghost px left\n", be_sim.submits - n0, ghost_left());
+    assert(be_sim.submits == n0 + 1 && !ghost_left());
+    /* many of them, faster than the panel: they don't queue up */
+    n0 = be_sim.submits;
+    for (int i = 0; i < 50; i++) { sway_said(GLASSINE_EPD_HINT_FLASH); wait_ms(20); }
+    wait_ms(4000);
+    fprintf(stderr, "check: 50 unchanged flashes in 1 s: %lu submits\n", be_sim.submits - n0);
+    assert(be_sim.submits > n0 && be_sim.submits - n0 <= 6);
+    at_rest("after the flashes");
+    /* hints=off: a flash is a frame like any other */
+    ctl("hints=off");
+    wait_ms(200);
+    n0 = be_sim.submits;
+    ghost_put();
+    sway_said(GLASSINE_EPD_HINT_FLASH);
+    wait_ms(3000);
+    assert(be_sim.submits == n0 && ghost_left() == 100 * 100);
+    ctl("hints=on");
+    wait_ms(200);
+    sway_said(GLASSINE_EPD_HINT_FLASH);
+    wait_ms(3000);
+    assert(!ghost_left());
 
     /* the controller fails in the middle: retried, then the whole picture */
     be_sim.fail_submit = EIO;

@@ -57,6 +57,8 @@ c -o $B/epd-ghost-test epd-ghost-test.c -lm
 $B/epd-ghost-test
 c -o $B/epd-refresh-test epd-refresh-test.c
 $B/epd-refresh-test
+c -o $B/epd-said-test ../epd-policy.c epd-said-test.c -lm
+$B/epd-said-test
 c -o $B/epd-policy-parity2 ../epd-policy.c ref/wrap.c epd-policy-parity2.c -lm
 $B/epd-policy-parity2 100 5000
 PARITY2_SELFTEST=1 $B/epd-policy-parity2 1 3000 | tail -1

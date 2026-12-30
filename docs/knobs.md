@@ -478,12 +478,18 @@ hold for any of `page`, `flash` and `ui`, and none of them starts a motion run o
 | said | in a `pages=` app with `page_turn=melt` | elsewhere |
 |---|---|---|
 | `page` | as a page nobody said anything about, whatever its size; counts towards `pages=N`, the Nth flashes | `settle=melt` without `pages=`: black and white, then the melt; else one GC16 partial, every Nth large one flashes |
-| `flash` | the cut step, then the flash of the changed box; the count starts anew | the flash of the changed box (the window's part), whatever its size; the count starts anew |
+| `flash` | the cut step, then every pixel of the said area driven; the count starts anew | every pixel of the said area driven, whatever its size; the count starts anew |
 | `ui` | as the shell's surfaces: small a DU, large without a flash; not counted | the same |
 
 `motion` is a step of a run; the first other frame in its window ends the run. `page`, `flash` and `ui` end a finger's
 run too. On a panel with its own controller a page's greys, and a `flash`'s flash, wait until no page has come for
-`page_quiet` ms. A frame with no changed pixel paints nothing, a `flash` too. A `mode=quality` app, `burst=du`, one with
+`page_quiet` ms.
+
+The said area of a `flash` is what that frame damaged, in the app's window, together with what changed there: a reader's
+full refresh clears earlier pages' traces even where nothing changed. With `page_hold` and nothing changed it goes at
+once, or, when a page's greys are waiting, as one flash with them. Flashes faster than the panel wait for the one
+before. A page's flash still waiting comes even if another paint took the page's place. A frame of any other kind with
+no changed pixel paints nothing. A `mode=quality` app, `burst=du`, one with
 one paint for everything and the shell's surfaces ignore the hints' paint rules.
 
 With `melt` the damage of such an app starts no debounce hold (`debounce_ms`): it draws a page once, whole.
