@@ -327,7 +327,30 @@ static void t_push(void)
         upd(0, 0, W, H, EPD_WAVE_CLEAN, 0, EPD_UPD_SETTLE);  /* (while the motion runs: it waits) */
         drain();
     }
-    assert(sim.pushed > 0 && !sim.bad && ctl.pushes < 3);
+    /* due, but only once nothing was turned for a while; what comes first starts the wait again */
+    assert(sim.pushed > 0 && !sim.bad && ctl.pushes == 6 && ctl.balance_due == 1 && !sim.repaid);
+    unsigned long sent = sim.submits;
+    int left = be->ops->timeout(be, sim.t);
+    assert(left > 0 && left <= CTRL_BALANCE_REST_MS);
+    step(CTRL_BALANCE_REST_MS - 100);
+    fill(100, 80, 8, 8, 0x00);
+    upd(100, 80, 8, 8, EPD_WAVE_FAST, 0, 0);
+    drain();
+    step(CTRL_BALANCE_REST_MS - 100);
+    assert(sim.submits == sent + 1 && ctl.balance_due == 1);
+    step(be->ops->timeout(be, sim.t));
+    assert(sim.submits == sent + 2 && !ctl.balance_due && !ctl.pushes);
+    drain();
+    assert(be->ops->timeout(be, sim.t) < 0);
+    check_panel();
+    /* without any rest: after four times as many */
+    for (int i = 0; i < 12; i++) {
+        fill(40, 40, 16, 16, i & 1 ? 0xff : 0x00);
+        upd(40, 40, 16, 16, EPD_WAVE_FAST, 0, 0);
+        upd(40, 40, 16, 16, EPD_WAVE_CLEAN, 0, EPD_UPD_SETTLE);
+        drain();
+        assert(ctl.pushes == (i < 11 ? i + 1 : 0));
+    }
     check_panel();
     /* a flash of an area (a window went: no EPD_UPD_SETTLE) cleans too, on its own and
      * where it takes in a clean-up that waits */
