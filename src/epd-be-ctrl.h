@@ -14,7 +14,8 @@
  * - fast modes stop short of black and white: a clean-up asks the controller
  *   to push what moved once more (EPD_CTRL_PUSH, where it can), and after
  *   every balance= pushes, and at sleep, to pay pushes back (EPD_CTRL_BALANCE;
- *   what shows the right colour by then). The counting is the controller's;
+ *   what shows the right colour by then). That takes the whole panel, so it
+ *   waits until nobody turned a page for a while. The counting is the controller's;
  * - a controller that fails or stops answering is switched off, supplies
  *   included, and tried again after 1, 2, 4 ... 60 s; then everything is
  *   painted again (scenario 6). No record of single pixels is kept here (FR-004c).
@@ -37,6 +38,8 @@
 #define CTRL_RETRY_MS 1000
 #define CTRL_RETRY_MAX_MS 60000
 #define CTRL_BALANCE_EVERY 16   /* pushes between two balancing updates, unless balance= says */
+#define CTRL_BALANCE_REST_MS 4000       /* a balancing update waits for this long without any other: what comes meanwhile waits for it */
+#define CTRL_BALANCE_LATE 4     /* but no longer than this many times balance= pushes */
 
 enum { CTRL_SETTLE_GREY4, CTRL_SETTLE_CLEAN };
 
@@ -52,7 +55,8 @@ typedef struct {
     int a2_any;                         /* a2=any: A2 also over what stands in greys. Faster than DU by half; what it
                                          * leaves there the clean-up behind it pushes, so only where the controller can */
     int balance;                        /* pushes between balancing updates; 0: CTRL_BALANCE_EVERY, < 0: none */
-    int pushes, balance_due;
+    int pushes, balance_due;            /* (due: 2 = now, 1 = after a rest) */
+    int64_t rest_from;                  /* the last update came or ended */
     struct { epd_area a; int wave, full; unsigned flags; } q[CTRL_QUEUE];
     int nq;
     struct { epd_area a; uint64_t cookie; int64_t start; int ms; } f[CTRL_FLIGHT];
@@ -220,17 +224,20 @@ static void ctrl_pump(epd_be_ctrl *e)
             if (r) { ctrl_fail(e, "submit", r); return; }
             ctrl_took(e, a, mode, full);
             ctrl_flight(e, a, mode);
-            if (push && e->balance >= 0 && ++e->pushes >= (e->balance ? e->balance : CTRL_BALANCE_EVERY)) e->balance_due = 1;
+            const int every = e->balance ? e->balance : CTRL_BALANCE_EVERY;
+            if (push && e->balance >= 0 && ++e->pushes >= every) e->balance_due = e->pushes >= every * CTRL_BALANCE_LATE ? 2 : 1;
         }
         memmove(&e->q[i], &e->q[i + 1], (size_t)(--e->nq - i) * sizeof e->q[0]);
     }
-    if (e->balance_due && !e->nq && !e->nf && !e->busy && !*e->why) ctrl_balance(e);
+    if (e->balance_due && !e->nq && !e->nf && !e->busy && !*e->why &&
+        (e->balance_due > 1 || e->c->now(e->c) - e->rest_from >= CTRL_BALANCE_REST_MS)) ctrl_balance(e);
 }
 
 /* an update joins the queue: whatever waits and overlaps it becomes part of it */
 static void ctrl_queue(epd_be_ctrl *e, epd_area a, int wave, int full, unsigned flags)
 {
     int at = -1;
+    e->rest_from = e->c->now(e->c);
     for (int i = 0; i < e->nq;) {
         /* (a full queue: the newest gives its place) */
         if (!ctrl_overlap(a, e->q[i].a) && !(e->nq == CTRL_QUEUE && i == e->nq - 1)) { i++; continue; }
@@ -305,6 +312,7 @@ static void ctrl_dispatch_at(epd_be_ctrl *e, int64_t now)
             for (int i = 0; i < e->nf; i++)
                 if (e->f[i].cookie == d[k].cookie) {
                     memmove(&e->f[i], &e->f[i + 1], (size_t)(--e->nf - i) * sizeof e->f[0]);
+                    e->rest_from = now;
                     e->retry_ms = 0;            /* (it works: the next failure starts at 1 s again) */
                     break;
                 }
@@ -355,7 +363,7 @@ static void ctrl_sleep(epd_backend *b, int on)
     if (!on) return;
     ctrl_drain(e);
     if (e->pushes && !*e->why && e->c->push) {      /* (nobody is watching: a good moment) */
-        e->balance_due = 1;
+        e->balance_due = 2;
         ctrl_pump(e);
         ctrl_drain(e);
     }
@@ -389,6 +397,10 @@ static int ctrl_timeout(epd_backend *b, int64_t now)
         int64_t due = e->f[i].start + (e->c->fd(e->c) < 0 ? e->f[i].ms : CTRL_STALL_MS) - now;
         if (due < 1) due = e->c->fd(e->c) < 0 ? 5 : 1;
         if (t < 0 || due < t) t = due;
+    }
+    if (e->balance_due && !e->nq && !e->nf) {
+        t = e->rest_from + CTRL_BALANCE_REST_MS - now;
+        if (t < 1) t = 1;
     }
     return (int)t;
 }
