@@ -4615,6 +4615,8 @@ int main(int argc, char **argv)
     /* a panel with its own controller: a change goes to it at once, and the fastest black and white
      * mode over greys too (FR-004c). Set before GLASSINE_EPDD, eink.conf and the FIFO: they override */
     pol.debounce_ms = 0;
+    pol.page_quiet = PAGE_QUIET_MS;     /* (a calm page's greys wait too: it drives an update to its end) */
+    pol.page_whole = 1;
     be_ctrl.a2_any = 1;
 #endif
     mo_init(&mo, PW);
@@ -4705,7 +4707,6 @@ int main(int argc, char **argv)
     caps_write(pbe->caps.name);
     /* (two-step page turns: a fast black and white, the greys behind it) */
     pol.has_engine = 1;
-    pol.page_hold = 1;                  /* (it drives an update to its end: greys right behind a page would hold up the next) */
     if (!getenv("GLASSINE_EPDD") || !strstr(getenv("GLASSINE_EPDD"), "quiet_ms=")) apply_cmd("quiet_ms=0");
     boost_set(0);
     boosts = 0;
@@ -5402,6 +5403,10 @@ int main(int argc, char **argv)
                 in.always = pr->always;
                 in.pages = pr->pages;
                 in.content = said_at(big);
+                /* an app that says a flash once says them all: pages=on counts none for it (a number of the person's own stays) */
+                static char flasher[sizeof pr->match];
+                if (in.content == CONTENT_FLASH && pr->pages) memcpy(flasher, pr->match, sizeof flasher);
+                in.own_flash = pr->pages == PAGES_FLASH && *flasher && !strcmp(flasher, pr->match);
                 if (flash_held && in.content == CONTENT_FLASH) in.content = CONTENT_PAGE;
                 in.flash = flash;
                 if (verbose && in.content) fprintf(stderr, "content: the app said %s (%d,%d-%d,%d)\n", epd_said_name(in.content),

@@ -340,7 +340,7 @@ int main(int argc, char **argv)
     int r = desktop_main(1, av);
     pthread_join(th, NULL);
     if (settings) { assert(!r); fprintf(stderr, "epdd-ctrl: ok (%s)\n", settings); return 0; }
-    assert(pol.has_engine && pol.page_hold);    /* (pages: black and white at once, the greys at rest) */
+    assert(pol.has_engine && pol.page_quiet == PAGE_QUIET_MS && pol.page_whole);    /* (pages: black and white at once, the greys at rest) */
     assert(!r && !be_sim.powered);      /* (a normal end: the panel off) */
     fprintf(stderr, "epdd-ctrl: ok\n");
     return 0;
