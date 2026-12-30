@@ -1467,6 +1467,209 @@ static void scenario_content(void)
     free(j);
 }
 
+/* the same actions, in the same order, at the same steps */
+static int same_journal(const journal *a, const journal *b)
+{
+    if (a->n != b->n) return 0;
+    for (int i = 0; i < a->n; i++) {
+        if (a->log[i].n != b->log[i].n) return 0;
+        for (int k = 0; k < a->log[i].n; k++) {
+            const action *x = &a->log[i].a[k], *y = &b->log[i].a[k];
+            if (x->kind != y->kind || x->wf != y->wf || x->mode != y->mode || x->n != y->n || memcmp(&x->b, &y->b, sizeof x->b)) return 0;
+        }
+    }
+    return 1;
+}
+static void reader(policy *p, int hold, int settle)
+{
+    pol_init(p, W, H);
+    p->has_engine = 1; p->page_melt = 1; p->melt = settle; p->page_hold = hold;
+    pol_config(p, "motion=adaptive");
+}
+static int cut_steps(const journal *j, const policy *p)
+{
+    int n = 0;
+    for (int i = 0; i < j->n; i++)
+        for (int k = 0; k < j->log[i].n; k++) n += j->log[i].a[k].kind == A_SEND && j->log[i].a[k].wf == WF_DU && j->log[i].a[k].n == p->a2len[0];
+    return n;
+}
+/* a said page in a pages= app with page_turn=melt is an unsaid page: action for
+ * action, the Nth one's flash too, turned during the melt or not */
+static void scenario_said_page(int hold, int settle)
+{
+    policy a, b; reader(&a, hold, settle); reader(&b, hold, settle);
+    int64_t na = 1000, nb = 1000;
+    journal *ja = calloc(1, sizeof *ja), *jb = calloc(1, sizeof *jb);
+    idle_until(&a, &na, 3000, ja); idle_until(&b, &nb, 3000, jb);
+    ja->n = jb->n = 0;
+    box win = { 0, 0, W, H }, page = { 20, 20, W - 20, H - 20 };
+    burst_pages = PAGES_FLASH;
+    for (int i = 0; i < 2 * PAGES_FLASH + 2; i++) {
+        burst_content = CONTENT_NONE;
+        burst(&a, &na, one(page), win, PM_AUTO, ja);
+        int how = burst_how;
+        burst_content = CONTENT_PAGE;
+        burst(&b, &nb, one(page), win, PM_AUTO, jb);
+        CHECK(how == burst_how && a.pages_n == b.pages_n, "said page %d (hold %d): commit %d/%d, counted %u/%u", i, hold, how, burst_how, a.pages_n, b.pages_n);
+        int64_t gap = i % 3 ? 3000 : 150;
+        idle_until(&a, &na, na + gap, ja); idle_until(&b, &nb, nb + gap, jb);
+    }
+    idle_until(&a, &na, na + 3000, ja); idle_until(&b, &nb, nb + 3000, jb);
+    CHECK(same_journal(ja, jb) && ja->n > 0, "said page (hold %d, settle %d): not what an unsaid page is painted as", hold, settle);
+    burst_content = CONTENT_NONE;
+    burst_pages = 0;
+    free(ja); free(jb);
+}
+
+static void scenario_said_kinds(int settle)
+{
+    policy p; reader(&p, 0, settle);
+    p.whole = 1;                        /* sway's frames: the debounce applies */
+    int64_t now = 1000;
+    journal *j = calloc(1, sizeof *j);
+    idle_until(&p, &now, 3000, j);
+    box win = { 0, 104, W, H }, page = { 20, 120, W - 20, H - 20 }, small = { 400, 300, 700, 380 };
+    burst_pages = 3;
+    /* a small said page: the fast paint all the same, counted; the third flashes */
+    for (int i = 0; i < 6; i++) {
+        j->n = 0;
+        burst_content = CONTENT_PAGE;
+        burst(&p, &now, one(small), win, PM_AUTO, j);
+        CHECK(cut_steps(j, &p) == 1 && count(j, WF_GC16, M_AREA) == (i % 3 == 2) && count(j, WF_GC16, M_PART) == (i % 3 != 2) && p.pages_n == (unsigned)((i + 1) % 3),
+              "said small page %d: %d steps, %d flashes, %d partials, counted %u", i, cut_steps(j, &p), count(j, WF_GC16, M_AREA), count(j, WF_GC16, M_PART), p.pages_n);
+        idle_until(&p, &now, now + 3000, j);
+    }
+    /* flash: the step with the flash behind it, whatever the size; the count anew */
+    p.pages_n = 1;
+    for (int i = 0; i < 2; i++) {
+        j->n = 0;
+        burst_content = CONTENT_FLASH;
+        pol_damage_said(&p, now);
+        CHECK(pol_debounce_left(&p, now) == 0, "said flash: held");
+        burst(&p, &now, one(i ? small : page), win, PM_AUTO, j);
+        CHECK(cut_steps(j, &p) == 1 && count(j, WF_GC16, M_AREA) == 1 && count(j, WF_GC16, M_PART) == 0 && p.pages_n == 0 && p.state == S_IDLE &&
+              (burst_how == C_THRESH || burst_how == C_DITHER),
+              "said flash %d: %d steps, %d flashes, counted %u, commit %d", i, cut_steps(j, &p), count(j, WF_GC16, M_AREA), p.pages_n, burst_how);
+        idle_until(&p, &now, now + 3000, j);
+    }
+    /* without pages= (and with page_turn=gc16): the plain flash, exact, a small one too */
+    for (int i = 0; i < 2; i++) {
+        burst_pages = i ? 3 : 0;
+        p.page_melt = !i;
+        p.pages_n = 2;
+        j->n = 0;
+        burst(&p, &now, one(small), win, PM_AUTO, j);
+        CHECK(count(j, WF_GC16, M_AREA) == 1 && count(j, WF_DU, M_PART) == 0 && updates(j) == 1 && burst_how == C_ALL && p.pages_n == 0,
+              "said flash, plain %d: %d flashes, %d updates, commit %d, counted %u", i, count(j, WF_GC16, M_AREA), updates(j), burst_how, p.pages_n);
+        idle_until(&p, &now, now + 3000, j);
+    }
+    /* page_turn=gc16: a said page stays one GC16 partial */
+    j->n = 0;
+    burst_content = CONTENT_PAGE;
+    burst(&p, &now, one(page), win, PM_AUTO, j);
+    CHECK(updates(j) == 1 && count(j, WF_GC16, M_PART) == 1 && burst_how == C_ALL, "said page, page_turn=gc16: %d updates", updates(j));
+    idle_until(&p, &now, now + 3000, j);
+    p.page_melt = 1;
+    /* a quality app: its own rule, flash or not */
+    j->n = 0;
+    burst_content = CONTENT_FLASH;
+    burst(&p, &now, one(small), win, PM_QUALITY, j);
+    idle_until(&p, &now, now + 3000, j);
+    CHECK(count(j, WF_GC16, M_AREA) == 0, "said flash in a quality app: a flash");
+    /* ui: small a DU, large no flash; never a run, a press or a count, pages= or not */
+    burst_content = CONTENT_UI;
+    for (int i = 0; i < 2; i++) {
+        burst_pages = i ? 0 : 3;
+        p.pages_n = 2;
+        j->n = 0;
+        pol_damage_said(&p, now);
+        CHECK(pol_debounce_left(&p, now) == 0, "said ui: held");
+        burst(&p, &now, one(small), win, PM_PRESS, j);
+        CHECK(p.state != S_RUN && count(j, WF_DU, M_PART) == 1 && cut_steps(j, &p) == 0 && count(j, WF_GC16, M_PART) == 0, "said ui small %d: %d DU (%s)",
+              i, count(j, WF_DU, M_PART), state_name(p.state));
+        idle_until(&p, &now, now + 3000, j);
+        CHECK(count(j, WF_GC16, M_PART) == 1 && count(j, WF_GC16, M_AREA) + count(j, WF_GC16, M_SCREEN) == 0 && p.pages_n == 2,
+              "said ui small %d: %d greys after, counted %u", i, count(j, WF_GC16, M_PART), p.pages_n);
+        for (int k = 0; k < 4; k++) {           /* large ones in a row, a finger moving */
+            j->n = 0;
+            burst_moving = 1;
+            burst(&p, &now, one(page), win, PM_AUTO, j);
+            burst_moving = 0;
+            CHECK(p.state != S_RUN && count(j, WF_GC16, M_PART) == 1 && count(j, WF_GC16, M_AREA) + count(j, WF_GC16, M_SCREEN) == 0 &&
+                  cut_steps(j, &p) == 0 && count(j, WF_DU, M_PART) == settle && p.pages_n == 2,
+                  "said ui large %d/%d: %s, %d DU, %d greys, counted %u", i, k, state_name(p.state), count(j, WF_DU, M_PART), count(j, WF_GC16, M_PART), p.pages_n);
+            now += 40;
+        }
+        idle_until(&p, &now, now + 3000, j);
+    }
+    burst_pages = 3;
+    /* a run in the window: ui ends it (said steps or a finger's), a flash ends it with its flash */
+    for (int i = 0; i < 4; i++) {
+        int finger = i & 1, kind = i < 2 ? CONTENT_UI : CONTENT_FLASH;
+        j->n = 0;
+        burst_content = finger ? CONTENT_NONE : CONTENT_MOTION;
+        burst_moving = finger;
+        for (int k = 0; k < 4; k++) { burst(&p, &now, one((box){ 200, 600 + 30 * k, 700, 800 + 30 * k }), win, PM_AUTO, j); now += 120; }
+        burst_moving = 0;
+        CHECK(p.state == S_RUN, "said %d: no run to end (%s)", kind, state_name(p.state));
+        p.pages_n = 2;
+        j->n = 0;
+        burst_content = kind;
+        burst(&p, &now, one(small), win, PM_AUTO, j);
+        CHECK(p.state != S_RUN && !p.run_said, "said %d over a run %d: %s", kind, finger, state_name(p.state));
+        if (kind == CONTENT_FLASH) CHECK(count(j, WF_GC16, M_AREA) >= 1 && cut_steps(j, &p) >= 1 && p.pages_n == 0, "said flash over a run: no flash");
+        /* (settle=gc16: the run's own cleanup flashes its cut steps' area, as at any run end) */
+        else CHECK((!settle || count(j, WF_GC16, M_AREA) == 0) && cut_steps(j, &p) == 0 && p.pages_n == 2,
+                   "said ui over a run: %d flashes, counted %u", count(j, WF_GC16, M_AREA), p.pages_n);
+        idle_until(&p, &now, now + 3000, j);
+    }
+    /* the Nth said page over a run: it flashes too */
+    burst_content = CONTENT_MOTION;
+    for (int k = 0; k < 4; k++) { burst(&p, &now, one(small), win, PM_AUTO, j); now += 120; }
+    p.pages_n = 2;
+    j->n = 0;
+    burst_content = CONTENT_PAGE;
+    burst(&p, &now, one(page), win, PM_AUTO, j);
+    CHECK(p.state == S_IDLE && (settle ? count(j, WF_GC16, M_AREA) == 1 : count(j, WF_GC16, M_AREA) >= 1) && cut_steps(j, &p) == 1 && p.pages_n == 0,
+          "the Nth said page over a run: %d flashes, counted %u", count(j, WF_GC16, M_AREA), p.pages_n);
+    idle_until(&p, &now, now + 3000, j);
+
+    /* page_hold: the flash waits for the greys, over the pages and ui that follow */
+    p.page_hold = 1;
+    p.pages_n = 0;
+    j->n = 0;
+    burst_content = CONTENT_FLASH;
+    burst(&p, &now, one(page), win, PM_AUTO, j);
+    CHECK(updates(j) == 1 && cut_steps(j, &p) == 1 && p.page_flash, "said flash, held: %d updates, flash %d", updates(j), p.page_flash);
+    idle_until(&p, &now, now + 300, j);
+    burst_content = CONTENT_PAGE;
+    burst(&p, &now, one(page), win, PM_AUTO, j);
+    idle_until(&p, &now, now + 300, j);
+    burst_content = CONTENT_UI;
+    burst(&p, &now, one(small), win, PM_AUTO, j);
+    CHECK(count(j, WF_GC16, M_SCREEN) == 0 && p.page_flash && p.page_wait, "said flash, held: not waiting after ui");
+    idle_until(&p, &now, now + 3000, j);
+    CHECK(count(j, WF_GC16, M_SCREEN) == 1 && !p.page_flash && !p.page_wait && p.state == S_IDLE, "said flash, held: %d flashes at rest (%s)",
+          count(j, WF_GC16, M_SCREEN), state_name(p.state));
+    /* a page's greys still waiting when ui comes: they still come */
+    j->n = 0;
+    burst_content = CONTENT_PAGE;
+    burst(&p, &now, one(page), win, PM_AUTO, j);
+    burst_content = CONTENT_UI;
+    burst(&p, &now, one(small), win, PM_AUTO, j);
+    idle_until(&p, &now, now + 3000, j);
+    int greys = 0;
+    for (int i = 0; i < j->n; i++)
+        for (int k = 0; k < j->log[i].n; k++) {
+            const action *x = &j->log[i].a[k];
+            greys += x->kind == A_SEND && x->wf == WF_GC16 && box_inside(page, x->b);
+        }
+    CHECK(greys == 1 && p.state == S_IDLE && !p.calm.n, "ui over a held page: %d greys for the page", greys);
+    burst_content = CONTENT_NONE;
+    burst_pages = 0;
+    free(j);
+}
+
 static void scenario_typing(void)
 {
     policy p; pol_init(&p, W, H);
@@ -3354,6 +3557,9 @@ int main(void)
     scenario_page_melt(0);
     scenario_page_melt(1);
     scenario_content();
+    for (int hold = 0; hold < 2; hold++) { scenario_said_page(hold, 0); scenario_said_page(hold, 1); }
+    scenario_said_kinds(0);
+    scenario_said_kinds(1);
     scenario_typing();
     scenario_sleep();
     scenario_press();

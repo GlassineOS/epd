@@ -393,6 +393,7 @@ static const char *const lines[] = {
     "apps 0 64 1404 1808\napp 0 64 1404 1808 browser\nactive browser",            /* 9 */
     "win new 100 200 900 900", "win 100 200 900 900", "moment switch",             /* 10..12 */
     "state",                                                                       /* 13 */
+    "hints=off", "hints=on",                                                       /* 14 15 */
 };
 static void do_ctl(int i) { ctl(lines[i]); }
 static void do_start(int a) { (void)a; sway_connect(); }
@@ -439,6 +440,21 @@ static void do_motion_said(int i)
     for (int y = 0; y < v.h; y++)
         for (int x = 0; x < v.w; x++) pic[v.y + y][v.x + x] = (uint8_t)(((x + 40 * i) / 80 + y / 60) % 8 * 36);
     frame(1, &v, GLASSINE_EPD_HINT_MOTION, v);
+}
+static void do_flash_said(int n) { page(n, 0); frame(1, &body, GLASSINE_EPD_HINT_FLASH, body); }
+static void do_page_then_ui(int n)     /* two said frames before a paint: the page's kind stays */
+{
+    do_page_said(n);
+    rect foot = { 0, SH - 40, SW, 40 };
+    fill(foot, 0xee);
+    glyph(40, SH - 30, 300 + n);
+    frame(1, &foot, GLASSINE_EPD_HINT_UI, body);
+}
+static void do_ui_said(int i)
+{
+    rect r = { 100, 300 + 200 * i, 500, i ? 1200 : 80 };
+    fill(r, i ? 0x55 : 0x00);
+    frame(1, &r, GLASSINE_EPD_HINT_UI, body);
 }
 static void do_small_greys(int i)
 {
@@ -497,7 +513,7 @@ static void do_cursor_pos(int i)
 }
 static void do_part(int n) { fprintf(rec, "== %s ==\n", (const char *[]){ "start", "typing", "popup", "scroll and run end",
                              "page turns", "hints", "full refresh", "idle clean-up", "pointer", "sleep and wake",
-                             "window, rotate, gamma, XRGB", "end" }[n]); }
+                             "window, rotate, gamma, XRGB", "end", "flash, ui, hints=off" }[n]); }
 static void do_quit(int a) { (void)a; raise(SIGTERM); }
 
 static void session(void)
@@ -556,6 +572,16 @@ static void session(void)
     after(4000, do_ctl, 8);
     after(100, do_doc, 53);
     after(4000, do_xrgb, 0);
+    after(5000, do_part, 12);           /* (after the rest, so their record stays as it was) */
+    after(0, do_ctl, 3);
+    after(50, do_doc, 60);
+    after(2000, do_flash_said, 61);
+    after(2000, do_ui_said, 0);
+    after(2000, do_ui_said, 1);
+    after(2000, do_page_then_ui, 62);
+    after(2000, do_ctl, 14);
+    after(100, do_flash_said, 63);
+    after(2000, do_ctl, 15);
     after(5000, do_part, 11);
     after(0, do_quit, 0);
 }

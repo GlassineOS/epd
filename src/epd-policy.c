@@ -1142,6 +1142,7 @@ typedef struct {
     int gc16_busy, busy, tail;
     int flash;                  /* area/screen >= flash_min */
     int wide;                   /* the largest rect / screen > du_max */
+    int ui;                     /* the app said its controls changed: painted as a calm surface */
 } burst_facts;
 
 /* an app forced to one paint above GC16 (still=range): its repaints keep that paint */
@@ -1169,6 +1170,7 @@ static int calm_melt(const policy *p, const burst_in *in)
 }
 static int pages_every(const burst_in *in) { return in->pages > 0 ? in->pages : PAGES_FLASH; }
 
+static int page_melts(const policy *p, const burst_in *in);
 /* which row a burst is: pure, no state changes */
 static int classify(const policy *p, const burst_in *in, const boxlist *ch, const burst_facts *f, int64_t t)
 {
@@ -1186,11 +1188,17 @@ static int classify(const policy *p, const burst_in *in, const boxlist *ch, cons
      * here should be Calm"): a tap's highlight was a press = dithered DU or the
      * cut-A2 floor (a grey smudge); never a run, a press or the still floor */
     /* what the app said (CONTENT_*): a run ends with the first frame in its window
-     * that is no step of it (a run of said steps: any such frame; any run: a page);
-     * a page elsewhere is one GC16 partial */
+     * that is no step of it (a run of said steps: any such frame; any run: a page,
+     * a flash or ui, which the app said are no motion) */
     if (p->state == S_RUN && in_run_win(p, ch) && !single(p) &&
-        (said(p, in, CONTENT_PAGE) || (p->run_said && in->content != CONTENT_MOTION && !in->calm && auto_paint(p, pm)))) return R_SAID_END;
-    if (said(p, in, CONTENT_PAGE)) return calm_melt(p, in) ? (f->flash || f->wide ? R_CALM_LARGE : R_DU) : R_SAID_PAGE;
+        (f->ui || said(p, in, CONTENT_PAGE) || said(p, in, CONTENT_FLASH) ||
+         (p->run_said && in->content != CONTENT_MOTION && !in->calm && auto_paint(p, pm)))) return R_SAID_END;
+    if (said(p, in, CONTENT_FLASH)) return R_FLASH;
+    if (said(p, in, CONTENT_PAGE)) {
+        /* a reader's page: the same fast paint as one nobody said anything about, whatever its size */
+        if (page_melts(p, in)) return !hinted(p, t) && (p->pages_n + 1) % (unsigned)in->pages == 0 ? R_FLASH : R_PAGE;
+        return calm_melt(p, in) ? (f->flash || f->wide ? R_CALM_LARGE : R_DU) : R_SAID_PAGE;
+    }
     if (!in->calm && auto_paint(p, pm) &&
         (in->always || pm == PM_FAST || p->c.drag || in->moving || said(p, in, CONTENT_MOTION) ||
          (!restacked(p, t) && !(p->melt && p->state != S_RUN && hinted(p, t)) &&       /* (a popup opened or closed over a melt still going: no motion) */
@@ -1276,6 +1284,27 @@ static int page_paint(policy *p, actions *out, box b, int flash, int64_t t)
     return p->dith ? C_DITHER : C_THRESH;
 }
 
+/* the flash of what changed. Only the window being repainted flashes; whatever
+ * changed elsewhere in the same burst (terminal cursor, panel clock) gets a
+ * non-flashing partial GC16. Returns the commit: exact, or page_paint's */
+static int flash_paint(policy *p, const burst_in *in, actions *out, boxlist *ch, box all, int64_t t)
+{
+    if (page_melts(p, in) && box_inside(all, in->pwin)) {
+        int how = page_paint(p, out, all, 1, t);
+        if (!p->page_wait) gc16_cleans(p, ch);
+        return how;
+    }
+    box inb = {0}, outb = {0};
+    for (int i = 0; i < ch->n; i++) {
+        inb = box_union(inb, box_clip(ch->b[i], in->pwin));
+        if (!box_inside(ch->b[i], in->pwin)) outb = box_union(outb, ch->b[i]);
+    }
+    send_gc16n(p, out, box_empty(inb) ? all : inb, M_AREA, G_FOREIGN, SEND_WFLASH, t);
+    if (!box_empty(inb) && !box_empty(outb)) send_gc16n(p, out, outb, M_PART, G_FOREIGN, SEND_WFLASH, t);
+    gc16_cleans(p, ch);
+    return C_ALL;
+}
+
 static int burst(policy *p, const burst_in *in, actions *out)
 {
     const double screen = (double)p->W * p->H;
@@ -1285,6 +1314,15 @@ static int burst(policy *p, const burst_in *in, actions *out)
     p->dith = in->dither ? in->dither > 0 : p->dither_runs;
     if (!awake(p)) return C_ALL;
     p->last_burst = t;
+    /* ui: the app's controls changed. As a calm surface (the shell's): no run,
+     * no press, no flash, and no page of a pages= app, so not counted */
+    int ui = said(p, in, CONTENT_UI);
+    burst_in calm_in;
+    if (ui) {
+        calm_in = *in;
+        calm_in.calm = 1; calm_in.pages = 0; calm_in.moving = 0; calm_in.pm = pm = PM_AUTO;
+        in = &calm_in;
+    }
     if (ch.n) {                                 /* the motion area (small_motion) */
         int64_t bt = t - t % MV_BUCKET_MS;
         int bi = (int)((t / MV_BUCKET_MS) % MV_N);
@@ -1317,7 +1355,7 @@ static int burst(policy *p, const burst_in *in, actions *out)
             if (in_run) p->stall_t = 0;
         }
     }
-    burst_facts f = {0};
+    burst_facts f = { .ui = ui };
     f.gc16_busy = gc16_over(p, &ch, t);
     int big = large(p, &ch);
     /* the tail after a run's end GC16 (Chromium after a fling: the
@@ -1378,8 +1416,10 @@ static int burst(policy *p, const burst_in *in, actions *out)
             }
         }
     if (f.tail && (f.gc16_busy || f.busy) && row != R_NONE && row != R_INK_RE && row != R_RUN && p->log) p->log("run tail: no run (the end GC16 is ours)\n");
+    /* a page the app said counts whatever its size (not under a popup, as any page) */
+    int said_page = said(p, in, CONTENT_PAGE) && page_melts(p, in) && !hinted(p, t);
     /* pages=: every burst that gets this far counts (a page or the flash after them) */
-    if ((row == R_PAGE || row == R_CALM_LARGE || row == R_FLASH) && p->burst_auto && f.flash && in->pages) ++p->pages_n;
+    if ((row == R_PAGE || row == R_CALM_LARGE || row == R_FLASH) && p->burst_auto && (f.flash || said_page) && in->pages) ++p->pages_n;
     if (row == R_SAID_PAGE && f.flash) ++p->pages_n;
     switch (row) {
     case R_NONE: return how;
@@ -1409,15 +1449,26 @@ static int burst(policy *p, const burst_in *in, actions *out)
         return C_ALL;
     /* the run's end picture: its pixels go in exact, and the run's cleanup, now,
      * takes them with what the run left (one refresh, the cleanup's own rules) */
-    case R_SAID_END:
+    case R_SAID_END: {
+        /* a said flash, or the Nth said page: the run's cleanup first, then the frame with its flash */
+        int flash = said(p, in, CONTENT_FLASH);
+        if (said_page && ++p->pages_n % (unsigned)in->pages == 0) flash = 1;
+        if (flash) {
+            if (p->log) p->log("run end: a frame that asks for the flash\n");
+            cleanup(p, t, out);
+            p->pages_n = 0;
+            return flash_paint(p, in, out, &ch, all, t);
+        }
         if (p->melt) list_fold(&ch, 3);
         for (int i = 0; i < ch.n; i++) {        /* (settle=melt: to black and white first, the cleanup's melt takes it from there) */
             if (p->melt) send_n(p, out, ch.b[i], WF_DU, M_PART, DU_DIRECT, t);
             list_add(&p->dirty, ch.b[i]);
         }
-        if (p->log) p->log("run end: a frame that is no step of it (%s)\n", in->content == CONTENT_PAGE ? "said: page" : "nothing said");
+        if (p->log) p->log("run end: a frame that is no step of it (%s)\n",
+                           in->content == CONTENT_PAGE ? "said: page" : in->content == CONTENT_UI ? "said: ui" : "nothing said");
         cleanup(p, t, out);
         return !p->melt ? C_ALL : p->popup_dither ? C_DITHER : C_THRESH;
+    }
     case R_RUN:
         to(p, S_RUN);
             /* its end flash is clipped to the window it happens in (the union
@@ -1473,22 +1524,9 @@ static int burst(policy *p, const burst_in *in, actions *out)
         gc16_cleans(p, &ch);
         if (p->log) p->log("page: GC16 partial (%u of %d before a flash)\n", p->pages_n % (unsigned)in->pages, in->pages);
         return how;
-    case R_FLASH: {
+    case R_FLASH:
         p->pages_n = 0;
-            /* flash only the window being repainted; whatever changed elsewhere in
-             * the same burst (terminal cursor, panel clock) gets a non-flashing
-             * partial GC16 */
-        if (page_melts(p, in) && box_inside(all, in->pwin)) { how = page_paint(p, out, all, 1, t); if (!p->page_wait) gc16_cleans(p, &ch); return how; }
-        box inb = {0}, outb = {0};
-        for (int i = 0; i < ch.n; i++) {
-            inb = box_union(inb, box_clip(ch.b[i], in->pwin));
-            if (!box_inside(ch.b[i], in->pwin)) outb = box_union(outb, ch.b[i]);
-        }
-        send_gc16n(p, out, box_empty(inb) ? all : inb, M_AREA, G_FOREIGN, SEND_WFLASH, t);
-        if (!box_empty(inb) && !box_empty(outb)) send_gc16n(p, out, outb, M_PART, G_FOREIGN, SEND_WFLASH, t);
-        gc16_cleans(p, &ch);
-        return how;
-    }
+        return flash_paint(p, in, out, &ch, all, t);
     case R_CALM_LARGE:
     case R_GC16:
         /* (a page with little on it, a menu: under flash_min) */

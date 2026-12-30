@@ -193,7 +193,10 @@
  * the cleanup then reads. eink.conf: @deadband=T
  * hints=on|off what apps say their frames are (sway: the ink protocol's
  * set_content) is followed (default on): a page at once,
- * exact, in one refresh, no debounce hold; a step of a
+ * exact, in one refresh, no debounce hold (in a pages=
+ * app painted as any page turn, page_turn=); a flash as a
+ * page with the flash; the app's controls (ui) like the
+ * shell's, never a run or a flash; a step of a
  * movement as a run, ended by the first other frame there
  * (CONTENT_* in epd-policy.h). off: such frames are
  * treated as any other. eink.conf: @hints=off
@@ -1809,19 +1812,30 @@ static void wl_damage(void *ctx, const epd_wl_rect *r, int n)
 
 /* what an app said its frames are (glassine_ink_surface_v1.set_content, through sway's
  * FRAME): the newest said frame not yet painted, kind (CONTENT_*) and where it holds.
- * A later frame nobody said anything about, changing something there, takes it back:
- * the burst is then what the newest frame is. The policy gets it with the burst
+ * Said frames that meet there before a paint: the strongest stays (flash > page >
+ * motion > ui), so a footer's ui frame doesn't undo the page's. A later frame
+ * nobody said anything about, changing something there, takes it back: the burst
+ * is then what the newest frame is. The policy gets it with the burst
  * (burst_in.content) and with the damage (no debounce hold); "hints=off" ignores them */
-static unsigned long said_n[3];
+static unsigned long said_n[5];
+static int said_rank(int kind) { return kind == CONTENT_FLASH ? 4 : kind == CONTENT_PAGE ? 3 : kind == CONTENT_MOTION ? 2 : 1; }
+static const char *said_name(int kind)
+{
+    static const char *const n[] = { "nothing", "page", "motion", "flash", "ui" };
+    return n[kind];
+}
 
 static void wl_hint(void *ctx, int kind, epd_wl_rect hr, const epd_wl_rect *r, int n)
 {
     (void)ctx;
     if (!wl_hints) return;
-    if (kind == CONTENT_PAGE || kind == CONTENT_MOTION) {
-        said.kind = kind;
-        said.b = (box){ hr.x, hr.y, hr.x + hr.w, hr.y + hr.h };
+    if (kind >= CONTENT_PAGE && kind <= CONTENT_UI) {
+        box b = { hr.x, hr.y, hr.x + hr.w, hr.y + hr.h };
         said_n[kind]++;
+        if (said.kind && said_rank(said.kind) > said_rank(kind) && !box_empty(box_clip(b, said.b)))
+            b = box_union(b, said.b);
+        else said.kind = kind;
+        said.b = b;
         return;
     }
     for (int k = 0; k < n && said.kind; k++)
@@ -5251,8 +5265,9 @@ int main(int argc, char **argv)
                         tmw.n, tmw.px, tmw.s * 1e3, tmw.max * 1e3, tmw.px ? tmw.s * 1e9 / tmw.px : 0);
                 memset(&tmw, 0, sizeof tmw);
                 if (band_t || true_n) fprintf(stderr, "glassine-epdd-desktop: deadband=%d: %lu true frames, %lu with something to clean\n", band_t, true_n, true_changed);
-                if (said_n[CONTENT_PAGE] || said_n[CONTENT_MOTION] || !wl_hints)
-                    fprintf(stderr, "glassine-epdd-desktop: hints=%s: %lu frames said page, %lu motion\n", wl_hints ? "on" : "off", said_n[CONTENT_PAGE], said_n[CONTENT_MOTION]);
+                if (said_n[CONTENT_PAGE] || said_n[CONTENT_MOTION] || said_n[CONTENT_FLASH] || said_n[CONTENT_UI] || !wl_hints)
+                    fprintf(stderr, "glassine-epdd-desktop: hints=%s: %lu frames said page, %lu motion, %lu flash, %lu ui\n", wl_hints ? "on" : "off",
+                            said_n[CONTENT_PAGE], said_n[CONTENT_MOTION], said_n[CONTENT_FLASH], said_n[CONTENT_UI]);
                 true_n = true_changed = 0;
 #ifdef EPDD_ENGINE
                 fprintf(stderr, "glassine-epdd-desktop: ingest_view=%s: %lu frames read in place (whole-buffer sync avg %.2f ms), "
@@ -5453,7 +5468,7 @@ int main(int argc, char **argv)
                 in.always = pr->always;
                 in.pages = pr->pages;
                 in.content = said_at(big);
-                if (verbose && in.content) fprintf(stderr, "content: the app said %s (%d,%d-%d,%d)\n", in.content == CONTENT_PAGE ? "page" : "motion",
+                if (verbose && in.content) fprintf(stderr, "content: the app said %s (%d,%d-%d,%d)\n", said_name(in.content),
                                                    said.b.x0, said.b.y0, said.b.x1, said.b.y1);
                 if (pr == &shellprof) {         /* the bar, a shell popup: never motion */
                     in.calm = 1;
