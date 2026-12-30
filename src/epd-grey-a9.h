@@ -5,8 +5,7 @@
  *
  * The picture is walked in bands of source rows, 8 pixels at a time along x, in 8 x 8
  * blocks. A band of 32 rows fills 32 bytes of 8 panel rows at once, so a line of the
- * panel's buffer is written in one visit. Source and panel lines are preloaded: a store
- * that misses waits for the line otherwise.
+ * panel's buffer is written in one visit. The source lines are preloaded, the panel's not.
  *
  * A block is turned by core registers: the gamma table has 256 entries, NEON on ARMv7
  * looks up 32 at a time, and moving NEON registers to core ones is slow. A block of one
@@ -28,7 +27,9 @@
 #define EPD_GREY_A9_ROWS 32     /* source rows per band, a multiple of 8 */
 #define EPD_GREY_PLD_SRC 1
 #define EPD_GREY_PLD_DST 2
-#define EPD_GREY_A9_PLD (EPD_GREY_PLD_SRC | EPD_GREY_PLD_DST)
+/* the source only: on a Cortex-A9 the fastest form at every size and picture tried, and
+ * preloading the panel lines as well was slower than that everywhere */
+#define EPD_GREY_A9_PLD EPD_GREY_PLD_SRC
 
 /* a preload never faults, so it may point outside the buffers */
 static inline void epd_grey_pld(const void *p, size_t off) { __builtin_prefetch((const void *)((uintptr_t)p + off)); }
