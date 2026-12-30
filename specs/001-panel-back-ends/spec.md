@@ -98,7 +98,8 @@ running. It tries again at a bounded rate and never leaves the panel's high volt
   - a changed page of an app that replaces its pages (`pages=`) turns black and white at
     once, without waiting for more changes, and over greys too where the controller can
     push what that leaves;
-  - its greys come once no further page has turned for `page_quiet` ms;
+  - its greys come once no further page has turned for `page_quiet` ms, or, while leafing (pages under 0.7 s apart), for
+    the last gap and 0.25 s more: one rule for every panel, only `page_quiet` differs (0 with the engine);
   - every Nth page (the app's `pages=N`) is followed, at that rest, by a full refresh of the
     whole panel, and the pages count anew from that refresh.
 

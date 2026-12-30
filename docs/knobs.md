@@ -472,9 +472,10 @@ same box right behind it. A new page's step takes the pixels of a melt still goi
 every change over `du_max`, so a nearly empty page and a menu too. Every Nth page of `pages=N` still ends in a flash
 of the box, behind the same black/white step.
 
-**Leafing.** A page less than 0.7 s after the last one is black and white alone: its greys would hold up the next page.
-They come once, when no page has come for the last gap and 0.25 s more, with the flash if one fell due meanwhile.
-`page_quiet` is for a panel with its own controller, where every page waits.
+**Leafing.** On every panel, a page less than 0.7 s after the last one is black and white alone: its greys would hold up
+the next page. They come once, when no page has come for the last gap and 0.25 s more, with the flash if one fell due
+meanwhile. `page_quiet=MS` makes the greys of a calmly turned page wait too: 0 (right behind it) with the engine, 600
+on a panel with its own controller, whose waiting flash also takes the whole panel instead of the pages' area.
 
 **An app that says `flash` itself** (below) gets no flash from the count of `pages=on`: it knows when it wants one. A
 number other than the default (`pages=N`) still counts for it too.
@@ -489,11 +490,10 @@ hold for any of `page`, `flash` and `ui`, and none of them starts a motion run o
 | `ui` | as the shell's surfaces: small a DU, large without a flash; not counted | the same |
 
 `motion` is a step of a run; the first other frame in its window ends the run. `page`, `flash` and `ui` end a finger's
-run too. On a panel with its own controller a page's greys, and a `flash`'s flash, wait until no page has come for
-`page_quiet` ms.
+run too. Where a page's greys wait ("Leafing"), a `flash`'s flash waits with them.
 
 The said area of a `flash` is what that frame damaged, in the app's window, together with what changed there: a reader's
-full refresh clears earlier pages' traces even where nothing changed. With `page_hold` and nothing changed it goes at
+full refresh clears earlier pages' traces even where nothing changed. Where a page's greys would wait and nothing changed it goes at
 once, or, when a page's greys are waiting, as one flash with them. Flashes faster than the panel wait for the one
 before. A page's flash still waiting comes even if another paint took the page's place. A frame of any other kind with
 no changed pixel paints nothing. A `mode=quality` app, `burst=du`, one with
