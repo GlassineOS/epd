@@ -14,6 +14,7 @@
  *      replaced did (2D1F:012B, turned; cyttsp5); a file's lists and "invert"
  *   5. the sample conf (argument 1, conf/epd.conf.onyx-noteair) == the defaults
  *      but for its waveform
+ *   6. panel_color: "yes" only, default no
  * epd-adapter-test [SAMPLE.conf] */
 #include "../epd-adapter.h"
 #include <sys/stat.h>
@@ -318,6 +319,23 @@ static void density(void)
     CHECK(epd_adapter_px_per_mm(load()) == EPD_AD_PX_PER_MM);          /* 0.6 px/mm: not a panel */
 }
 
+static void colour(void)
+{
+    put("panel_width=1872\n");
+    CHECK(load()->panel_color == 0);
+    put("panel_color=yes  # colour e-ink\r\n");
+    CHECK(load()->panel_color == 1);
+    put("panel_color=yes\npanel_color=no\n");
+    CHECK(load()->panel_color == 0);
+    static const char *off[] = { "", "1", "YES", "true" };
+    for (unsigned i = 0; i < sizeof off / sizeof *off; i++) {
+        char l[64];
+        snprintf(l, sizeof l, "panel_color=%s\n", off[i]);
+        put(l);
+        CHECK(load()->panel_color == 0);
+    }
+}
+
 int main(int argc, char **argv)
 {
     snprintf(dir, sizeof dir, "%s/epd-adapter-XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
@@ -329,6 +347,7 @@ int main(int argc, char **argv)
     temperature();
     lists();
     density();
+    colour();
 
     /* no file: -1 and the defaults, which are the Note Air's */
     unlink(conf);

@@ -17,6 +17,9 @@
  *   panel_width_mm  the panel's width in mm (0 = not given): the pen's default width
  *                 (epd-penstyle.h) and the shell's interface size read it; no key,
  *                 the density of the Note Air's panel (EPD_AD_PX_PER_MM)
+ *   panel_color   yes: the panel shows colour; anything else or no key: no.
+ *                 For programs that draw (KOReader's defaults); nothing in
+ *                 these daemons uses it yet
  *   rotation      the portrait surface -> the panel: ccw (default), cw or none
  *   waveform      the waveform file; the last one wins, and an empty one (or
  *                 one too long to keep) is the default. glassine-epdd-desktop
@@ -64,6 +67,7 @@ enum { EPD_ROT_NONE, EPD_ROT_CCW, EPD_ROT_CW };
 typedef struct {
     int width, height, rot, temp_scale;
     double width_mm;                    /* 0: not given */
+    int panel_color;                    /* 1: a colour panel (no daemon reads it yet) */
     char waveform[256];
     char backend[16];                   /* "": the build's */
     char temp[EPD_AD_N][256];           /* a list ends at its first empty entry */
@@ -120,6 +124,7 @@ static inline void epd_adapter_parse(epd_adapter *a, FILE *f)
         if (!strcmp(l, "panel_width")) a->width = atoi(v);
         else if (!strcmp(l, "panel_height")) a->height = atoi(v);
         else if (!strcmp(l, "panel_width_mm")) a->width_mm = atof(v) > 0 ? atof(v) : 0;
+        else if (!strcmp(l, "panel_color")) a->panel_color = !strcmp(v, "yes");
         else if (!strcmp(l, "rotation")) a->rot = !strcmp(v, "cw") ? EPD_ROT_CW : !strcmp(v, "none") ? EPD_ROT_NONE : EPD_ROT_CCW;
         else if (!strcmp(l, "waveform"))
             snprintf(a->waveform, sizeof a->waveform, "%s", *v && strlen(v) < sizeof a->waveform ? v : EPD_AD_WAVEFORM);
