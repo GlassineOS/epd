@@ -32,9 +32,8 @@ a statistics dump), without restarting it and so without ending the desktop sess
     says this about profile file names. `full` is matched as a whole word
     (`cmd_word`, `src/epd-policy.c`), so `clean=full` doesn't start a full refresh; this
     page didn't check whether any other word is.
-- **How much is read at once.** Under X a read takes at most 127 bytes; under the
-  Wayland compositor backend at most 4095 (`src/glassine-epdd-desktop.c`, the read of
-  `ctl`). Keep a line short; the source comment says writes of up to `PIPE_BUF` are
+- **How much is read at once.** A read takes at most 4095 bytes
+  (`src/glassine-epdd-desktop.c`, the read of `ctl`). Keep a line short; the source comment says writes of up to `PIPE_BUF` are
   atomic, which several writers rely on (the compositor's window hints).
 - **The same words elsewhere.** The words and settings are also read from the
   environment variable `GLASSINE_EPDD` at start, from the `@` lines of
@@ -72,7 +71,7 @@ drift from the code. For the settings that are knobs (`src/epd-knobs.h`) see
 | `flash_min=F` | smallest screen fraction sent as a flashing GC16 (default 0.35) |
 | `idle_ms=N` | milliseconds without damage before the GC16 cleanup (default 250; values below 50 are raised to 50) |
 | `gpu=off\|on\|check`, `dry=on\|off` | set an environment variable and re-exec the daemon (`dry=` is live when the userspace engine is open) |
-| `drag …`, `impostor …` | pen/tile helpers, X only; their forms are in `drag_cmd` and `impostor` |
+| `drag …`, `impostor …` | removed with the X11 path: ignored, with a message |
 | `ink begin` … `ink end` | the pen's ink areas, sent by the compositor (sway's `glassine-ink-area.c`) whenever they change: the areas, their brushes, and per owner (window, popup, layer surface) a key and, for owners with writing regions, the visible region. A pen stroke inks only if it starts in an area, and then only on its owner's part of the panel; the lines and that rule are in `src/epd-inkarea.h` |
 
 The log goes to the daemon's stderr; where that ends up depends on how the session
@@ -82,7 +81,5 @@ starts the daemon, which isn't in this repository.
 
 - None of this was run. `from source, untested` applies to every row, including the
   defaults, which are read from `src/epd-policy.c` (`du_max`, `flash_min`, `IDLE_GC_MS`).
-- The 127-byte read under X means a long line may be cut in the middle of a word. What
-  the daemon does with the rest was not checked for this page.
 - The help comment and the code can differ; the code wins. When they do, the comment
   is what to fix.

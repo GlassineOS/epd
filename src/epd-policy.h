@@ -2,9 +2,9 @@
 /* Copyright GlassineOS contributors */
 /* epd-policy — the e-ink refresh policy of glassine-epdd-desktop as a pure state machine.
  *
- * No X, no /dev/ebc, no clock: glassine-epdd-desktop feeds events (a burst of changed
+ * No display, no panel, no clock: glassine-epdd-desktop feeds events (a burst of changed
  * rectangles, pen ink, time passing, FIFO commands) with the current time and
- * executes the actions returned (grab X pixels into the panel buffer, send an
+ * executes the actions returned (grab pixels into the panel buffer, send an
  * update, set the DU frame cut, draw the sleep banner). The same code runs on the
  * host in test/epd-policy-test.c (scenario tests + trace replay).
  *
@@ -264,7 +264,7 @@ typedef struct {
     box gc16_box;               /* the GC16s sent within GC16_BUSY_MS of gc16_box_t (union) */
     int64_t gc16_box_t;
     int idle_ms;                /* no damage this long: the cleanup (IDLE_GC_MS; "idle_ms=") */
-    int run_ms;                 /* runs, pace=fixed (and /dev/ebc): at most one burst per run_ms */
+    int run_ms;                 /* runs, pace=fixed: at most one burst per run_ms */
     int pace;                   /* runs: 1 = pace=engine (default): the next burst when the engine
                                  * can start it (pol_engine), at least RUN_FLOOR_MS apart; 0 = fixed */
     int eng_wait;               /* pol_engine: ms until a burst read now could start; -1 unknown */
@@ -462,7 +462,7 @@ void pol_banner(policy *p, box b);
 void pol_wake(policy *p, box changed, int64_t now, actions *out);
 /* the engine's view before pol_step / pol_timeout: ms until a burst read now
  * could start on the panel (the caller has taken off what the read and hand-off
- * take); -1 = no engine (stock /dev/ebc: runs keep run_ms). with a
+ * take); -1 = no engine view (runs keep run_ms). with a
  * fixed run_ms, 40 % of a scroll's updates were read, converted and committed,
  * then replaced in the engine queue before they could start */
 void pol_engine(policy *p, int wait_ms);

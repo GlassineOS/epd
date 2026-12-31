@@ -1,0 +1,578 @@
+   1000 open 24 C hv 1
+   1000 set_content stride 1872
+   1000 set_matched 1
+   1000 set_matched_rule 2 3
+   1000 set_nonblock 2
+   1000 set_heal 2 2
+   1000 set_heal_len 0
+   1000 set_model 2 0
+   1000 set_snap 1
+   1000 set_matched_rule 2 3
+   1000 set_matched_rule 2 3
+   1000 set_cut 0
+   1000 submit #1 mode 0x2 full 1 0,0 1872x1404 grey a3551b37a9d3d9c3
+== start ==
+   1008 claim  #1 grey a3551b37a9d3d9c3
+   1150 ctl apps 0 64 1404 1808
+app 0 64 1404 1808 term
+active term
+   1250 frame 1, 1 rects (first 0,0 1404x1872) said 0
+   1250 to sway: NEXT 1
+   1400 submit #2 mode 0x1001 full 0 1808,0 64x1404 grey 39ac6965ff4dd15f
+   1400 to sway: DONE 1
+   2016 claim  #2 grey 39ac6965ff4dd15f
+   2016 submit-runend #3 mode 0x1408 full 2 1808,0 64x1404 grey ffded4df7392574b
+   2172 claim  #3 grey ffded4df7392574b
+== typing ==
+   5390 frame 2, 1 rects (first 100,300 18x28) said 0
+   5390 to sway: NEXT 2
+   5530 frame 3, 1 rects (first 118,300 18x28) said 0
+   5530 to sway: DONE 2
+   5530 to sway: NEXT 3
+   5540 set_cut 5
+   5540 submit #4 mode 0x264 full 0 1548,100 24x32 grey 721ed427a70119fe
+   5540 to sway: DONE 3
+   5544 claim  #4 grey 721ed427a70119fe
+   5670 frame 4, 1 rects (first 136,300 18x28) said 0
+   5670 submit #5 mode 0x264 full 0 1551,136 18x14 grey 9f290d6d8a65bda4
+   5670 to sway: DONE 4
+   5676 claim  #5 grey 9f290d6d8a65bda4
+   5810 frame 5, 1 rects (first 154,300 18x28) said 0
+   5810 submit #6 mode 0x264 full 0 1548,154 24x14 grey 75eb86dff4ce74ea
+   5810 to sway: DONE 5
+   5820 claim  #6 grey 75eb86dff4ce74ea
+   5950 frame 6, 1 rects (first 172,300 18x28) said 0
+   5950 submit #7 mode 0x264 full 0 1548,172 24x14 grey 20f3cb93fac43536
+   5950 to sway: DONE 6
+   5952 claim  #7 grey 20f3cb93fac43536
+   6090 frame 7, 1 rects (first 190,300 18x28) said 0
+   6090 submit #8 mode 0x264 full 0 1548,190 24x14 grey f5bc64a835e34b4c
+   6090 to sway: DONE 7
+   6096 claim  #8 grey f5bc64a835e34b4c
+   6230 frame 8, 1 rects (first 208,300 18x28) said 0
+   6230 submit #9 mode 0x264 full 0 1548,211 24x11 grey 363536bd63d94033
+   6230 to sway: DONE 8
+   6240 claim  #9 grey 363536bd63d94033
+   6370 frame 9, 1 rects (first 226,300 18x28) said 0
+   6370 submit #10 mode 0x264 full 0 1548,226 24x14 grey 8f5e19e015ab429f
+   6370 to sway: DONE 9
+   6372 claim  #10 grey 8f5e19e015ab429f
+   6510 frame 10, 1 rects (first 244,300 18x28) said 0
+   6510 submit #11 mode 0x264 full 0 1548,244 24x14 grey 42f58831bc006d5c
+   6510 to sway: DONE 10
+   6516 claim  #11 grey 42f58831bc006d5c
+   6650 frame 11, 1 rects (first 262,300 18x28) said 0
+   6650 submit #12 mode 0x264 full 0 1548,262 24x14 grey 065107fa5bbc2194
+   6650 to sway: DONE 11
+   6660 claim  #12 grey 065107fa5bbc2194
+   6790 frame 12, 1 rects (first 280,300 18x28) said 0
+   6790 submit #13 mode 0x264 full 0 1548,280 24x14 grey 39310aa5bf8c15cd
+   6790 to sway: DONE 12
+   6792 claim  #13 grey 39310aa5bf8c15cd
+   6930 frame 13, 1 rects (first 298,300 18x28) said 0
+   6930 submit #14 mode 0x264 full 0 1548,298 24x14 grey 5b508700220a58f2
+   6930 to sway: DONE 13
+   6936 claim  #14 grey 5b508700220a58f2
+   7070 frame 14, 1 rects (first 316,300 18x28) said 0
+   7070 submit #15 mode 0x264 full 0 1548,316 24x14 grey 1994c42993bb22f3
+   7070 to sway: DONE 14
+   7080 claim  #15 grey 1994c42993bb22f3
+   7210 frame 15, 1 rects (first 334,300 18x28) said 0
+   7210 submit #16 mode 0x264 full 0 1548,334 24x14 grey 0707f983f5186325
+   7210 to sway: DONE 15
+   7212 claim  #16 grey 0707f983f5186325
+   7350 frame 16, 1 rects (first 352,300 18x28) said 0
+   7350 submit #17 mode 0x264 full 0 1548,352 24x14 grey 2b346a1354f5ff47
+   7350 to sway: DONE 16
+   7356 claim  #17 grey 2b346a1354f5ff47
+   7490 frame 17, 1 rects (first 370,300 18x28) said 0
+   7490 submit #18 mode 0x264 full 0 1548,370 24x14 grey ae4372d43a0669db
+   7490 to sway: DONE 17
+   7500 claim  #18 grey ae4372d43a0669db
+   7740 submit-runend #19 mode 0x408 full 2 1548,100 24x284 grey a405c8d11c4ca3e5
+   7752 claim  #19 grey a405c8d11c4ca3e5
+== popup ==
+  10490 ctl popup 300 500 800 700
+  10500 frame 18, 1 rects (first 300,500 800x700) said 0
+  10510 submit #20 mode 0x264 full 0 672,300 700x800 grey 257323d1ae16b983
+  10510 to sway: DONE 18
+  10512 claim  #20 grey 257323d1ae16b983
+  10512 submit-runend #21 mode 0x1408 full 2 672,300 700x800 grey 30b99b6699e23b90
+  10632 claim  #21 grey 30b99b6699e23b90
+  11262 submit-runend #22 mode 0x408 full 2 672,300 700x800 grey 30b99b6699e23b90
+  11262 set_cut 0
+  11268 claim  #22 grey 30b99b6699e23b90
+  12000 ctl popup gone 300 500 800 700
+  12010 frame 19, 1 rects (first 300,500 800x700) said 0
+  12020 set_cut 5
+  12020 submit #23 mode 0x264 full 0 672,300 700x800 grey 86427bf0f81b8403
+  12020 to sway: DONE 19
+  12024 claim  #23 grey 86427bf0f81b8403
+  12260 submit-runend #24 mode 0x408 full 2 672,300 700x800 grey 86427bf0f81b8403
+  12264 claim  #24 grey 86427bf0f81b8403
+== scroll and run end ==
+  15010 frame 20, 1 rects (first 0,64 1404x1808) said 0
+  15010 to sway: NEXT 20
+  15160 submit #25 mode 0x264 full 0 0,81 1808x1243 grey fdb81d505b379551
+  15160 to sway: DONE 20
+  15168 claim  #25 grey fdb81d505b379551
+  15260 submit-runend #26 mode 0x408 full 2 0,81 1808x1243 grey f9980a1d87f275ce
+  15288 claim  #26 grey f9980a1d87f275ce
+  17510 keepalive 2000
+  17530 keepalive 2000
+  17550 frame 21, 1 rects (first 0,64 1404x1808) said 0
+  17560 submit #27 mode 0x264 full 0 0,81 1808x1243 grey 314063bfffa3ab4a
+  17560 to sway: DONE 21
+  17568 claim  #27 grey 314063bfffa3ab4a
+  17570 keepalive 2000
+  17590 frame 22, 1 rects (first 0,64 1404x1808) said 0
+  17590 to sway: NEXT 22
+  17610 keepalive 2000
+  17630 frame 23, 1 rects (first 0,64 1404x1808) said 0
+  17630 to sway: DONE 22
+  17630 to sway: NEXT 23
+  17650 keepalive 2000
+  17657 submit #28 mode 0x264 full 0 0,81 1808x1243 grey 38b333de710dc2af
+  17657 to sway: DONE 23
+  17670 frame 24, 1 rects (first 0,64 1404x1808) said 0
+  17670 to sway: NEXT 24
+  17688 claim  #28 grey 38b333de710dc2af
+  17690 keepalive 2000
+  17710 frame 25, 1 rects (first 0,64 1404x1808) said 0
+  17710 to sway: DONE 24
+  17710 to sway: NEXT 25
+  17730 keepalive 2000
+  17750 frame 26, 1 rects (first 0,64 1404x1808) said 0
+  17750 to sway: DONE 25
+  17750 to sway: NEXT 26
+  17770 keepalive 2000
+  17778 submit #29 mode 0x264 full 0 0,81 1808x1243 grey 4e5f00429fe3b8b6
+  17778 to sway: DONE 26
+  17790 frame 27, 1 rects (first 0,64 1404x1808) said 0
+  17790 to sway: NEXT 27
+  17808 claim  #29 grey 4e5f00429fe3b8b6
+  17810 keepalive 2000
+  17830 frame 28, 1 rects (first 0,64 1404x1808) said 0
+  17830 to sway: DONE 27
+  17830 to sway: NEXT 28
+  17850 keepalive 2000
+  17870 frame 29, 1 rects (first 0,64 1404x1808) said 0
+  17870 to sway: DONE 28
+  17870 to sway: NEXT 29
+  17890 keepalive 2000
+  17899 submit #30 mode 0x264 full 0 0,81 1808x1243 grey 5ebd30deb5514f6c
+  17899 to sway: DONE 29
+  17910 frame 30, 1 rects (first 0,64 1404x1808) said 0
+  17910 to sway: NEXT 30
+  17928 claim  #30 grey 5ebd30deb5514f6c
+  17930 keepalive 2000
+  17950 frame 31, 1 rects (first 0,64 1404x1808) said 0
+  17950 to sway: DONE 30
+  17950 to sway: NEXT 31
+  17970 keepalive 2000
+  17990 frame 32, 1 rects (first 0,64 1404x1808) said 0
+  17990 to sway: DONE 31
+  17990 to sway: NEXT 32
+  18010 keepalive 2000
+  18020 submit #31 mode 0x264 full 0 0,81 1808x1243 grey 180abf5544d20892
+  18020 to sway: DONE 32
+  18030 frame 33, 1 rects (first 0,64 1404x1808) said 0
+  18048 claim  #31 grey 180abf5544d20892
+  18050 keepalive 2000
+  18070 frame 34, 1 rects (first 0,64 1404x1808) said 0
+  18070 to sway: DONE 33
+  18090 keepalive 2000
+  18100 to sway: NEXT 34
+  18110 frame 35, 1 rects (first 0,64 1404x1808) said 0
+  18110 to sway: DONE 34
+  18123 to sway: NEXT 35
+  18130 keepalive 2000
+  18140 submit #32 mode 0x264 full 0 0,81 1808x1243 grey 5dfd2eaa94970419
+  18140 to sway: DONE 35
+  18150 frame 36, 1 rects (first 0,64 1404x1808) said 0
+  18168 claim  #32 grey 5dfd2eaa94970419
+  18170 keepalive 2000
+  18190 frame 37, 1 rects (first 0,64 1404x1808) said 0
+  18190 to sway: DONE 36
+  18210 keepalive 2000
+  18222 to sway: NEXT 37
+  18230 frame 38, 1 rects (first 0,64 1404x1808) said 0
+  18230 to sway: DONE 37
+  18245 to sway: NEXT 38
+  18250 keepalive 2000
+  18261 submit #33 mode 0x264 full 0 0,81 1808x1243 grey eaa8d3704770329a
+  18261 to sway: DONE 38
+  18270 frame 39, 1 rects (first 0,64 1404x1808) said 0
+  18288 claim  #33 grey eaa8d3704770329a
+  18290 keepalive 2000
+  18310 frame 40, 1 rects (first 0,64 1404x1808) said 0
+  18310 to sway: DONE 39
+  18330 keepalive 2000
+  18343 to sway: NEXT 40
+  18350 frame 41, 1 rects (first 0,64 1404x1808) said 0
+  18350 to sway: DONE 40
+  18366 to sway: NEXT 41
+  18370 keepalive 2000
+  18382 submit #34 mode 0x264 full 0 0,81 1808x1243 grey 4f1e30bedb3f664e
+  18382 to sway: DONE 41
+  18390 frame 42, 1 rects (first 0,64 1404x1808) said 0
+  18408 claim  #34 grey 4f1e30bedb3f664e
+  18410 keepalive 2000
+  18430 frame 43, 1 rects (first 0,64 1404x1808) said 0
+  18430 to sway: DONE 42
+  18450 keepalive 2000
+  18463 to sway: NEXT 43
+  18470 frame 44, 1 rects (first 0,64 1404x1808) said 0
+  18470 to sway: DONE 43
+  18486 to sway: NEXT 44
+  18490 keepalive 2000
+  18502 submit #35 mode 0x264 full 0 0,81 1808x1243 grey 51795c956fea32e0
+  18502 to sway: DONE 44
+  18528 claim  #35 grey 51795c956fea32e0
+  19490 submit-runend #36 mode 0x408 full 2 0,81 1808x1243 grey 3b9f6970ea7c6c6f
+  19490 set_cut 0
+  19500 claim  #36 grey 3b9f6970ea7c6c6f
+== page turns ==
+  23490 ctl apps 0 64 1404 1808
+app 0 64 1404 1808 reader
+active reader
+  23540 frame 45, 1 rects (first 0,64 1404x1808) said 0
+  23550 submit #37 mode 0x864 full 0 0,81 1808x1243 grey 126bb245b367efc1
+  23550 to sway: DONE 45
+  23556 claim  #37 grey 126bb245b367efc1
+  23556 submit-runend #38 mode 0x408 full 2 0,81 1808x1243 grey 126bb245b367efc1
+  23676 claim  #38 grey 126bb245b367efc1
+  25140 frame 46, 1 rects (first 0,64 1404x1808) said 0
+  25150 submit #39 mode 0x864 full 0 0,81 1808x1243 grey 5e5219738bbbf741
+  25150 to sway: DONE 46
+  25152 claim  #39 grey 5e5219738bbbf741
+  25152 submit-runend #40 mode 0x408 full 2 0,81 1808x1243 grey 040263d9891748ed
+  25272 claim  #40 grey 040263d9891748ed
+  26740 frame 47, 1 rects (first 0,64 1404x1808) said 0
+  26750 submit #41 mode 0x864 full 0 0,81 1808x1243 grey 9898b713b7d361ba
+  26750 to sway: DONE 47
+  26760 claim  #41 grey 9898b713b7d361ba
+  26760 submit #42 mode 0x2 full 6 0,81 1808x1243 grey df950e1918c7f40f
+  26880 claim  #42 grey df950e1918c7f40f
+  28340 frame 48, 1 rects (first 0,64 1404x1808) said 0
+  28350 submit #43 mode 0x864 full 0 0,81 1808x1243 grey b17bb0f51724667b
+  28350 to sway: DONE 48
+  28356 claim  #43 grey b17bb0f51724667b
+  28356 submit-runend #44 mode 0x408 full 2 0,81 1808x1243 grey ac6627aea3facf0c
+  28476 claim  #44 grey ac6627aea3facf0c
+  29940 frame 49, 1 rects (first 0,64 1404x1808) said 0
+  29950 submit #45 mode 0x864 full 0 0,81 1808x1243 grey e90525ffa7fbd79d
+  29950 to sway: DONE 49
+  29952 claim  #45 grey e90525ffa7fbd79d
+  29952 submit-runend #46 mode 0x408 full 2 0,81 1808x1243 grey 0560bd1ab59e88cf
+  30072 claim  #46 grey 0560bd1ab59e88cf
+  31540 frame 50, 1 rects (first 0,64 1404x1808) said 0
+  31550 submit #47 mode 0x864 full 0 0,81 1808x1243 grey 82315315753c9ecc
+  31550 to sway: DONE 50
+  31560 claim  #47 grey 82315315753c9ecc
+  31560 submit #48 mode 0x2 full 6 0,81 1808x1243 grey 82315315753c9ecc
+  31680 claim  #48 grey 82315315753c9ecc
+  33140 frame 51, 1 rects (first 0,64 1404x1808) said 0
+  33150 submit #49 mode 0x864 full 0 0,81 1808x1243 grey dd0009aa9f276924
+  33150 to sway: DONE 51
+  33156 claim  #49 grey dd0009aa9f276924
+  33156 submit-runend #50 mode 0x408 full 2 0,81 1808x1243 grey a66ad633e2d6fde5
+  33276 claim  #50 grey a66ad633e2d6fde5
+  34740 frame 52, 1 rects (first 0,64 1404x1808) said 0
+  34750 submit #51 mode 0x864 full 0 0,81 1808x1243 grey 3c9628aa181ed5ea
+  34750 to sway: DONE 52
+  34752 claim  #51 grey 3c9628aa181ed5ea
+  34752 submit-runend #52 mode 0x408 full 2 0,81 1808x1243 grey 8711eb1840d994a7
+  34872 claim  #52 grey 8711eb1840d994a7
+== hints ==
+  37740 frame 53, 1 rects (first 0,64 1404x1808) said 1
+  37750 submit #53 mode 0x2 full 2 0,81 1808x1243 grey 5a3c8a011c3701cd
+  37750 to sway: DONE 53
+  37752 claim  #53 grey 5a3c8a011c3701cd
+  39240 frame 54, 1 rects (first 0,64 1404x1808) said 1
+  39250 submit #54 mode 0x2 full 0 0,81 1808x1243 grey 9aabf7e01e4f4871
+  39250 to sway: DONE 54
+  39252 claim  #54 grey 9aabf7e01e4f4871
+  40740 ctl apps 0 64 1404 1808
+app 0 64 1404 1808 browser
+active browser
+  40790 frame 55, 1 rects (first 200,400 960x540) said 2
+  40800 set_cut 5
+  40800 submit #55 mode 0x264 full 0 932,200 540x960 grey 5a2d45739ca390a6
+  40800 to sway: DONE 55
+  40812 claim  #55 grey 5a2d45739ca390a6
+  40840 frame 56, 1 rects (first 200,400 960x540) said 2
+  40840 to sway: NEXT 56
+  40890 frame 57, 1 rects (first 200,400 960x540) said 2
+  40890 to sway: DONE 56
+  40890 to sway: NEXT 57
+  40907 submit #56 mode 0x264 full 0 932,200 540x960 grey 47e2974e4871aa62
+  40907 to sway: DONE 57
+  40932 claim  #56 grey 47e2974e4871aa62
+  40940 frame 58, 1 rects (first 200,400 960x540) said 2
+  40940 to sway: NEXT 58
+  40990 frame 59, 1 rects (first 200,400 960x540) said 2
+  40990 to sway: DONE 58
+  40990 to sway: NEXT 59
+  41027 submit #57 mode 0x264 full 0 932,200 540x960 grey 88cdcbeb69db9e2d
+  41027 to sway: DONE 59
+  41040 frame 60, 1 rects (first 200,400 960x540) said 2
+  41040 to sway: NEXT 60
+  41052 claim  #57 grey 88cdcbeb69db9e2d
+  41090 frame 61, 1 rects (first 200,400 960x540) said 2
+  41090 to sway: DONE 60
+  41090 to sway: NEXT 61
+  41140 frame 62, 1 rects (first 200,400 960x540) said 2
+  41140 to sway: DONE 61
+  41140 to sway: NEXT 62
+  41147 submit #58 mode 0x264 full 0 932,200 540x960 grey 2f15a1b2b859575b
+  41147 to sway: DONE 62
+  41172 claim  #58 grey 2f15a1b2b859575b
+  41190 frame 63, 1 rects (first 200,400 960x540) said 2
+  41190 to sway: NEXT 63
+  41240 frame 64, 1 rects (first 200,400 960x540) said 2
+  41240 to sway: DONE 63
+  41240 to sway: NEXT 64
+  41268 submit #59 mode 0x264 full 0 932,200 540x960 grey 956c3e11735207f8
+  41268 to sway: DONE 64
+  41290 frame 65, 1 rects (first 200,400 960x540) said 2
+  41290 to sway: NEXT 65
+  41292 claim  #59 grey 956c3e11735207f8
+  41340 frame 66, 1 rects (first 200,400 960x540) said 2
+  41340 to sway: DONE 65
+  41340 to sway: NEXT 66
+  41388 submit #60 mode 0x264 full 0 932,200 540x960 grey 96a7141586a02de7
+  41388 to sway: DONE 66
+  41390 frame 67, 1 rects (first 200,400 960x540) said 2
+  41412 claim  #60 grey 96a7141586a02de7
+  41440 frame 68, 1 rects (first 200,400 960x540) said 2
+  41440 to sway: DONE 67
+  41458 to sway: NEXT 68
+  41490 frame 69, 1 rects (first 200,400 960x540) said 2
+  41490 to sway: DONE 68
+  41490 to sway: NEXT 69
+  41508 submit #61 mode 0x264 full 0 932,200 540x960 grey 01eb330ede29a9b5
+  41508 to sway: DONE 69
+  41532 claim  #61 grey 01eb330ede29a9b5
+  41540 frame 70, 1 rects (first 200,400 960x540) said 2
+  41578 to sway: NEXT 70
+  41590 frame 71, 1 rects (first 200,400 960x540) said 2
+  41590 to sway: DONE 70
+  41601 to sway: NEXT 71
+  41628 submit #62 mode 0x264 full 0 932,200 540x960 grey fe138d3daeb1ff26
+  41628 to sway: DONE 71
+  41640 frame 72, 1 rects (first 200,400 960x540) said 2
+  41652 claim  #62 grey fe138d3daeb1ff26
+  41690 frame 73, 1 rects (first 200,400 960x540) said 2
+  41690 to sway: DONE 72
+  41700 to sway: NEXT 73
+  41740 frame 74, 1 rects (first 200,400 960x540) said 2
+  41740 to sway: DONE 73
+  41740 to sway: NEXT 74
+  41749 submit #63 mode 0x264 full 0 932,200 540x960 grey b64c07c2fba6ec6e
+  41749 to sway: DONE 74
+  41772 claim  #63 grey b64c07c2fba6ec6e
+  41990 submit-runend #64 mode 0x408 full 2 932,200 540x960 grey 776deb8a03c70ee3
+  42000 claim  #64 grey 776deb8a03c70ee3
+== full refresh ==
+  44740 ctl full
+  44740 park 0
+  44740 set_matched_rule 2 3
+  44740 submit #65 mode 0x2 full 1 0,0 1872x1404 grey 805c79d76c7096f7
+  44748 claim  #65 grey 805c79d76c7096f7
+== idle clean-up ==
+  49140 frame 75, 2 rects (first 100,1500 110x90) said 0
+  49140 to sway: NEXT 75
+  49290 submit #66 mode 0x1001 full 0 282,100 90x110 grey 0e4aba352807e6ce
+  49290 submit #67 mode 0x1001 full 0 182,100 40x110 grey 1472b0f87d5609df
+  49290 to sway: DONE 75
+  49296 claim  #66 grey 0e4aba352807e6ce
+  49296 claim  #67 grey 1472b0f87d5609df
+  49390 submit-runend #68 mode 0x1408 full 2 282,100 90x110 grey 0f95219f2336f2a3
+  49390 submit-runend #69 mode 0x1408 full 2 182,100 40x110 grey 2866d75ae06c9983
+  49452 claim  #68 grey 0f95219f2336f2a3
+  49452 claim  #69 grey 2866d75ae06c9983
+  49540 frame 76, 2 rects (first 230,1500 110x90) said 0
+  49550 submit #70 mode 0x1001 full 0 282,230 90x110 grey 5a23449fa7623870
+  49550 submit #71 mode 0x1001 full 0 182,230 40x110 grey c26dd6f0c8d7891e
+  49550 to sway: DONE 76
+  49560 claim  #70 grey 5a23449fa7623870
+  49560 claim  #71 grey c26dd6f0c8d7891e
+  49790 submit-runend #72 mode 0x1408 full 2 282,230 90x110 grey 60ddef1b3baf8223
+  49790 submit-runend #73 mode 0x1408 full 2 182,230 40x110 grey 0af28a446d5012c3
+  49800 claim  #72 grey 60ddef1b3baf8223
+  49800 claim  #73 grey 0af28a446d5012c3
+  49940 frame 77, 2 rects (first 360,1500 110x90) said 0
+  49950 submit #74 mode 0x1001 full 0 282,360 90x110 grey 8e42cb64debe9b76
+  49950 submit #75 mode 0x1001 full 0 182,360 40x110 grey 1a2d273c71e0b763
+  49950 to sway: DONE 77
+  49956 claim  #74 grey 8e42cb64debe9b76
+  49956 claim  #75 grey 1a2d273c71e0b763
+  50190 submit-runend #76 mode 0x1408 full 2 282,360 90x110 grey f76ed32fa0b8ac7f
+  50190 submit-runend #77 mode 0x1408 full 2 182,360 40x110 grey fb6a693d95be0e93
+  50196 claim  #76 grey f76ed32fa0b8ac7f
+  50196 claim  #77 grey fb6a693d95be0e93
+  50340 frame 78, 2 rects (first 490,1500 110x90) said 0
+  50350 submit #78 mode 0x1001 full 0 282,490 90x110 grey b421b5c87ea3686b
+  50350 submit #79 mode 0x1001 full 0 182,490 40x110 grey d60b78cecee31ad6
+  50350 to sway: DONE 78
+  50352 claim  #78 grey b421b5c87ea3686b
+  50352 claim  #79 grey d60b78cecee31ad6
+  50590 submit-runend #80 mode 0x1408 full 2 282,490 90x110 grey 70d6a17a4f4534d3
+  50590 submit-runend #81 mode 0x1408 full 2 182,490 40x110 grey c429f564337ec103
+  50592 claim  #80 grey 70d6a17a4f4534d3
+  50592 claim  #81 grey c429f564337ec103
+  50740 frame 79, 2 rects (first 620,1500 110x90) said 0
+  50750 submit #82 mode 0x1001 full 0 282,620 90x110 grey 8361bb964a8fa7b0
+  50750 submit #83 mode 0x1001 full 0 182,620 40x110 grey 67b98ce498af0978
+  50750 to sway: DONE 79
+  50760 claim  #82 grey 8361bb964a8fa7b0
+  50760 claim  #83 grey 67b98ce498af0978
+  50990 submit-runend #84 mode 0x1408 full 2 282,620 90x110 grey da26949fe4f47003
+  50990 submit-runend #85 mode 0x1408 full 2 182,620 40x110 grey 61567bbca6ac2003
+  51000 claim  #84 grey da26949fe4f47003
+  51000 claim  #85 grey 61567bbca6ac2003
+  51140 frame 80, 2 rects (first 750,1500 110x90) said 0
+  51150 submit #86 mode 0x1001 full 0 282,750 90x110 grey cee7033112b6af2f
+  51150 submit #87 mode 0x1001 full 0 182,750 40x110 grey 553f32fca4d10773
+  51150 to sway: DONE 80
+  51156 claim  #86 grey cee7033112b6af2f
+  51156 claim  #87 grey 553f32fca4d10773
+  51390 submit-runend #88 mode 0x1408 full 2 282,750 90x110 grey 61e92e846027d593
+  51390 submit-runend #89 mode 0x1408 full 2 182,750 40x110 grey 553f32fca4d10773
+  51396 claim  #88 grey 61e92e846027d593
+  51396 claim  #89 grey 553f32fca4d10773
+  53140 frame 81, 1 rects (first 100,500 260x260) said 0
+  53140 to sway: NEXT 81
+  53290 submit #90 mode 0x1001 full 0 1308,120 24x224 grey 5ce7580dede9d7e6
+  53290 submit #91 mode 0x1001 full 0 1112,100 160x260 grey 60281f27196d2183
+  53290 to sway: DONE 81
+  53292 claim  #90 grey 5ce7580dede9d7e6
+  53292 claim  #91 grey 60281f27196d2183
+  53390 submit-runend #92 mode 0x1408 full 2 1308,120 24x224 grey 5ce7580dede9d7e6
+  53390 submit-runend #93 mode 0x1408 full 2 1112,100 160x260 grey 60281f27196d2183
+  53448 claim  #92 grey 5ce7580dede9d7e6
+  53448 claim  #93 grey 60281f27196d2183
+  55140 frame 82, 1 rects (first 100,900 300x300) said 0
+  55140 to sway: NEXT 82
+  55290 submit #94 mode 0x1001 full 0 908,120 24x224 grey 5ea791f7a6d5b2fd
+  55290 submit #95 mode 0x1001 full 0 672,100 200x300 grey 4c2b313c6ab5c003
+  55290 to sway: DONE 82
+  55296 claim  #94 grey 5ea791f7a6d5b2fd
+  55296 claim  #95 grey 4c2b313c6ab5c003
+  55390 submit-runend #96 mode 0x1408 full 2 908,120 24x224 grey 5ea791f7a6d5b2fd
+  55390 submit-runend #97 mode 0x1408 full 2 672,100 200x300 grey 4c2b313c6ab5c003
+  55452 claim  #96 grey 5ea791f7a6d5b2fd
+  55452 claim  #97 grey 4c2b313c6ab5c003
+== pointer ==
+  67140 cursor image
+  67140 set_temp 24
+  67140 submit #98 mode 0x264 full 0 2,4 20x20 grey 1e1f610cc0a974ff
+  67152 claim  #98 grey 1e1f610cc0a974ff
+  67200 cursor 900,300
+  67200 keepalive 2000
+  67249 submit #99 mode 0x264 full 0 2,4 20x20 grey 51ecb967b5daaab3
+  67249 submit #100 mode 0x264 full 0 902,304 20x20 grey 0964b9725bc41a21
+  67260 claim  #100 grey 0964b9725bc41a21
+  67260 cursor 860,350
+  67260 keepalive 2000
+  67272 claim  #99 grey 51ecb967b5daaab3
+  67320 cursor 820,400
+  67320 keepalive 2000
+  67357 submit #101 mode 0x264 full 0 902,304 20x20 grey 5655f48741e6ea68
+  67357 submit #102 mode 0x264 full 0 822,404 20x20 grey 7cfecba900ad73d9
+  67368 claim  #102 grey 7cfecba900ad73d9
+  67380 claim  #101 grey 5655f48741e6ea68
+  67380 cursor 780,450
+  67380 keepalive 2000
+  67440 cursor 740,500
+  67440 keepalive 2000
+  67465 submit #103 mode 0x264 full 0 822,404 20x20 grey fbda8deda27118a4
+  67465 submit #104 mode 0x264 full 0 742,504 20x20 grey 3d26cdd85847e212
+  67476 claim  #104 grey 3d26cdd85847e212
+  67488 claim  #103 grey fbda8deda27118a4
+  67500 cursor 700,550
+  67500 keepalive 2000
+  67560 cursor 660,600
+  67560 keepalive 2000
+  67573 submit #105 mode 0x264 full 0 742,504 20x20 grey 4b4fcb34c2e939eb
+  67573 submit #106 mode 0x264 full 0 662,604 20x20 grey 38b15614c969eaab
+  67584 claim  #106 grey 38b15614c969eaab
+  67596 claim  #105 grey 4b4fcb34c2e939eb
+  67620 cursor 620,650
+  67620 keepalive 2000
+  67681 submit #107 mode 0x264 full 0 662,604 20x20 grey 1a8c51ec2c2fd762
+  67681 submit #108 mode 0x264 full 0 622,654 20x20 grey 45f9f39c983833c0
+  67692 claim  #108 grey 45f9f39c983833c0
+  67704 claim  #107 grey 1a8c51ec2c2fd762
+  67931 submit #109 mode 0x2 full 0 2,4 20x20 grey 51ecb967b5daaab3
+  67931 submit #110 mode 0x2 full 0 622,304 300x370 grey fa2f44ec572249bd
+  67932 claim  #109 grey 51ecb967b5daaab3
+  67932 claim  #110 grey fa2f44ec572249bd
+== sleep and wake ==
+  70620 ctl sleep
+  70620 submit #111 mode 0x2 full 3 0,0 1872x1404 grey c9f7e99271c59823
+  70620 park 1
+  70620 set_matched_rule 2 3
+  70632 claim  #111 grey c9f7e99271c59823
+  72620 frame 83, 2 rects (first 1010,1500 110x90) said 0
+  72620 to sway: DONE 83
+  73620 ctl state
+  73620 park 1
+  73620 set_matched_rule 2 3
+  73720 ctl wake
+  73720 submit #112 mode 0x2 full 0 0,0 372x1404 grey b5a84b8a93e9b660
+  73720 park 0
+  73720 set_matched_rule 2 3
+  73728 claim  #112 grey b5a84b8a93e9b660
+  73820 ctl state
+  73820 park 0
+  73820 set_matched_rule 2 3
+== window, rotate, gamma, XRGB ==
+  77820 ctl win new 100 200 900 900
+  77850 frame 84, 1 rects (first 0,64 1404x1808) said 0
+  77850 to sway: NEXT 84
+  78050 submit #113 mode 0x1001 full 0 0,81 1808x1243 grey 82bafd282365f2d3
+  78050 to sway: DONE 84
+  78060 claim  #113 grey 82bafd282365f2d3
+  78060 submit-runend #114 mode 0x1408 full 2 0,81 1808x1243 grey cf16f5bd9be38f86
+  78150 ctl win 100 200 900 900
+  78216 claim  #114 grey cf16f5bd9be38f86
+  80150 ctl moment switch
+  80250 frame 85, 1 rects (first 0,64 1404x1808) said 0
+  80250 to sway: NEXT 85
+  80450 submit #115 mode 0x2 full 1 0,0 1872x1404 grey 1006062453347d96
+  80450 to sway: DONE 85
+  80460 claim  #115 grey 1006062453347d96
+  83250 ctl rotate
+  83250 park 0
+  83250 set_matched_rule 2 3
+  83450 frame 86, 1 rects (first 0,64 1404x1808) said 0
+  83450 to sway: NEXT 86
+  83850 submit #116 mode 0x2 full 1 0,0 1872x1404 grey cb4908179537b5ea
+  83850 to sway: DONE 86
+  83856 claim  #116 grey cb4908179537b5ea
+  87450 ctl gamma=1.4
+  87450 park 0
+  87450 set_matched_rule 2 3
+  87450 submit #117 mode 0x2 full 1 0,0 1872x1404 grey cb4908179537b5ea
+  87456 claim  #117 grey cb4908179537b5ea
+  87550 frame 87, 1 rects (first 0,64 1404x1808) said 0
+  87550 to sway: NEXT 87
+  87700 submit #118 mode 0x264 full 0 0,81 1808x1243 grey c4f50a5c8bc85180
+  87700 to sway: DONE 87
+  88464 claim  #118 grey c4f50a5c8bc85180
+  88800 submit-runend #119 mode 0x408 full 2 0,81 1808x1243 grey 493f1774802b3592
+  88800 set_cut 0
+  88812 claim  #119 grey 493f1774802b3592
+  91550 frame 88, XRGB
+  91550 to sway: NEXT 88
+  91700 submit #120 mode 0x1001 full 0 1472,200 200x600 grey 11d8af12c694c3b3
+  91700 to sway: DONE 88
+  91704 claim  #120 grey 11d8af12c694c3b3
+  91704 submit-runend #121 mode 0x1408 full 2 1472,200 200x600 grey ce946f4534eed103
+  91860 claim  #121 grey ce946f4534eed103
+== end ==
+  96550 close
+  96550 exit 0, 121 updates
+  96550 content at the end a6735bfe331a7fcc

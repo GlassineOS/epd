@@ -18,7 +18,7 @@ track of what the panel shows.
 | `src/epd-drm.c` | streams drive frames to the panel through DRM (mainline kernel) |
 | `src/epd-gpu.c`, `src/epd-stagger.c` | the engine's passes on the GPU (EGL / GLES compute) and the staggered fast steps |
 | `src/epd-policy.c`, `src/epd-motion.c` | the refresh policy: which mode, when to clean up, motion |
-| `src/epd-ingest.c`, `src/epd-wl.c`, `src/epd-comp.c` | frame ingest: from the Wayland compositor's e-ink output backend, or as the X compositing manager |
+| `src/epd-ingest.c`, `src/epd-wl.c` | frame ingest from the Wayland compositor's e-ink output backend |
 | `src/epd-brush.c` | pen preview brushes |
 | `src/epd-penstyle.c` | the user's default pen ink: the `@pen*` globals of `eink.conf` -> a brush (a brush that tapers at the start of a stroke, charcoal's mask of full-ink specks) |
 | `src/epd-knobs.h`, `src/epd-knobs-ctl.h` | the one list of the engine's, drive's, GPU's and ingest's runtime knobs (their globals, first values, control names, `GLASSINE_*` variables) and the daemon's parser over it |
@@ -61,7 +61,7 @@ Other components depend on these names; changing one is a coordinated change.
 | `/run/glassine-epd.sock` | sway's glassine-epd output backend (`src/glassine-epd-output-proto.h`); root:video 0660 (the panel group; 0600 if there is no such group or the chown to it fails), and only root, the daemon's own user or a member of that group is accepted (SO_PEERCRED; "member" by the group database: the peer's primary group, or a group listing its user, since SO_PEERCRED carries no supplementary groups). Buffer and cursor memfds must be sealable against shrinking (`F_SEAL_SHRINK`, added by the daemon if the sender allowed sealing) and at least as large as the buffer, or the buffer is refused |
 | `/run/glassine-epdd-desktop.ctl` | control FIFO of the desktop daemon (settings, shell, tests); root:video 0660 (the panel group), so its writers must be in it. The commands are in [`docs/control-fifo.md`](docs/control-fifo.md) and, in full, in the help comment at the top of `src/glassine-epdd-desktop.c` (from "FIFO commands"); the knobs' control names are in `src/epd-knobs.h` |
 | `/run/glassine-epdd-desktop.levels`, `.classes`, `-frames.csv` | status files of the desktop daemon |
-| `/run/glassine-epdd-prof/` | the only place a control line (`main_prof_csv=`, `drive_prof_csv=`) may write to, and where `shot`, `dcmap` and `srccheck` put their PGMs: root-owned, 0750 the panel group, files 0640. A path outside it is refused |
+| `/run/glassine-epdd-prof/` | the only place a control line (`main_prof_csv=`, `drive_prof_csv=`) may write to, and where `shot` and `dcmap` put their PGMs: root-owned, 0750 the panel group, files 0640. A path outside it is refused |
 | `/etc/glassine/eink.conf` | per-application refresh profiles, and the globals; among them the default pen ink (`@pen=pen\|brush\|charcoal\|calligraphy\|default`, `@pen_width=MM`, `@pen_soft=PCT`, `@pen_density=PCT`, `@pen_nib=PCT`, `@pen_angle=DEG`; `src/epd-penstyle.h`), written by Settings' Pen page: the preview brush where neither the app nor its own profile line names one |
 | `/etc/glassine/epd.conf` | the device adapter (`panel_width_mm`, optional: the pen width's px per mm) |
 | `GLASSINE_EPD_GROUP` | the panel group named in the rows above (default `video`): the group of the socket, the control FIFO, the profile directory and `eink.conf`, and the members the socket accepts. Empty or unknown: root only (`src/epd-group.h`) |
@@ -70,7 +70,7 @@ Other components depend on these names; changing one is a coordinated change.
 ## Building and testing
 
 ```sh
-make                      # the programs (C compiler, libdrm; the desktop daemon also X11 + EGL)
+make                      # the programs (C compiler, libdrm; the desktop daemon also EGL)
 make check                # host tests; GPU tests skip without a render node
 WBF=panel.wbf make check  # also the tests that need a real panel's waveform
 ```

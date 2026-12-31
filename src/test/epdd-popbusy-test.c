@@ -148,7 +148,7 @@ static void do_burst(void)
     frame f[MAXBOX];
     int n = 0;
     for (int i = 0; i < pend.n; i++) {
-        f[n] = snap(NULL, None, pend.b[i], 0);
+        f[n] = snap(pend.b[i]);
         if (!f[n].g) continue;
         in.pwin = n ? box_union(in.pwin, pend.b[i]) : pend.b[i];
         n++;
@@ -163,7 +163,7 @@ static void do_burst(void)
     for (int i = 0; i < n; i++) commit(&f[i], 0, how);
     pthread_mutex_unlock(&buf_mu);
     dz_prep_drop();
-    run_actions(NULL, None, &out);
+    run_actions(&out);
     pend = hold;
     if (pend.n) first_dmg = vnow;
 }
@@ -172,10 +172,10 @@ static void tick(int ms)
     for (int k = 0; k < ms; k++) {
         vnow++;
         eng_tick();
-        if (dfr.n) dfr_step(NULL, None, 0);
+        if (dfr.n) dfr_step(0);
         actions o = {0};
         int st = pol_step(&pol, vnow, 0, pend.n, first_dmg, &o);
-        run_actions(NULL, None, &o);
+        run_actions(&o);
         if (st == STEP_BURST) do_burst();
         else if (st == STEP_DROP) pend.n = 0;
     }

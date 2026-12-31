@@ -4,8 +4,7 @@
  * line names, and how it opens them.
  *
  * The control FIFO and eink.conf's "@" lines reach commands that take a path
- * (main_prof_csv=, drive_prof_csv=) or write fixed names (shot, dcmap,
- * srccheck). A path from there is not trusted: it must be a plain file name
+ * (main_prof_csv=, drive_prof_csv=) or write fixed names (shot, dcmap). A path from there is not trusted: it must be a plain file name
  * directly under EPD_PROF_DIR, a root-owned directory the daemon creates in
  * /run. Nothing else is accepted (no other directory, no "..", no
  * subdirectory), and the file is opened with O_NOFOLLOW at mode 0640, so a

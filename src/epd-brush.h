@@ -124,7 +124,7 @@ typedef struct {
 } epdb_stroke;
 
 /* where dabs go. grey: the shadow (what the panel shows, 0..255, stride px);
- * xrgb: ebuf (may be NULL; same geometry); both are written together.
+ * xrgb: an XRGB mirror of it (may be NULL; same geometry); written together.
  * halo (may be NULL): dab pixels with coverage < 50 % go there instead
  * of grey/xrgb: halo byte 0 = nothing pending, else the pixel's target level
  * + 1 (levels 0..254; a white 255 is stored as 255 = level 254, close
