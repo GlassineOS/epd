@@ -33,7 +33,9 @@
 typedef struct {
     epd_ctrl c;
     int fd;
-    uint32_t handle, fb_id, crtc;
+    uint32_t handle, fb_id, crtc, conn;
+    struct drm_mode_modeinfo mode;
+    int on;                             /* the pipe is enabled: from the first submit on */
     size_t size;
     struct drm_mxc_epdc_query q;
     int wave[EPD_CW_N];
@@ -68,7 +70,7 @@ static void mxc_close(epd_ctrl *c)
 {
     epd_mxc *m = (epd_mxc *)c;
     if (m->fd < 0) return;
-    if (m->crtc) {                      /* the pipe off: the driver takes the panel's supplies down */
+    if (m->on) {                        /* the pipe off: the driver takes the panel's supplies down */
         struct drm_mode_crtc off = { .crtc_id = m->crtc };
         mxc_ioctl(m->fd, DRM_IOCTL_MODE_SETCRTC, &off);
     }
@@ -80,6 +82,7 @@ static void mxc_close(epd_ctrl *c)
     }
     close(m->fd);
     m->fd = -1;
+    m->on = 0;
     m->crtc = m->fb_id = m->handle = 0;
     c->fb = NULL;
 }
@@ -136,10 +139,21 @@ static int mxc_modeset(epd_mxc *m)
     m->c.width = (int)d.width;
     m->c.height = (int)d.height;
     memset(p, 0xff, m->size);
-    struct drm_mode_crtc set = { .crtc_id = crtcs[0], .fb_id = m->fb_id, .set_connectors_ptr = (uintptr_t)conns,
-                                 .count_connectors = 1, .mode = modes[0], .mode_valid = 1 };
-    if ((r = mxc_ioctl(m->fd, DRM_IOCTL_MODE_SETCRTC, &set))) return r;
+    m->mode = modes[0];
+    m->conn = conns[0];
     m->crtc = crtcs[0];
+    return 0;
+}
+
+/* the panel on, with the first picture in the buffer: until then it keeps what the boot loader drew, and the
+ * driver starts from that when it was handed over, else it clears the panel */
+static int mxc_on(epd_mxc *m)
+{
+    struct drm_mode_crtc set = { .crtc_id = m->crtc, .fb_id = m->fb_id, .set_connectors_ptr = (uintptr_t)&m->conn,
+                                 .count_connectors = 1, .mode = m->mode, .mode_valid = 1 };
+    int r = mxc_ioctl(m->fd, DRM_IOCTL_MODE_SETCRTC, &set);
+    if (r) return r == -EBUSY ? -EIO : r;       /* (no event would follow) */
+    m->on = 1;
     return 0;
 }
 
@@ -177,6 +191,11 @@ static int mxc_submit(epd_ctrl *c, epd_area a, int wave, int full, uint64_t cook
 {
     epd_mxc *m = (epd_mxc *)c;
     if (m->fd < 0) return -ENODEV;
+    if (!m->on) {
+        int r = mxc_on(m);
+        if (r) return r;
+        full = 0;                       /* (switching it on drew the buffer: not once more) */
+    }
     struct drm_mxc_epdc_submit s = { .cookie = cookie, .fb_id = m->fb_id, .x = (uint32_t)a.x, .y = (uint32_t)a.y,
         .width = (uint32_t)a.w, .height = (uint32_t)a.h, .waveform_mode = (uint32_t)m->wave[wave],
         .update_mode = full ? DRM_MXC_EPDC_UPDATE_FULL : DRM_MXC_EPDC_UPDATE_PARTIAL, .flags = flags };

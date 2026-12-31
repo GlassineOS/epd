@@ -4703,6 +4703,7 @@ int main(int argc, char **argv)
     pbe = panel_open();
     if (!pbe) return 1;
     pbe->ops->set_content(pbe, shadow, PW);
+    be_ctrl.hold = 1;                   /* (until sway's first frame: the start picture stays) */
     caps_write(pbe->caps.name);
     /* (two-step page turns: a fast black and white, the greys behind it) */
     pol.has_engine = 1;
@@ -4769,6 +4770,9 @@ int main(int argc, char **argv)
             pthread_mutex_unlock(&buf_mu);
         }
         if (wl && epd_wl_dispatch(wl)) {       /* sway's frames: already in wlsrc */
+#ifndef EPDD_ENGINE
+            be_ctrl.hold = 0;           /* (its first update is all of the panel) */
+#endif
             for (int i = 0; i < wl_dmg.n; i++) {
                 if (!pend.n) { first_dmg = now_ms(); first_dmg_t = tsec(); }
                 list_add(&pend, wl_dmg.b[i]);

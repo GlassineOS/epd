@@ -227,6 +227,8 @@ static void *client(void *arg)
     ctl("cut=16 motion=adaptive stagger=on pen=fast matched=1");
     fill(0, 0, W, H, 0xff);
     page(1, 0);
+    wait_ms(1500);
+    assert(!be_sim.submits);            /* (what the boot loader drew stays until sway's first frame) */
     sway_frame(0, 0, W, H);
     at_rest("the first page");
 

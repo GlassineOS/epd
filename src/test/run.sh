@@ -35,6 +35,9 @@ c -o $B/epd-commit-row-test epd-commit-row-test.c
 $B/epd-commit-row-test
 c -o $B/epd-ctrl-test epd-ctrl-test.c
 $B/epd-ctrl-test 2>"$V/ct" || { cat "$V/ct"; false; }
+# the i.MX driver's side of it, on a made-up kernel: when the panel is switched on
+c -I/usr/include/libdrm -o $B/epd-mxc-test epd-mxc-test.c
+$B/epd-mxc-test
 # the daemon built without engine, GPU and pen: with the driver's back end it links without them,
 # and end to end on the simulated controller (real time, about 40 s)
 $CC -O2 -w -DEPDD_NO_ENGINE -DEPDD_BE_MXC -I/usr/include/libdrm -o $B/glassine-epdd-desktop-ctrl ../glassine-epdd-desktop.c ../epd-wl.c \
