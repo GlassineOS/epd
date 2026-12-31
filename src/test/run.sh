@@ -9,13 +9,15 @@
 # Tests marked "real" check the engine's model against a real panel's
 # waveform (settling, DC balance, cut lengths); they run only with WBF set.
 #   run.sh            exit 0 = every test passed or was skipped
+#   run.sh ctrl       only the policy and the controller build's tests (make check-ctrl:
+#                     no engine, no waveform, no python3, no EGL)
 #   WBF=FILE run.sh   also the "real" tests, on that waveform
 set -e
 cd "$(dirname "$0")"
 REAL=${WBF:+1}
 B=${TMPDIR:-/tmp}/glassine-epd-test; mkdir -p "$B"
 V=$(mktemp -d); trap 'rm -rf "$V"' EXIT
-if [ -z "${WBF:-}" ]; then WBF=$B/test.wbf; ${PYTHON:-python3} gen-test-wbf.py "$WBF"; fi
+if [ -z "${WBF:-}" ] && [ "${1:-}" != ctrl ]; then WBF=$B/test.wbf; ${PYTHON:-python3} gen-test-wbf.py "$WBF"; fi
 CC="${CC:-cc} -DEGL_NO_X11"   # (EGL headers without X11's)
 c() { $CC -O2 -Wall -Wextra "$@"; }
 skip77() { r=$?; tail -20 "$1"; [ $r = 77 ]; }
@@ -24,6 +26,33 @@ real() { [ -n "$REAL" ] && return 0; echo "$1: skipped (needs a real waveform: W
 have_gl=0; printf '#include <EGL/egl.h>\n#include <gbm.h>\nint main(void){return 0;}\n' > "$V/t.c" &&
     $CC -o "$V/t" "$V/t.c" -lEGL -lgbm 2>/dev/null && have_gl=1
 
+# the controller build's tests (run.sh ctrl runs these and the policy's alone)
+ctrl_tests() {
+# the back end for a panel with its own controller, on the simulated one (specs/001-panel-back-ends):
+# overlap, newest content, fallback modes, failure and recovery
+# a commit's rows, vectorized and a pixel at a time (on armv7 the NEON form it chooses at run time)
+c -o $B/epd-commit-row-test epd-commit-row-test.c
+$B/epd-commit-row-test
+c -o $B/epd-ctrl-test epd-ctrl-test.c
+$B/epd-ctrl-test 2>"$V/ct" || { cat "$V/ct"; false; }
+# the daemon built without engine, GPU and pen: with the driver's back end it links without them,
+# and end to end on the simulated controller (real time, about 40 s)
+$CC -O2 -w -DEPDD_NO_ENGINE -DEPDD_BE_MXC -I/usr/include/libdrm -o $B/glassine-epdd-desktop-ctrl ../glassine-epdd-desktop.c ../epd-wl.c \
+    ../epd-policy.c ../epd-motion.c -lm -lpthread
+$CC -O2 -Wall -Wno-unused -DEPDD_NO_ENGINE -DEPDD_BE_SIM -o $B/epdd-ctrl-test epdd-ctrl-test.c ../epd-wl.c \
+    ../epd-policy.c ../epd-motion.c -lm -lpthread \
+    -Wl,--wrap=open,--wrap=fopen,--wrap=stat,--wrap=__stat_time64,--wrap=mkdir,--wrap=chown,--wrap=chmod,--wrap=unlink,--wrap=mkfifo,--wrap=opendir
+mkdir "$V/ctrl"
+timeout 120 $B/epdd-ctrl-test "$V/ctrl" 2>"$V/ec" || { tail -20 "$V/ec"; false; }
+grep -E '^(check:|epdd-ctrl)' "$V/ec"
+# the settings it starts with (debounce_ms=0, a2=any), and GLASSINE_EPDD, eink.conf and the FIFO over them
+for m in defaults env conf; do
+    mkdir "$V/ctrl-$m"
+    timeout 60 $B/epdd-ctrl-test "$V/ctrl-$m" $m 2>"$V/ec" || { tail -20 "$V/ec"; false; }
+    grep -E '^(check:|epdd-ctrl)' "$V/ec"
+done
+}
+
 # the refresh policy: scenarios, and parity with the frozen copy in ref/ over the whole API
 c -o $B/epd-policy-test ../epd-policy.c epd-policy-test.c -lm
 $B/epd-policy-test
@@ -31,12 +60,16 @@ c -o $B/epd-ghost-test epd-ghost-test.c -lm
 $B/epd-ghost-test
 c -o $B/epd-refresh-test epd-refresh-test.c
 $B/epd-refresh-test
+c -o $B/epd-said-test ../epd-policy.c epd-said-test.c -lm
+$B/epd-said-test
 c -o $B/epd-policy-parity2 ../epd-policy.c ref/wrap.c epd-policy-parity2.c -lm
 $B/epd-policy-parity2 100 5000
 PARITY2_SELFTEST=1 $B/epd-policy-parity2 1 3000 | tail -1
 PARITY2_SELFTEST=2 $B/epd-policy-parity2 1 3000 | tail -1
 c -o $B/epd-motion-test ../epd-motion.c epd-motion-test.c -lm
 $B/epd-motion-test
+
+[ "${1:-}" != ctrl ] || { ctrl_tests; exit 0; }
 
 # the pen's ink areas: whose stroke a contact is (the start decides), parity with the per-point rule
 c -o $B/epd-inkarea-test ../epd-policy.c epd-inkarea-test.c -lm
@@ -102,6 +135,8 @@ $B/epd-adapter-test ../../conf/epd.conf.onyx-noteair
 # glassine-epdd (the recovery's daemon): its content plane is its grey, in panel coordinates
 c -D_GNU_SOURCE -o $B/epdd-submit-test epdd-submit-test.c
 $B/epdd-submit-test
+
+ctrl_tests
 
 # the group of the FIFO, the profile directory, eink.conf and the socket: named once
 c -o $B/epd-group-test epd-group-test.c
@@ -288,9 +323,9 @@ $B/epd-wl-test 2>/dev/null
 
 # the desktop daemon's vectorized scan + commit vs the per-pixel reference
 sh extract-scan-commit.sh ../glassine-epdd-desktop.c > "$V/scan-commit.inc"
-c -DLIVE='"'"$V/scan-commit.inc"'"' -o $B/scan-commit-test scan-commit-test.c ../epd-policy.c -lm -lpthread
+c -I.. -DLIVE='"'"$V/scan-commit.inc"'"' -o $B/scan-commit-test scan-commit-test.c ../epd-policy.c -lm -lpthread
 $B/scan-commit-test
-c -DEPD_HOST -I/usr/include/libdrm -DLIVE='"'"$V/scan-commit.inc"'"' -o $B/epd-stream-test-scan ../epd-drm.c ../epd-engine.c ../epd-policy.c epd-stream-test.c -lm -lpthread
+c -DEPD_HOST -I.. -I/usr/include/libdrm -DLIVE='"'"$V/scan-commit.inc"'"' -o $B/epd-stream-test-scan ../epd-drm.c ../epd-engine.c ../epd-policy.c epd-stream-test.c -lm -lpthread
 GLASSINE_UPD_STEPS=12 $B/epd-stream-test-scan "$WBF" 1 host > "$V/stream-scan.log" 2>&1 && grep "epd-stream host: update: .*: \|epd-stream host: ok" "$V/stream-scan.log" || { tail -30 "$V/stream-scan.log"; false; }
 
 # the device configuration: fixed reference values (ref/unified-ref.txt). Recorded from one commit

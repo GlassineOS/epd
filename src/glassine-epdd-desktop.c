@@ -193,7 +193,11 @@
  * the cleanup then reads. eink.conf: @deadband=T
  * hints=on|off what apps say their frames are (sway: the ink protocol's
  * set_content) is followed (default on): a page at once,
- * exact, in one refresh, no debounce hold; a step of a
+ * exact, in one refresh, no debounce hold (in a pages=
+ * app painted as any page turn, page_turn=); a flash as a
+ * page with every pixel of its damaged area driven,
+ * changed or not (epd-said.h); the app's controls (ui) like the
+ * shell's, never a run or a flash; a step of a
  * movement as a run, ended by the first other frame there
  * (CONTENT_* in epd-policy.h). off: such frames are
  * treated as any other. eink.conf: @hints=off
@@ -463,6 +467,11 @@
  * the 8-layer form (default: the faster one) or the gist's
  * serial one (a little better near the rails, ~1.5x the time);
  * motion runs always layered
+ * a2=any|bw a panel with its own controller: may its fastest black and white mode go over greys
+ * too? Default any: quicker, and the clean-up behind it pushes what it leaves (where the
+ * controller can't push, A2 stays black/white -> black/white). bw: only from black or white
+ * debounce_ms=MS a repaint after a quiet time waits until no damage came for MS (0 = off).
+ * Default 150; 0 for a panel with its own controller
  * a2=on|off engine only: DU updates run as the WBF's A2 (10 frames, ~120 ms
  * at 24 C) where every changed pixel is black/white -> black/white,
  * else DU (default on)
@@ -533,24 +542,52 @@
 #include "epd-policy.h"
 #include "epd-ghost.h"
 #include "epd-refresh.h"
+#include "epd-said.h"
 #include "epd-motion.h"
+#include "epd-backend.h"
+/* Which back ends a build holds (FR-005): the engine, unless -DEPDD_NO_ENGINE;
+ * then the controller back end (-DEPDD_BE_MXC, -DEPDD_BE_SIM), and nothing of
+ * the engine, the GPU or the pen */
+#ifndef EPDD_NO_ENGINE
+#define EPDD_ENGINE 1
 #include "epd-drm.h"
+#include "epd-be-engine.h"
+#else
+#if !defined(EPDD_BE_MXC) && !defined(EPDD_BE_SIM)
+#error "a build without the engine needs a back end: -DEPDD_BE_MXC and/or -DEPDD_BE_SIM"
+#endif
+#include "epd-be-ctrl.h"
+#ifdef EPDD_BE_MXC
+#include "epd-ctrl-mxc.h"
+#endif
+#ifdef EPDD_BE_SIM
+#include "epd-ctrl-sim.h"
+#endif
+#endif
 #include "epd-adapter.h"
 #include "epd-upd.h"
+#ifdef EPDD_ENGINE
 #include "epd-stagger.h"
+#endif
 #include "epd-glyphs.h"
 #include "epd-wl.h"
+#ifdef EPDD_ENGINE
 #include "epd-ingest.h"
+#endif
 #include "epd-grey.h"
 #include "glassine-epd-output-proto.h"
 #include "epd-dither.h"
 #include "epd-dizzy.h"
+#ifdef EPDD_ENGINE
 #include "epd-brush.h"
 #include "epd-penstyle.h"
 #include "epd-inkarea.h"
+#endif
 #include "epd-profpath.h"
 #include "epd-group.h"
+#ifdef EPDD_ENGINE
 #include "epd-knobs-ctl.h"
+#endif
 #ifdef EPD_GPU
 extern int epd_gpu_stag_timer;         /* epd-gpu.c: the stagger's timer queries */
 extern double epd_gpu_stag_ms[3];
@@ -559,8 +596,14 @@ extern int epd_gpu_stag_tskip;         /* epd-gpu.c: stagger_tskip= */
 extern int epd_gpu_stag_lead;          /* epd-gpu.c: stagger_lead= */
 #endif
 
-#define PW 1872                 /* panel (landscape) */
-#define PH 1404
+#define PW_MAX 1872             /* the largest panel (landscape): the arrays' size */
+#define PH_MAX 1404
+#ifdef EPDD_ENGINE
+#define PW PW_MAX               /* the engine's one panel (FR-007: another is refused) */
+#define PH PH_MAX
+#else
+static int PW = PW_MAX, PH = PH_MAX;    /* the device's settings (FR-006) */
+#endif
 #define CTL "/run/glassine-epdd-desktop.ctl"
 
 /* one update for the panel, in its (landscape) coordinates */
@@ -571,33 +614,48 @@ struct panel_update {
 };
 
 static int verbose;
-/* the engine reads its pixels straight from `shadow` (which is what an update
- * shows, see commit) and copies them at submit */
+/* the panel, through the boundary (epd-backend.h): everything the daemon shows
+ * goes to it. It reads the pixels straight from `shadow` (which is what an
+ * update shows, see commit). NULL: not open, or closed for a reexec */
+static epd_backend *pbe;
+#ifndef EPDD_ENGINE
+static epd_be_ctrl be_ctrl;     /* (its settle= is set before it opens) */
+#endif
+#ifdef EPDD_ENGINE
+/* the engine back end's stream, for the engine's own settings, counters and
+ * diagnostics; NULL on another back end */
 static epd_stream *eng;
+static epd_be_engine be_engine = { .a2 = 1, .levels = "/run/glassine-epdd-desktop.levels" };
+#endif
+#ifdef EPDD_ENGINE
 static epd_rect mixtick_r;              /* (mixtick=: w 0 off) */
 static int64_t mixtick_at;
 static int mixtick_ms = 1000;
+#endif
 static int64_t eng_temp_ms;
 static int temp_override = -100;     /* "temp=N": waveform temperature in C; -100 = the adapter's */
 static epd_adapter adapter;             /* /etc/glassine/epd.conf (epd-adapter.h), read at start */
+#ifdef EPDD_ENGINE
 static int ingest_wait = 1;         /* ingwait=on|off: wait for the buffer's producer on the CPU first (the split) */
 static int ingest_view = 1;         /* ingest_view=on|off: read sway's tagged R8 frames in place (no copy) */
 static void wl_view_off(void);
 static void dz_prep_drop(void);
+#else
+static void dz_prep_drop(void);
+#endif
 static int wl_lazy = 1;             /* lazy=on|off: convert a frame only when it is read (epd_wl_set_damage) */
 static int band_t;                  /* deadband=T (0..16; sway's GPU) */
-static struct { int kind; box b; } said;   /* what an app said its newest frame is (wl_hint) */
-static int wl_hints = 1;            /* hints=on|off */
+static epd_said said;               /* what an app said its newest frame is (wl_hint, epd-said.h) */
 static void band_push(void);
 static void wl_lazy_set(int on);
 static int wl_ahead = 2, wl_ahead_ms = 23;  /* ahead=off|run|predict (0/1/2), ahead_ms= (sway: early DONE in runs) */
 static box last_rd;                         /* the last burst's damage (portrait): the run's area */
 static int64_t wl_done_at;
-static int eng_a2 = 1;              /* a2=on|off: DU updates as A2 where all black/white */
 /* payback for every cut A2 (user, "panel mode is orthogonal to it
  * all and should always be active for anything A2"): matched cuts with the
  * panel model's DC-aware lengths, preemption and healing; the knobs stay for
  * comparisons (matched=off payback=wait heal=0 model=dc = the paint alone) */
+#ifdef EPDD_ENGINE
 static int eng_matched = 1;          /* matched=on|off: matched cuts (epd_set_matched) */
 static int eng_matched_from = 2, eng_matched_cap = 3;  /* matched_from= / matched_cap= (epd_set_matched_rule) */
 static int eng_nonblock = 2;        /* payback=nonblock|preempt|wait (epd_set_nonblock 1|2|0) */
@@ -605,6 +663,7 @@ static int eng_heal = 2, eng_heal_from = 2; /* heal= / heal_from= (epd_set_heal)
 static int eng_heal_len;                    /* heal_len= (epd_set_heal_len) */
 static int eng_snap = 1;                    /* snap=on|off (epd_set_snap) */
 static int eng_model = 2, eng_track;    /* model=panel / optical / track (epd_set_model) */
+#endif
 static int dither_pattern = EPD_DITHER_BLUE;    /* dither_pattern=blue|bayer|dizzy (dither_table, commit_dizzy) */
 static int dizzy_still_serial;                  /* dizzy_still=serial|layered */
 static int dizzy_gpu = 0;                       /* dizzy_where=gpu|cpu (not "dizzy_gpu=": "gpu=" reexecs) */
@@ -612,29 +671,37 @@ static int dizzy_form_layered = 0;              /* dizzy_form=block|layered: the
 static int eng_keepalive_ms = 2000; /* keepalive=N: link + rails stay up N ms after input */
 static int boost_ms;                /* boost=N: CPU clocks up to N ms after input, see boost_set */
 static int boost_run;               /* boost_run=on: the boost lasts while a motion run does, see boost_tick */
-#define ENG_LEVELS "/run/glassine-epdd-desktop.levels"
+#define ENG_LEVELS be_engine.levels
 static volatile sig_atomic_t quit_sig;
+#ifdef EPDD_ENGINE
 static ps_style user_pen;           /* the user's default pen ink (glassine-settings > Pen; epd-penstyle.h) */
+#ifdef EPDD_ENGINE
 static void ink_rebuild(void);
+#endif
+#endif
 static int ink_mode = 1;            /* 0 off, 1 the ink areas (sway: the ink=on apps' visible windows) */
 static int ptr_mode = 1;            /* pointer=on|off (sway: the mouse pointer, see ptr_cb) */
 static policy pol;
 static uint8_t lut[256];            /* luma's gamma LUT (the compositor, luma R8 frames) */
 static uint8_t lut_lum[256];        /* luminance's (epd_grey_lum_lut) */
 static int grey_lum = 1;            /* grey=: sway's XRGB frames by luminance */
-static uint8_t shadow[PW * PH];     /* what the panel shows (grey), panel coords */
+static uint8_t shadow[PW_MAX * PH_MAX];     /* what the panel shows (grey), panel coords */
 /* shadow and every update sent: the main loop and the pen thread
  * both write them. Held only while pixels are copied/drawn and updates
  * submitted. */
 static pthread_mutex_t buf_mu = PTHREAD_MUTEX_INITIALIZER;
 
+#ifdef EPDD_ENGINE
 static void ingest_lut(void);
+#endif
 static void set_gamma(double g)
 {
     if (!(g > 0.2 && g < 5)) g = 1.0;
     epd_grey_luma_lut(lut, g);
     epd_grey_lum_lut(lut_lum, g);
+#ifdef EPDD_ENGINE
     ingest_lut();
+#endif
     fprintf(stderr, "glassine-epdd-desktop: gamma %.2f\n", g);
 }
 
@@ -661,7 +728,9 @@ static void run_range(int lo, int hi, int curve)
 
 static int dz_reuse;                    /* dizzy_reuse (see dz_take) */
 static uint8_t *dz_pg, *dz_pd;
+#ifdef EPDD_ENGINE
 static void ink_halo_set(int on);
+#endif
 static int dz_set_threads(int n);      /* (dizzy_threads=, after dzj below) */
 /* main_nice= / main_slice=: the main loop's weight and slice (see the list above).
  * sched_setattr keeps SCHED_OTHER; threads the main thread creates later inherit both */
@@ -712,6 +781,17 @@ static char drive_prof_csv[256];        /* drive_prof_csv=PATH|off: the last one
 static int drive_prof_csv_new;          /* ... not sent yet */
 static double mo_fence_t, mo_ing_t;     /* (drive_prof) the last ingest's fence seen / done */
 #define MP_ON __builtin_expect(main_prof, 0)
+#ifdef EPDD_ENGINE
+#define INGEST_LUT() ingest_lut()
+#else
+#define INGEST_LUT() ((void)0)
+#endif
+/* a clean-up may go calmly (the engine's settle=melt; a controller's four greys) */
+#ifdef EPDD_ENGINE
+#define SETTLE_MELTS __atomic_load_n(&epd_settle_melt, __ATOMIC_RELAXED)
+#else
+#define SETTLE_MELTS 1
+#endif
 #define MADD(f, v) do { if (MP_ON) mcur[f] += (float)(v); } while (0)
 static pthread_t main_thread;           /* (set in main: eng_update counts only its submits) */
 
@@ -784,8 +864,12 @@ static void main_prof_csv_set(const char *v)
 /* drive_prof's settings into the stream (once it is open) */
 static void drive_prof_apply(void)
 {
+#ifdef EPDD_ENGINE
     if (!eng || (drive_prof < 0 && !drive_prof_csv_new)) return;
+#endif
+#ifdef EPDD_ENGINE
     epd_stream_prof(eng, drive_prof, prof_every, drive_prof_csv_new ? drive_prof_csv : NULL);
+#endif
     drive_prof_csv_new = 0;
 }
 
@@ -874,14 +958,60 @@ static void removed_knobs(const char *cmd)
                 fprintf(stderr, "glassine-epdd-desktop: %.*s: removed (its code path is gone), ignored\n", (int)strcspn(v, " \t\n"), v);
 }
 
+#ifndef EPDD_ENGINE
+/* the settings this panel has (FR-003, scenario 4): the rules' and the daemon's
+ * own. Another key=value is answered with that reason, once a line, and blanked,
+ * so it changes nothing. motion=adaptive needs fast drives that can be cut */
+static void panel_settings(char *cmd)
+{
+    static const char *const has[] = { "clean_motion", "busy", "dither", "burst", "clean", "du_max", "flash_min", "debounce_ms",
+        "debounce_drag", "debounce_gap", "debounce_cap", "debounce_tap_ms", "debounce_tap_px", "debounce_osk", "osk_up",
+        "idle_ms", "run_ms", "run_wait", "run_wait_max", "ptr_rest_ms", "wheel_hold_ms", "stall_ms", "run_fold", "motion",
+        "pace", "run_end", "run_tail", "quiet_ms", "quiet_after", "popupdu", "page_turn", "page_quiet", "gamma", "deadband", "grey",
+        "hints", "lazy", "ahead", "ahead_ms", "boost", "boost_run", "pointer", "commit_skip", "update_acct", "update_job",
+        "update_cpus", "update_rt", "dither_pattern", "dizzy_reuse", "dizzy_threads", "dizzy_still", "prof_every",
+        "main_prof", "main_prof_csv", "main_nice", "main_slice", "refresh", "refresh_gap", "ghost_limit", "settle", "balance", "a2" };
+    for (char *t = cmd; *t;) {
+        while (*t == ' ' || *t == '\t' || *t == '\n') t++;
+        size_t n = strcspn(t, " \t\n");
+        const char *eq = memchr(t, '=', n);
+        if (eq) {
+            size_t k = (size_t)(eq - t);
+            int ok = 0;
+            for (size_t i = 0; i < sizeof has / sizeof *has && !ok; i++) ok = strlen(has[i]) == k && !strncmp(t, has[i], k);
+            if (ok && k == 6 && !strncmp(t, "motion", 6) && !strncmp(eq + 1, "adaptive", 8)) ok = 0;
+            if (!ok) {
+                fprintf(stderr, "glassine-epdd-desktop: %.*s: not a setting of this panel (%s), ignored\n", (int)n, t,
+                        pbe ? pbe->caps.name : adapter.backend);
+                memset(t, ' ', n);
+            }
+        }
+        t += n;
+    }
+}
+#endif
+
 static int64_t now_ms(void);
 static void apply_cmd(const char *cmd)
 {
     const char *v;
+#ifndef EPDD_ENGINE
+    static char own[4096];
+    snprintf(own, sizeof own, "%s", cmd);
+    panel_settings(own);
+    cmd = own;
+    if (strstr(cmd, "settle=melt")) be_ctrl.settle = CTRL_SETTLE_GREY4;
+    if (strstr(cmd, "settle=gc16")) be_ctrl.settle = CTRL_SETTLE_CLEAN;
+    if (strstr(cmd, "a2=any")) be_ctrl.a2_any = 1;
+    if (strstr(cmd, "a2=bw")) be_ctrl.a2_any = 0;
+    if ((v = strstr(cmd, "balance="))) be_ctrl.balance = atoi(v + 8) > 0 ? atoi(v + 8) : -1;
+#endif
     removed_knobs(cmd);
     /* the engine's, the drive's, the GPU's and the ingest's knobs: the list
      * (epd-knobs.h) and its parser (epd-knobs-ctl.h); the rest are the daemon's */
+#ifdef EPDD_ENGINE
     epd_knobs_ctl(cmd, NULL, eng);
+#endif
     if ((v = strstr(cmd, "main_nice=")) || strstr(cmd, "main_slice=")) {
         if (v) { int n = atoi(v + 10); if (n >= -20 && n <= 19) main_nice = n; }
         if ((v = strstr(cmd, "main_slice="))) { int u = atoi(v + 11); if (u == 0 || (u >= 100 && u <= 100000)) main_slice_us = u; }
@@ -892,8 +1022,9 @@ static void apply_cmd(const char *cmd)
     if ((v = strstr(cmd, "gamma="))) set_gamma(atof(v + 6));
     if ((v = strstr(cmd, "deadband="))) { band_t = atoi(v + 9); band_t = band_t < 0 ? 0 : band_t > GLASSINE_EPD_BAND_MAX ? GLASSINE_EPD_BAND_MAX : band_t; }
     band_push();                    /* (T, or idle_ms: the quiet gap follows it) */
-    if (strstr(cmd, "grey=luminance")) { grey_lum = 1; ingest_lut(); }
-    if (strstr(cmd, "grey=luma")) { grey_lum = 0; ingest_lut(); }
+    if (strstr(cmd, "grey=luminance")) { grey_lum = 1; INGEST_LUT(); }
+    if (strstr(cmd, "grey=luma")) { grey_lum = 0; INGEST_LUT(); }
+#ifdef EPDD_ENGINE
     if (ps_apply(&user_pen, cmd)) ink_rebuild();    /* pen=, pen_width=...: the default ink (epd-penstyle.h) */
     if (strstr(cmd, "ink=off")) ink_mode = 0;
     if (strstr(cmd, "ink=apps")) ink_mode = 1;
@@ -903,22 +1034,25 @@ static void apply_cmd(const char *cmd)
     if (strstr(cmd, "ingest_view=off")) { ingest_view = 0; wl_view_off(); }
     if (strstr(cmd, "ingwait=on")) ingest_wait = 1;
     if (strstr(cmd, "ingwait=off")) ingest_wait = 0;
-    if (strstr(cmd, "hints=on")) wl_hints = 1;
-    if (strstr(cmd, "hints=off")) { wl_hints = 0; said.kind = 0; }
+#endif
+    epd_said_cmd(&said, cmd);
     if (strstr(cmd, "lazy=on")) wl_lazy_set(1);
     if (strstr(cmd, "lazy=off")) wl_lazy_set(0);
     if (strstr(cmd, "ahead=run")) wl_ahead = 1;
     if (strstr(cmd, "ahead=predict")) wl_ahead = 2;
     if (strstr(cmd, "ahead=off")) wl_ahead = 0;
     if ((v = strstr(cmd, "ahead_ms="))) { wl_ahead_ms = atoi(v + 9); if (wl_ahead_ms < 0) wl_ahead_ms = 0; }
-    if (strstr(cmd, "a2=on")) eng_a2 = 1;
-    if (strstr(cmd, "a2=off")) eng_a2 = 0;
+#ifdef EPDD_ENGINE
+    if (strstr(cmd, "a2=on")) be_engine.a2 = 1;
+    if (strstr(cmd, "a2=off")) be_engine.a2 = 0;
+#endif
     if ((v = strstr(cmd, "keepalive="))) eng_keepalive_ms = atoi(v + 10);
     if ((v = strstr(cmd, "boost="))) boost_ms = atoi(v + 6);
     if (strstr(cmd, "boost_run=on")) boost_run = 1;
     if (strstr(cmd, "boost_run=off")) boost_run = 0;
     if (strstr(cmd, "pointer=on")) ptr_mode = 1;
     if (strstr(cmd, "pointer=off")) ptr_mode = 0;
+#ifdef EPDD_ENGINE
     if ((v = strstr(cmd, "matched_from="))) eng_matched_from = atoi(v + 13);
     if ((v = strstr(cmd, "matched_cap="))) eng_matched_cap = atoi(v + 12);
     if (eng) epd_stream_set_matched_rule(eng, eng_matched_from, eng_matched_cap);
@@ -949,6 +1083,7 @@ static void apply_cmd(const char *cmd)
     if (strstr(cmd, "model=optical")) eng_model = 1;
     if (strstr(cmd, "model=track")) { eng_model = 0; eng_track = 1; }
     if (strstr(cmd, "model=") && eng) epd_stream_set_model(eng, eng_model, eng_track);
+#endif
     /* the update job */
     if ((v = strstr(cmd, "commit_skip="))) __atomic_store_n(&commit_skip, v[12] != '0', __ATOMIC_RELAXED);
     if ((v = strstr(cmd, "update_acct="))) __atomic_store_n(&upd_acct, v[12] == '1', __ATOMIC_RELAXED);     /* (step 3) */
@@ -964,6 +1099,7 @@ static void apply_cmd(const char *cmd)
         dz_reuse = !strncmp(v + 12, "on", 2);
         fprintf(stderr, "glassine-epdd-desktop: dizzy_reuse=%s\n", dz_reuse ? "on" : "off");
     }
+#ifdef EPDD_ENGINE
     if ((v = strstr(cmd, "dizzy_where="))) {
         dizzy_gpu = !strncmp(v + 12, "gpu", 3);
         fprintf(stderr, "glassine-epdd-desktop: dizzy_where=%s\n", dizzy_gpu ? "gpu" : "cpu");
@@ -972,6 +1108,7 @@ static void apply_cmd(const char *cmd)
         dizzy_form_layered = !strncmp(v + 11, "layered", 7);
         fprintf(stderr, "glassine-epdd-desktop: dizzy_form=%s\n", dizzy_form_layered ? "layered" : "block");
     }
+#endif
     if ((v = strstr(cmd, "dizzy_threads="))) {
         fprintf(stderr, "glassine-epdd-desktop: dizzy_threads=%d\n", dz_set_threads(atoi(v + 14)));
     }
@@ -979,6 +1116,7 @@ static void apply_cmd(const char *cmd)
         dizzy_still_serial = !strncmp(v + 12, "serial", 6);
         fprintf(stderr, "glassine-epdd-desktop: dizzy_still=%s\n", dizzy_still_serial ? "serial" : "layered");
     }
+#ifdef EPDD_ENGINE
     if ((v = strstr(cmd, "mixtick="))) {
         epd_rect r;
         int ms = 1000, n = sscanf(v + 8, "%d,%d,%d,%d,%d", &r.x, &r.y, &r.w, &r.h, &ms);
@@ -997,11 +1135,13 @@ static void apply_cmd(const char *cmd)
                 epd_stream_stag_cellw ? "x" : "", epd_stream_stag_cellh);
     /* the hand-off inbox (a device A/B: lock = the old path) */
     if (strstr(cmd, "handoff=")) fprintf(stderr, "glassine-epdd-desktop: handoff=%s\n", epd_stream_inbox ? "inbox" : "lock");
+#endif
     /* the timing records (default off): drive_prof / main_prof */
     if ((v = strstr(cmd, "prof_every="))) { int n = atoi(v + 11); if (n >= 1 && n <= 3600) prof_every = n; }
     if (strstr(cmd, "main_prof=on")) main_prof_set(1);
     if (strstr(cmd, "main_prof=off")) main_prof_set(0);
     if ((v = strstr(cmd, "main_prof_csv="))) main_prof_csv_set(v + 14);
+#ifdef EPDD_ENGINE
     if (strstr(cmd, "drive_prof=on")) drive_prof = 1;
     if (strstr(cmd, "drive_prof=off")) drive_prof = 0;
     if ((v = strstr(cmd, "drive_prof_csv="))) {
@@ -1020,6 +1160,7 @@ static void apply_cmd(const char *cmd)
     if (strstr(cmd, "nwork=") || strstr(cmd, "rt_umin=") || strstr(cmd, "qos="))
         fprintf(stderr, "glassine-epdd-desktop: nwork=%d rt_umin=%d qos=%d (-1 global, -2 off, N us on the stream CPUs; "
                 "qos: from the next link-up)\n", epd_stream_nwork, epd_stream_rt_umin, epd_stream_qos);
+#endif
     if (strchr(cmd, '='))
         fprintf(stderr, "glassine-epdd-desktop: burst=%s du_max=%.3f flash_min=%.3f clean=%s ink=%s cut=%s%d dither=%s idle_ms=%d run_wait=%.2g/%d pace=%s motion=%s run_ms=%d run_fold=%d run_end=%s quiet_ms=%d quiet_after=%d\n",
                 pol.burst_auto ? "auto" : "du", pol.du_max, pol.flash_min, pol.clean_full ? "full" : "partial",
@@ -1039,8 +1180,8 @@ static int64_t now_ms(void)
 /* portrait rect -> panel rect. Portrait pixel (px,py) lands at panel
  * (x = PW-1-py, y = px) — the mapping glassine-epd-show uses for "ccw". */
 #define TILE 32
-#define TW ((PH + TILE - 1) / TILE)
-#define TH ((PW + TILE - 1) / TILE)
+#define TW ((PH_MAX + TILE - 1) / TILE)
+#define TH ((PW_MAX + TILE - 1) / TILE)
 static box tilebox[TW * TH];
 
 /* where an update's time goes before the engine (the "stats" command): the
@@ -1067,7 +1208,7 @@ static int eng_wait_box(box b);
  * still-anim hold never fired, each run ended ~0.3-1.2 s after its first DU) */
 static int eng_wait(const boxlist *pd)
 {
-    if (!eng || !pol.pace || pol.state != S_RUN) return -1;
+    if (!pbe || !pol.pace || pol.state != S_RUN) return -1;
     if (!pd->n) return eng_wait_box(last_rd);
     box b = pd->b[0];
     for (int i = 1; i < pd->n; i++) b = box_union(b, pd->b[i]);
@@ -1075,10 +1216,10 @@ static int eng_wait(const boxlist *pd)
 }
 static int eng_wait_box(box b)
 {
-    if (!eng || box_empty(b)) return -1;
+    if (!pbe || box_empty(b)) return -1;
     /* screen (portrait) -> panel rect, as send does */
-    epd_rect r = { PW - b.y1, b.x0, b.y1 - b.y0, b.x1 - b.x0 };
-    int w = epd_stream_free_ms(eng, r) - (int)(lead_ms + 12);
+    epd_area r = { PW - b.y1, b.x0, b.y1 - b.y0, b.x1 - b.x0 };
+    int w = pbe->ops->free_ms(pbe, r) - (int)(lead_ms + 12);
     return w > 0 ? w : 0;
 }
 
@@ -1101,57 +1242,57 @@ static int ahead_due(const boxlist *pd)
 }
 
 /* the dma-buf ingest (below); its GL context is the main thread's */
+#ifdef EPDD_ENGINE
 static epd_ingest *ing;
+#endif
 static pthread_t main_th;
+#ifdef EPDD_ENGINE
 static int ing_main(void) { return pthread_equal(pthread_self(), main_th); }
+#endif
 
-static void eng_update(const struct panel_update *u)
+static void be_update(const struct panel_update *u)
 {
     double t0 = tsec();
     if (now_ms() - eng_temp_ms > 60000) {           /* waveforms change per ~3 C */
         eng_temp_ms = now_ms();
-        epd_stream_set_temp(eng, temp_override > -100 ? temp_override : epd_adapter_celsius(&adapter, NULL));
+        pbe->ops->set_temp(pbe, temp_override > -100 ? temp_override : epd_adapter_celsius(&adapter, NULL));
     }
-    const int melt = u->waveform_mode != WF_DU4 && u->waveform_mode != WF_DU && (send_gcf & SEND_MELT) && __atomic_load_n(&epd_settle_melt, __ATOMIC_RELAXED);
-    int rail_n = melt ? __atomic_load_n(&epd_melt_rail, __ATOMIC_RELAXED) : 0;      /* melt_rail: N frames into the own rail for black/white targets (0: the GC16's cells) */
-    if (rail_n < 0) rail_n = 0;
-    if (rail_n > 8) rail_n = 8;
-    int mode = u->waveform_mode == WF_DU4 ? EPD_DU4 : u->waveform_mode != WF_DU ?
-               (melt ? EPD_MODE_A2LEN(EPD_MELT, rail_n) | (send_gcf & SEND_CALM ? EPD_MODE_DIRECT : 0) : EPD_GC16) :
-               send_a2len == DU_DIRECT ? EPD_DU | EPD_MODE_DIRECT :
-               eng_a2 || send_a2len ? EPD_MODE_A2LEN(EPD_A2_OR_DU, send_a2len) : EPD_DU;
-    /* update_mode 2 (engine only): a flash of just the pixels that need one (epd_submit full 2) */
-    epd_rect r = { u->x, u->y, u->width, u->height };
-    int full = u->update_mode == 2 ? 2 : u->update_mode == 1;
-    if (rail_n && full == 0) full = 2;      /* (melt_rail: the stale pixels' rail frames, not only the changed ones') */
-    if (full == 1 && send_sleep) full = 3;
-    if ((send_gcf & SEND_WFLASH) && (full == 0 || full == 2)) full += EPD_FULL_WIN;   /* (dc_pay_flash) */
-    if (send_ink) epd_stream_submit_ink(eng, r, mode, full);
-    else if (send_gcf & SEND_MELT) epd_stream_submit_runend(eng, r, mode, full);     /* (a run's end, melt or GC16: run_end_preempt) */
-    else epd_stream_submit(eng, r, mode, full);
+    epd_be_update n = {
+        .a = { u->x, u->y, u->width, u->height },
+        .wave = u->waveform_mode == WF_DU4 ? EPD_WAVE_GREY4 : u->waveform_mode != WF_DU ? EPD_WAVE_CLEAN : EPD_WAVE_FAST,
+        .cut = send_a2len,
+        .full = u->update_mode == 2 ? EPD_FULL_CHANGED : u->update_mode == 1 ? EPD_FULL_ALL : EPD_FULL_NONE,
+        .flags = (send_gcf & SEND_MELT ? EPD_UPD_SETTLE : 0) | (send_gcf & SEND_CALM ? EPD_UPD_CALM : 0) |
+                 (send_gcf & SEND_WFLASH ? EPD_UPD_WFLASH : 0) | (send_ink ? EPD_UPD_INK : 0) | (send_sleep ? EPD_UPD_SLEEP : 0),
+    };
+    pbe->ops->update(pbe, &n);
     tm.submit += tsec() - t0;
     tm.sub++;
-    if (MP_ON && pthread_equal(pthread_self(), main_thread)) {     /* (the pen thread's submits: not the burst's) */
+#ifdef EPDD_ENGINE
+    if (eng && MP_ON && pthread_equal(pthread_self(), main_thread)) {     /* (the pen thread's submits: not the burst's) */
         double lk, tg;
         epd_stream_last_submit(eng, &lk, &tg);
         mcur[MF_APPEND] += (float)lk; mcur[MF_SUBS] += 1;
     }
+#endif
 }
 
 static void panel_submit(const struct panel_update *u, const char *what)
 {
-    if (!eng) return;                   /* (closed for a reexec that then failed) */
-    eng_update(u);
+    if (!pbe) return;                 /* (closed for a reexec that then failed) */
+    be_update(u);
     /* a2 = the cut (0: uncut); busy = how long the area is taken from now
      * on (the engine's epd_stream_free_ms, payback runs excluded) */
     /* hand-off = lock (the wait for the inbox or the stream thread) +
      * engine (epd_submit, on the drive thread): */
     if (verbose) {
-        double lk, tg;
-        epd_stream_last_submit(eng, &lk, &tg);
+        double lk = 0, tg = 0;
+#ifdef EPDD_ENGINE
+        if (eng) epd_stream_last_submit(eng, &lk, &tg);
+#endif
         fprintf(stderr, "update %s %s panel x=%d y=%d w=%d h=%d t=%lld a2 %d busy %d ms, hand-off lock %.1f engine %.1f ms\n", u->waveform_mode == WF_DU ? "DU  " : "GC16",
                 what, u->x, u->y, u->width, u->height, (long long)(now_ms() % 1000000), send_a2len,
-                epd_stream_free_ms(eng, (epd_rect){ u->x, u->y, u->width, u->height }), lk, tg);
+                pbe->ops->free_ms(pbe, (epd_area){ u->x, u->y, u->width, u->height }), lk, tg);
     }
 }
 
@@ -1167,12 +1308,14 @@ static void send(box b, int wf, int mode, int n)
     send_a2len = send_gcf = 0;
 }
 /* the pen thread's ink: a DU marked as a pen piece */
+#ifdef EPDD_ENGINE
 static void ink_send(box b)
 {
     send_ink = 1;
     send(b, WF_DU, M_PART, 0);
     send_ink = 0;
 }
+#endif
 static void send_u(box b, int wf, int mode)
 {
     struct panel_update u = {0};
@@ -1182,8 +1325,8 @@ static void send_u(box b, int wf, int mode)
         u.x = PW - b.y1; u.y = b.x0; u.width = b.y1 - b.y0; u.height = b.x1 - b.x0;
     }
     u.waveform_mode = wf;
-    u.update_mode = mode == M_SCREEN ? 1 : mode == M_AREA ? 2 : 0;
-    panel_submit(&u, mode == M_SCREEN ? "FULL " : mode == M_AREA ? "flash" : "part ");
+    u.update_mode = mode == M_SCREEN || mode == M_ALL ? 1 : mode == M_AREA ? 2 : 0;
+    panel_submit(&u, mode == M_SCREEN ? "FULL " : mode == M_AREA ? "flash" : mode == M_ALL ? "all  " : "part ");
 }
 
 /* Input boost: a touch, pen or key raises every cpufreq policy's minimum to its
@@ -1200,7 +1343,7 @@ static unsigned long boosts;
 
 static void boost_set(int on)
 {
-    if (!eng) return;
+    if (!pbe) return;
     for (int i = 0; i < 8; i++) {
         char p[96], v[32] = "";
         snprintf(p, sizeof p, "/sys/devices/system/cpu/cpufreq/policy%d/cpuinfo_%s_freq", i, on ? "max" : "min");
@@ -1252,14 +1395,14 @@ static void on_input(void)
 {
     pol_input(&pol, now_ms());
     boost();
-    if (eng && eng_keepalive_ms > 0) epd_stream_keepalive(eng, eng_keepalive_ms);
+    if (pbe && eng_keepalive_ms > 0) pbe->ops->keepalive(pbe, eng_keepalive_ms);
 }
 
 /* the engine's DU frame cut (the policy only asks with no DU in flight) */
 static void set_cut(int n)
 {
-    if (!eng) { pol.cut_cur = -1; return; }     /* not set: ask again next time */
-    epd_stream_set_cut(eng, n);
+    if (!pbe) { pol.cut_cur = -1; return; }   /* not set: ask again next time */
+    pbe->ops->set_cut(pbe, n);
     if (verbose) fprintf(stderr, "cut %d\n", n);
 }
 
@@ -1317,13 +1460,15 @@ static uint8_t *fbuf_get(size_t n)
  * wl_st (snap_wl); anything that writes the frame calls wl_own first */
 static uint8_t *wlsrc;
 static const uint8_t *wl_base;
-static int wl_st = PW, wl_vh = -1;
+static int wl_st = PW_MAX, wl_vh = -1;    /* (main: wl_st = PW) */
 static struct { unsigned long n, own; double sync, own_s; } tmv;   /* (stats: frames read in place, copies back) */
 
 static void fbuf_put(uint8_t *p)
 {
     if (!p || (wlsrc && p >= wlsrc && p < wlsrc + (size_t)PW * PH)) return;     /* (a view of wlsrc: snap_wl) */
+#ifdef EPDD_ENGINE
     if (ing && epd_ingest_owns(ing, p)) return;                                 /* (a view of the buffer read in place) */
+#endif
     for (int i = 0; i < NFBUF; i++)
         if (fbuf[i].p == p) { fbuf[i].used = 0; return; }
     free(p);
@@ -1431,19 +1576,23 @@ static void wl_own(void)
     if (wl_vh < 0) return;
     double t0 = tsec();
     for (int r = 0; r < PH; r++) memcpy(wlsrc + (size_t)r * PW, wl_base + (size_t)r * wl_st, PW);
+#ifdef EPDD_ENGINE
     if (ing) epd_ingest_view(ing, wl_vh, 0, NULL, NULL, NULL);
+#endif
     wl_vh = -1; wl_base = wlsrc; wl_st = PW;
     dz_prep_drop();
     tmv.own++; tmv.own_s += tsec() - t0;
 }
 
 /* ingest_view=off: no frame read in place from now on */
+#ifdef EPDD_ENGINE
 static void wl_view_off(void)
 {
     if (wl_vh < 0) return;
     wl_own();
     if (wl) epd_wl_unkeep(wl);
 }
+#endif
 
 /* a grey frame's panel rect (sway's grey output): only the LUT */
 static void grey_lut_rect(uint8_t *dst, const uint8_t *g, int stride, int x, int y, int w, int h)
@@ -1483,8 +1632,12 @@ static void wl_rect(void *ctx, const uint32_t *px, int stride, int x, int y, int
 
 /* dma-buf frames (GLES sway) through epd-ingest. Opened at the
  * first dma-buf; one that fails to open (or a dead GPU) leaves the CPU way */
+#ifdef EPDD_ENGINE
 static epd_ingest *ing;
+#endif
+#ifdef EPDD_ENGINE
 static int ing_failed;
+#endif
 static struct { unsigned long n; unsigned long long px; double s, max; } tmg;
 /* where a dma-buf ingest's time goes, per app (the "ingest" ms were
  * mostly the wait for the app's + sway's GPU work):
@@ -1500,6 +1653,7 @@ static box shellr[MAXSHELL];            /* the shell's mapped surfaces ("shell I
 static unsigned shellid[MAXSHELL];
 static int nshell;
 static int nwlapp;
+#ifdef EPDD_ENGINE
 #define INGAPPS 8
 static struct ingapp {
     char cls[48];
@@ -1644,6 +1798,7 @@ static int wl_dma_frame(void *ctx, epd_wl_dmabuf *b, const epd_wl_rect *r, int n
 
 static const epd_wl_dmabuf_ops wl_dma_ops = { wl_dma_import, wl_dma_drop, wl_dma_frame };
 
+#endif
 /* lazy : a frame's damage at its arrival, its pixels only when a
  * read needs them (snap -> epd_wl_flush). In runs the early answer is NEXT:
  * sway draws the next frame while this one stays locked; a frame replaced
@@ -1655,27 +1810,17 @@ static void wl_damage(void *ctx, const epd_wl_rect *r, int n)
     for (int k = 0; k < n; k++) list_add(&wl_dmg, (box){ r[k].x, r[k].y, r[k].x + r[k].w, r[k].y + r[k].h });
 }
 
-/* what an app said its frames are (glassine_ink_surface_v1.set_content, through sway's
- * FRAME): the newest said frame not yet painted, kind (CONTENT_*) and where it holds.
- * A later frame nobody said anything about, changing something there, takes it back:
- * the burst is then what the newest frame is. The policy gets it with the burst
- * (burst_in.content) and with the damage (no debounce hold); "hints=off" ignores them */
-static unsigned long said_n[3];
-
+/* what an app said its frames are (the rules: epd-said.h). The policy gets it
+ * with the burst (burst_in.content, .flash) and with the damage (no debounce hold) */
 static void wl_hint(void *ctx, int kind, epd_wl_rect hr, const epd_wl_rect *r, int n)
 {
     (void)ctx;
-    if (!wl_hints) return;
-    if (kind == CONTENT_PAGE || kind == CONTENT_MOTION) {
-        said.kind = kind;
-        said.b = (box){ hr.x, hr.y, hr.x + hr.w, hr.y + hr.h };
-        said_n[kind]++;
-        return;
-    }
-    for (int k = 0; k < n && said.kind; k++)
-        if (!box_empty(box_clip((box){ r[k].x, r[k].y, r[k].x + r[k].w, r[k].y + r[k].h }, said.b))) said.kind = 0;
+    box d[GLASSINE_EPD_MAXRECT];
+    if (n > GLASSINE_EPD_MAXRECT) n = GLASSINE_EPD_MAXRECT;
+    for (int k = 0; k < n; k++) d[k] = (box){ r[k].x, r[k].y, r[k].x + r[k].w, r[k].y + r[k].h };
+    epd_said_frame(&said, kind, (box){ hr.x, hr.y, hr.x + hr.w, hr.y + hr.h }, d, n);
 }
-static int said_at(box b) { return said.kind && !box_empty(box_clip(b, said.b)) ? said.kind : 0; }
+static int said_at(box b) { return epd_said_at(&said, b); }
 
 /* the dead band's true frames : their rects, until the main
  * loop has compared them with the panel (true_frames). Not damage */
@@ -1853,7 +1998,7 @@ static uint8_t dith[64][64];
 /* dith's rows across the panel, dith_row[r][c] = dith[r][c & 63]: commit's
  * threshold row is a pointer into it (it was refilled with ~11
  * memcpys per frame row, every commit) */
-static uint8_t dith_row[64][PW];
+static uint8_t dith_row[64][PW_MAX];
 /* the commit's pattern: an app's own (its profile's dither=, set around its
  * burst's commits), else dither_pattern; the burst a motion run or not */
 static int cm_pat = -1, cm_motion;
@@ -1869,62 +2014,7 @@ static void dither_table(void)
 }
 static struct { unsigned long n, serial, gpu; double ms, max, lk; unsigned long long px; } dzs;  /* (stats; lk: the part under buf_mu; gpu: dots made there) */
 
-/* commit's rows, branch-free (byte masks: 0xff = true), so they vectorize;
- * shadow = what the pixel becomes */
-#define M8(c) ((uint8_t)-(uint8_t)(c))
-__attribute__((optimize("O3")))
-static long commit_bw_row(uint8_t *restrict sh, const uint8_t *restrict g, int n)
-{
-    unsigned left = 0;
-    for (int i = 0; i < n; i++) {
-        uint8_t v = g[i], s = sh[i], hv = v >> 4;
-        uint8_t keep = M8(((s ^ v) >> 4) != 0) & M8(hv != 0) & M8(hv != 15);
-        left += keep & 1;
-        sh[i] = (uint8_t)((s & keep) | (v & ~keep));
-    }
-    return left;
-}
-/* greys to q (C_Q4: ordered dither to 0/85/170/255, else black/white at thr);
- * !all: an unchanged pixel stays */
-__attribute__((optimize("O3")))
-static void commit_q4_row(uint8_t *restrict sh, const uint8_t *restrict g, const uint8_t *restrict thr, int n, uint8_t all)
-{
-    for (int i = 0; i < n; i++) {
-        uint8_t v = g[i], s = sh[i], hv = v >> 4;
-        uint16_t t3 = (uint16_t)(v * 3);
-        uint16_t k = (uint16_t)((t3 >= 255) + (t3 >= 510) + (t3 >= 765));
-        k = (uint16_t)(k + ((uint16_t)(t3 - k * 255) > thr[i]));
-        uint8_t q = (uint8_t)(k * 85);
-        uint8_t bw = M8(hv == 0) | M8(hv == 15), stay = M8(s == v) & (uint8_t)~all;
-        uint8_t nv = (uint8_t)((v & bw) | (q & ~bw));
-        sh[i] = (uint8_t)((s & stay) | (nv & ~stay));
-    }
-}
-__attribute__((optimize("O3")))
-static void commit_bw2_row(uint8_t *restrict sh, const uint8_t *restrict g, const uint8_t *restrict thr, int n, uint8_t all)
-{
-    for (int i = 0; i < n; i++) {
-        uint8_t v = g[i], s = sh[i], hv = v >> 4;
-        uint8_t q = M8(v > thr[i]);
-        uint8_t bw = M8(hv == 0) | M8(hv == 15), stay = M8(s == v) & (uint8_t)~all;
-        uint8_t nv = (uint8_t)((v & bw) | (q & ~bw));
-        sh[i] = (uint8_t)((s & stay) | (nv & ~stay));
-    }
-}
-
-/* commit_bw2_row with dizzy's dots l (levels 0 / 30, maybe | EPD_DZ_FIXED)
- * for the threshold (restrict: the plain loop in commit_dizzy didn't
- * vectorize, 16 ms a commit on the device) */
-static void commit_dz_row(uint8_t *restrict sh, const uint8_t *restrict g, const uint8_t *restrict l, int n, uint8_t all)
-{
-    for (int i = 0; i < n; i++) {
-        uint8_t v = g[i], s = sh[i], hv = v >> 4;
-        uint8_t q = M8((l[i] & 0x7f) != 0);
-        uint8_t bw = M8(hv == 0) | M8(hv == 15), stay = M8(s == v) & (uint8_t)~all;
-        uint8_t nv = (uint8_t)((v & bw) | (q & ~bw));
-        sh[i] = (uint8_t)((s & stay) | (nv & ~stay));
-    }
-}
+#include "epd-commit-row.h"     /* commit's rows: greys as black and white, or four greys */
 
 /* dizzy's bands: the rect cut at every DZ_BAND-th panel row, each band its
  * own rect (error stays in it: the seams are rect edges, invisible), run on
@@ -2189,11 +2279,13 @@ static int dz_make(const frame *f, int k, int locked)
     dzp[k].g = NULL;
     const uint8_t *ru = dz_take(f, dzp[k].lv, locked, &rntx);
     dzp[k].gpu = 0;
+#ifdef EPDD_ENGINE
     if (dizzy_gpu && !serial && !ru && ing && ing_main()) {     /* (the GPU's: the rect whole, no bands) */
         if (!dzj.started) dz_bands(dzp[k].lv, f->g, f->s, 0, 0, 0, 0, 0, NULL, 0);   /* (dz_lv, once) */
         epd_ingest_dizzy_form(ing, dizzy_form_layered ? EPD_GDZ_LAYERED : EPD_GDZ_BLOCK);
         dzp[k].gpu = epd_ingest_dizzy(ing, f->g, f->s, f->bx0, f->b.x0, w, rows, dz_lv, dzp[k].lv, w, 500) == 0;
     }
+#endif
     if (!dzp[k].gpu && dz_bands(dzp[k].lv, f->g, f->s, w, rows, f->bx0, f->b.x0, serial, ru, rntx) < 0) return -1;
     dzp[k].g = f->g; dzp[k].b = f->b; dzp[k].bx0 = f->bx0; dzp[k].w = w; dzp[k].serial = serial;
     dzp[k].ms = (tsec() - t0) * 1e3;
@@ -2240,7 +2332,7 @@ static int commit_dizzy(const frame *f, int all)
  * branch-free: per-pixel loops were ~3.5 ms per full-window update on the
  * host, ~0.3 now */
 /* commit's rows [pa, pb) (dither_table and thr127 made by the caller) */
-static uint8_t thr127[PW];                     /* C_THRESH's threshold row: 127 */
+static uint8_t thr127[PW_MAX];                     /* C_THRESH's threshold row: 127 */
 static long commit_rows(const frame *f, int all, int how, int pa, int pb)
 {
     long left = 0;
@@ -2273,7 +2365,7 @@ static void commit_prep(void)
 static void (*upd_run)(void *ctx, void (*fn)(void *, int), void *arg, int n);
 static void *upd_ctx;
 #define UPD_MIN_PX (128 * 1024)
-#define UPD_PARTS ((PH + TILE - 1) / TILE + 1)
+#define UPD_PARTS ((PH_MAX + TILE - 1) / TILE + 1)
 struct upd_job { const frame *f; int all, how, t0, skip; long left[UPD_PARTS]; };
 static void upd_part_rows(const struct upd_job *j, int k, int *a, int *b)
 {
@@ -2368,7 +2460,9 @@ static long commit_pool(const frame *f, int all, int how)
 /* the job's runners and the placement (update_job= ...): main = none; gold +
  * fifo = the stream's workers; else the own pool, pinned and scheduled as set */
 static upd_pool upool;
+#ifdef EPDD_ENGINE
 static void upd_eng_run(void *c, void (*fn)(void *, int), void *arg, int n) { epd_stream_upd_run(c, fn, arg, n); }
+#endif
 static int cpu_class(cpu_set_t *set, int fast)
 {
     int cap[64], n = 0, hi = 0, lo = 1 << 30, k = 0;
@@ -2406,7 +2500,9 @@ static void upd_apply(void)
 {
     const char *where = "-";
     if (!update_job) { upd_run = NULL; upd_ctx = NULL; where = "main thread"; }
+#ifdef EPDD_ENGINE
     else if (eng && update_cpus == 0 && update_rt == 0) { upd_run = upd_eng_run; upd_ctx = eng; where = "the stream's workers"; }
+#endif
     else {
         cpu_set_t c;
         int k = update_cpus == 2 ? cpu_list(update_list, &c) : cpu_class(&c, update_cpus == 0);
@@ -2414,10 +2510,15 @@ static void upd_apply(void)
         upd_run = upd_pool_runner; upd_ctx = &upool;
         where = k ? "its own helpers, pinned" : "its own helpers, unpinned";
     }
+#ifdef EPDD_ENGINE
     __atomic_store_n(&epd_stream_upd_fifo, update_job && update_rt == 0, __ATOMIC_RELAXED);
-    fprintf(stderr, "glassine-epdd-desktop: update_job=%s update_cpus=%s%s update_rt=%s worker_rt=%s (%s)\n", update_job ? "pool" : "main",
+#endif
+    fprintf(stderr, "glassine-epdd-desktop: update_job=%s update_cpus=%s%s update_rt=%s (%s)\n", update_job ? "pool" : "main",
             update_cpus == 0 ? "gold" : update_cpus == 1 ? "silver" : "", update_cpus == 2 ? update_list : "",
-            update_rt ? "nice" : "fifo", __atomic_load_n(&epd_stream_worker_rt, __ATOMIC_RELAXED) ? "nice" : "fifo", where);
+            update_rt ? "nice" : "fifo", where);
+#ifdef EPDD_ENGINE
+    fprintf(stderr, "glassine-epdd-desktop: worker_rt=%s\n", __atomic_load_n(&epd_stream_worker_rt, __ATOMIC_RELAXED) ? "nice" : "fifo");
+#endif
 }
 
 /* scan + commit everything (a GC16 of the result must follow) */
@@ -2461,6 +2562,7 @@ typedef struct { uint8_t kind; float wmin, wmax, exp; } brush;
 typedef struct { brush tip, rub; } inkbrush;       /* the pen's tip and its eraser end */
 #define BRUSH_DEFAULT ((inkbrush){ { BR_PEN, 3, 7, 1 }, { BR_NONE, 0, 0, 1 } })
 
+#ifdef EPDD_ENGINE
 /* Brushes v3 (epd-brush.h): a prepared brush per brush file, cached by id.
  * inkbh = epdd's handle on one: refs (atomic) = one per mask slot that names
  * it (main thread) + one per pen stroke drawing with it (pen thread). The
@@ -2677,6 +2779,7 @@ static void pen_scan(void)
     closedir(d);
 }
 
+#endif
 /* ---- per-app profiles (E-ink Center, /etc/glassine/eink.conf) ------------------
  * One line per app: MATCH mode=auto|quality|fast touch=auto|quality|fast ink=on|off
  * MATCH = substring of the lower-cased "WM_CLASS class + name"; "*" = every
@@ -2743,7 +2846,9 @@ static int nprof;
  * truncated file (mmax=a2_2 written right after a read stayed
  * a2_4 until a reload, so motion never reached A2/2) */
 static struct timespec prof_mt = { -2, 0 };
+#ifdef EPDD_ENGINE
 static void ink_rebuild(void);
+#endif
 static off_t prof_size = -1;
 static int64_t prof_recheck;
 
@@ -2769,6 +2874,7 @@ static void paint_parse(const char *v, int *lo, int *hi)
 }
 
 /* brush=W | WMIN-WMAX[^EXP] | none */
+#ifdef EPDD_ENGINE
 static void brush_parse(const char *v, int kind, brush *b)
 {
     float lo, hi, e = 1;
@@ -2785,6 +2891,7 @@ static void brush_parse(const char *v, int kind, brush *b)
     *b = (brush){ kind, lo, hi, e };
 }
 
+#endif
 /* eink.conf's "@claim_state=arrays|packed|check" : the
  * engine's per-pixel state is chosen when it opens, before load_profiles
  * runs, so the line is read here first; the last one wins and it overrides
@@ -2793,6 +2900,7 @@ static void brush_parse(const char *v, int kind, brush *b)
  * default too). GLASSINE_STAGGER_STATE is gone (the lanes are the only
  * stagger state): set, it is said once and dropped; an "@stagger_state="
  * line is apply_cmd's (removed_knobs) */
+#ifdef EPDD_ENGINE
 static void claim_state_conf(void)
 {
     FILE *f = fopen(PROF_CONF, "r");
@@ -2814,6 +2922,7 @@ static void claim_state_conf(void)
     else if (*v) fprintf(stderr, "glassine-epdd-desktop: eink.conf: @claim_state=%s: not arrays|packed|check\n", v);
 }
 
+#endif
 static int load_profiles(void)
 {
     struct stat st;
@@ -2870,8 +2979,12 @@ static int load_profiles(void)
             else if (!strncmp(tok, "ink=", 4)) pr.ink = !strcmp(tok + 4, "on");
             else if (!strncmp(tok, "paint=", 6)) paint_parse(tok + 6, &pr.lo, &pr.hi);
             else if (!strncmp(tok, "curve=", 6)) pr.curve = strcmp(tok + 6, "off") != 0;
+#ifdef EPDD_ENGINE
             else if (!strncmp(tok, "brush=", 6)) brush_parse(tok + 6, BR_PEN, &pr.br.tip);
+#endif
+#ifdef EPDD_ENGINE
             else if (!strncmp(tok, "eraser=", 7)) brush_parse(tok + 7, BR_ERASE, &pr.br.rub);
+#endif
             else if (!strcmp(tok, "motion=always")) pr.always = 1;
             else if (!strncmp(tok, "pages=", 6)) pr.pages = !strcmp(tok + 6, "on") ? PAGES_FLASH : atoi(tok + 6) > 0 ? atoi(tok + 6) : 0;
             else if (!strncmp(tok, "busy=", 5)) pr.busy = !strcmp(tok + 5, "on") ? BUSY_ON : !strcmp(tok + 5, "off") ? BUSY_OFF : BUSY_AUTO;
@@ -2893,7 +3006,9 @@ static int load_profiles(void)
     fprintf(stderr, "glassine-epdd-desktop: %d app profiles, default mode=%s touch=%s\n", nprof,
             pm_name(defprof.mode), pm_name(defprof.touch));
     fprintf(stderr, "glassine-epdd-desktop: eink.conf: %d @ lines,%s; '*' %s\n", nglob, nglob ? globs : " NONE (code defaults)", star ? "present" : "ABSENT");
+#ifdef EPDD_ENGINE
     ink_rebuild();                          /* an app's ink= may have changed */
+#endif
     return 1;
 }
 
@@ -2948,6 +3063,7 @@ static void wl_check_active(void)
  * counts when its centre is inside) and the owners a second one; the pen thread
  * tests a contact's first report against them (does it ink, whose stroke is it)
  * and each later one against its owner (two buffers, swapped at "ink end", no lock). */
+#ifdef EPDD_ENGINE
 #define INK_C IA_C
 #define INK_CW (PH / INK_C)
 #define INK_CH (PW / INK_C)
@@ -3177,6 +3293,7 @@ static void ink_line_cmd(const char *l)
     ia_line(&ink_nblk, l, (box){ 0, 0, PH, PW });
 }
 
+#endif
 static const profile *wl_profile_at(box r, box *win)
 {
     int x = (r.x0 + r.x1) / 2, y = (r.y0 + r.y1) / 2;
@@ -3446,7 +3563,7 @@ static int measure_shift(const frame *fr, int nfr, const boxlist *ch, int *shift
     if (!f || n < 64 || w < 1) return 0;
     /* 4 neighbouring columns averaged (mo_avg4): the panel buffer holds a run's
      * dithered black/white */
-    static uint8_t ob[SHIFT_COLS][PW], nb[SHIFT_COLS][PW];
+    static uint8_t ob[SHIFT_COLS][PW_MAX], nb[SHIFT_COLS][PW_MAX];
     const uint8_t *o[SHIFT_COLS], *nw[SHIFT_COLS];
     if (w < 4) return 0;
     int k = w / 4 < SHIFT_COLS ? w / 4 : SHIFT_COLS, i0 = f->b.y1 - c.y1;
@@ -3468,6 +3585,7 @@ static int measure_shift(const frame *fr, int nfr, const boxlist *ch, int *shift
  * to that), dithered by the engine's ordered table (C_DITHER: blue noise,
  * bayer; dizzy's ordered stand-in is blue) so every pixel is black or white
  * for the DU. The pen thread keeps its own copy of the table. */
+#ifdef EPDD_ENGINE
 static uint8_t pen_dith[64][64];
 static int pen_dith_pat = -1;
 static void pen_dither(void)
@@ -3638,6 +3756,7 @@ static box halo_flush(void)
     return pbox(w);
 }
 
+#endif
 /* ---- pen thread ---------------------------------------------------------------
  * Pen events are read, drawn and submitted here, never behind the main loop (a
  * snapshot, a burst's commit, profile lookups). The main loop learns what was
@@ -3653,6 +3772,7 @@ static boxlist ink_new;                    /* inked since the main loop looked; 
 static struct { box b[DFR_INK]; unsigned seq[DFR_INK]; int n; } dfr_ink;
 static int dfr_live;                       /* (atomic) actions wait: the pen notes its boxes */
 static unsigned dfr_seq;                   /* (atomic) the last id queued */
+#ifdef EPDD_ENGINE
 static void ink_note(box b)                /* (buf_mu held) */
 {
     list_add(&ink_new, b);
@@ -3661,14 +3781,18 @@ static void ink_note(box b)                /* (buf_mu held) */
     if (dfr_ink.n == DFR_INK) { dfr_ink.b[DFR_INK - 1] = box_union(dfr_ink.b[DFR_INK - 1], b); dfr_ink.seq[DFR_INK - 1] = q; return; }
     dfr_ink.b[dfr_ink.n] = b; dfr_ink.seq[dfr_ink.n++] = q;
 }
+#endif
 static int pen_pipe[2] = { -1, -1 };
 
+#ifdef EPDD_ENGINE
 static void pen_notify(void)
 {
     char c = 1;
     if (write(pen_pipe[1], &c, 1) < 0) { /* full: the main loop is awake anyway */ }
 }
+#endif
 
+#ifdef EPDD_ENGINE
 /* "penbench": a synthetic thick diagonal stroke through the pen thread's path
  * (draw, submit, report), one piece every 2.8 ms (the Wacom's ~360 reports/s),
  * 4 px apart (a fast stroke) — repeatable load for the "stats" counters. The
@@ -3746,7 +3870,7 @@ static void *pen_thread(void *arg)
              * the stroke's first ink doesn't wait the ~75 ms link wake-up */
             if ((p->touch || p->tool_pen) && now_ms() - pen_input_ms >= 100) {   /* ~360 reports/s: not each */
                 pen_input_ms = now_ms();
-                if (eng && eng_keepalive_ms > 0) epd_stream_keepalive(eng, eng_keepalive_ms);
+                if (pbe && eng_keepalive_ms > 0) pbe->ops->keepalive(pbe, eng_keepalive_ms);
             }
         }
         /* the halo after the core, once a frame old, or at the lift */
@@ -3773,6 +3897,7 @@ static void *pen_thread(void *arg)
     return NULL;
 }
 
+#endif
 /* ---- sleep banner (glassine-powerd: "sleep" before suspend, "wake" after) ------
  * The panel keeps its image without power, so a suspended device looks awake:
  * a black bar with "SLEEPING" at the bottom says it is not (epd-glyphs.h). */
@@ -3842,10 +3967,12 @@ static void on_quit(int sig) { (void)sig; quit_sig = 1; }
 /* engine: wait for the running updates, rails down, keep the levels */
 static void eng_close(void)
 {
-    if (!eng) return;
-    epd_stream_save_levels(eng, ENG_LEVELS);
-    epd_stream_close(eng);
+    if (!pbe) return;
+    pbe->ops->close(pbe);
+    pbe = NULL;
+#ifdef EPDD_ENGINE
     eng = NULL;
+#endif
 }
 
 static int settling;                    /* see settle_hold */
@@ -3870,12 +3997,12 @@ static int ghost_limit = GH_LIMIT;
 static struct { int64_t look; unsigned long notes; double ms, max; gh_debt d; } gst;
 static void refresh_note(const action *a)
 {
-    if (!eng) return;
+    if (!pbe) return;
     double t0 = tsec();
     int64_t now = now_ms();
     gh_box b = { PW - a->b.y1, a->b.x0, PW - a->b.y0, a->b.x1 };
     if (a->mode == M_SCREEN) b = (gh_box){ 0, 0, PW, PH };
-    int kind = a->wf != WF_GC16 ? GH_FAST : (a->n & SEND_MELT) && __atomic_load_n(&epd_settle_melt, __ATOMIC_RELAXED) ? GH_MELT :
+    int kind = a->wf != WF_GC16 ? GH_FAST : (a->n & SEND_MELT) && SETTLE_MELTS ? GH_MELT :
                a->mode == M_PART ? GH_GC16 : GH_ALL;
     epd_ghost_note(&ghost, shadow, PW, b, kind, a->wf == WF_GC16 ? 0 : a->n);
     if (a->mode == M_SCREEN && a->wf == WF_GC16) {
@@ -3959,9 +4086,9 @@ static struct {
 static int is_grab(const action *a) { return a->kind == A_GRAB || a->kind == A_GRAB_ALL; }
 static int grab_busy(box b)
 {
-    if (!eng || box_empty(b)) return 0;
-    epd_rect r = { PW - b.y1, b.x0, b.y1 - b.y0, b.x1 - b.x0 };      /* portrait -> panel, as send */
-    return epd_stream_unclaimed(eng, r);
+    if (!pbe || box_empty(b)) return 0;
+    epd_area r = { PW - b.y1, b.x0, b.y1 - b.y0, b.x1 - b.x0 };      /* portrait -> panel, as send */
+    return pbe->ops->unclaimed(pbe, r);
 }
 static box dfr_box(const action *a)
 {
@@ -4286,7 +4413,9 @@ static ssize_t hint_cmd(char *cmd)
             continue;
         }
         if (!strncmp(l, "ink ", 4)) {
+#ifdef EPDD_ENGINE
             ink_line_cmd(l);
+#endif
             continue;
         }
         if (!strncmp(l, "shell ", 6)) {         /* by the shell's surface id: a lost or turned "gone" can't strand a box */
@@ -4400,6 +4529,59 @@ static void exec_diag(const char *what, const char *self, int err)
     }
 }
 
+#ifndef EPDD_ENGINE
+/* the back end the device's settings name (backend=; none named: the first this build holds) */
+#ifdef EPDD_BE_MXC
+static epd_mxc be_mxc;
+#endif
+#ifdef EPDD_BE_SIM
+static epd_sim be_sim;
+#endif
+/* What eink.conf can do on this panel, for Settings to hide the rest: a value
+ * list per per-app key (an empty one: not here), and "@key=VALUE" per global it
+ * reads, VALUE being what holds while eink.conf has no such line. Written before
+ * eink.conf is read. The engine's build writes none: everything is there.
+ * A global that is added to panel_settings' list belongs here too. */
+#define CAPS "/run/glassine-epdd-desktop.caps"
+static void caps_write(const char *name)
+{
+    static const char *const ahead[] = { "off", "run", "predict" };
+    FILE *f = fopen(CAPS, "w");
+    if (!f) return;
+    fprintf(f, "backend=%s\nmode=auto,quality,fast\ntouch=auto,quality,fast\npages=on,off,N\nmotion=always\n"
+               "busy=auto,on,off\ndither=blue,bayer,dizzy\nink=\nbrush=\neraser=\npaint=\ncurve=\n", name);
+    fprintf(f, "@dither=%s\n@dither_pattern=%s\n@dizzy_reuse=%s\n@idle_ms=%d\n@debounce_ms=%d\n@debounce_osk=%d\n"
+               "@settle=%s\n@grey=%s\n@pointer=%s\n@ahead=%s\n",
+            pol.dither_runs ? "on" : "off", epd_dither_name(dither_pattern), dz_reuse ? "on" : "off", pol.idle_ms,
+            pol.debounce_ms, pol.debounce_osk, be_ctrl.settle == CTRL_SETTLE_GREY4 ? "melt" : "gc16",
+            grey_lum ? "luminance" : "luma", ptr_mode ? "on" : "off", ahead[wl_ahead]);
+    /* (it only lengthens a boost: nothing without boost=N, which eink.conf can't set) */
+    if (boost_ms > 0) fprintf(f, "@boost_run=%s\n", boost_run ? "on" : "off");
+    fchmod(fileno(f), 0644);
+    fclose(f);
+}
+
+static epd_backend *panel_open(void)
+{
+    epd_ctrl *c = NULL;
+    const char *want = adapter.backend;
+#ifdef EPDD_BE_MXC
+    if (!*want || !strcmp(want, "mxc-epdc")) c = epd_mxc_init(&be_mxc);
+#endif
+#ifdef EPDD_BE_SIM
+    if (!c && (!*want || !strcmp(want, "sim"))) {
+        c = epd_sim_init(&be_sim, PW, PH);
+        be_sim.real = 1;
+    }
+#endif
+    if (!c) {
+        fprintf(stderr, "glassine-epdd-desktop: %s: backend=%s is not in this build\n", EPD_ADAPTER_CONF, want);
+        return NULL;
+    }
+    return epd_be_ctrl_open(&be_ctrl, c, PW, PH, adapter.rot == EPD_ROT_CW);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     if (getenv("GLASSINE_EPDD_EXECPROBE")) return 0;     /* (exec_probe's child: the exec worked) */
@@ -4409,10 +4591,34 @@ int main(int argc, char **argv)
     /* the device (no file: the defaults, the Note Air's) */
     if (epd_adapter_load(&adapter, EPD_ADAPTER_CONF) && verbose)
         fprintf(stderr, "glassine-epdd-desktop: no %s: the adapter's defaults\n", EPD_ADAPTER_CONF);
+#ifdef EPDD_ENGINE
+    /* the engine is built for one panel: refuse another, with both sizes */
+    if (adapter.width != EPD_W || adapter.height != EPD_H) {
+        fprintf(stderr, "glassine-epdd-desktop: %s says the panel is %dx%d; the engine drives %dx%d only\n",
+                EPD_ADAPTER_CONF, adapter.width, adapter.height, EPD_W, EPD_H);
+        return 1;
+    }
+#else
+    if (adapter.width < 1 || adapter.height < 1 || adapter.width > PW_MAX || adapter.height > PH_MAX || adapter.rot == EPD_ROT_NONE) {
+        fprintf(stderr, "glassine-epdd-desktop: %s: a panel of %dx%d%s: up to %dx%d, rotation ccw or cw\n", EPD_ADAPTER_CONF,
+                adapter.width, adapter.height, adapter.rot == EPD_ROT_NONE ? ", rotation=none" : "", PW_MAX, PH_MAX);
+        return 1;
+    }
+    PW = adapter.width;
+    PH = adapter.height;
+#endif
     set_gamma(1.8);
     pol_init(&pol, PH, PW);
     rf_init(&rf);
     pol.page_melt = 1;                  /* page_turn=melt (the policy alone starts at gc16) */
+#ifndef EPDD_ENGINE
+    /* a panel with its own controller: a change goes to it at once, and the fastest black and white
+     * mode over greys too (FR-004c). Set before GLASSINE_EPDD, eink.conf and the FIFO: they override */
+    pol.debounce_ms = 0;
+    pol.page_quiet = PAGE_QUIET_MS;     /* (a calm page's greys wait too: it drives an update to its end) */
+    pol.page_whole = 1;
+    be_ctrl.a2_any = 1;
+#endif
     mo_init(&mo, PW);
     pol.log = vlog;
     if (getenv("GLASSINE_EPDD")) apply_cmd(getenv("GLASSINE_EPDD"));
@@ -4425,7 +4631,9 @@ int main(int argc, char **argv)
     int W = PH, H = PW;
     wlsrc = malloc((size_t)PW * PH);
     if (!wlsrc || !(wl = epd_wl_open(NULL, W, H, wl_rect, NULL))) return 1;
+#ifdef EPDD_ENGINE
     epd_wl_set_dmabuf(wl, &wl_dma_ops, NULL);
+#endif
     epd_wl_set_grey(wl, wl_grey);
     epd_wl_set_cursor(wl, ptr_cb, NULL);
     epd_wl_set_hint(wl, wl_hint, NULL);
@@ -4434,6 +4642,8 @@ int main(int argc, char **argv)
     wl_lazy_set(wl_lazy);
     memset(wlsrc, lut[255], (size_t)PW * PH);  /* until the first frame: white */
     wl_base = wlsrc;
+    wl_st = PW;
+#ifdef EPDD_ENGINE
     int fb = open("/dev/fb0", O_RDWR | O_CLOEXEC);
     {
         /* the userspace engine. hv=1: the panel driver raises the
@@ -4455,8 +4665,9 @@ int main(int argc, char **argv)
         claim_state_conf();             /* (eink.conf's @claim_state=: before the engine opens) */
         eng = epd_stream_open(wbf, epd_adapter_celsius(&adapter, NULL), hv ? atoi(hv) : 1);
         if (!eng) { fprintf(stderr, "glassine-epdd-desktop: the engine did not open\n"); return 1; }
-        epd_stream_set_content(eng, shadow, PW);   /* (every update's content: the committed grey) */
-        pol.has_engine = 1;             /* motion=adaptive: WF_DU4, A2 cuts */
+        pbe = epd_be_engine_bind(&be_engine, eng);
+        pbe->ops->set_content(pbe, shadow, PW);     /* (every update's content: the committed grey) */
+        pol.has_engine = (pbe->caps.features & EPD_CAP_CUT) != 0;     /* motion=adaptive: WF_DU4, A2 cuts */
         /* the engine knobs set before it existed (GLASSINE_EPDD) */
         epd_stream_set_matched(eng, eng_matched);
         epd_stream_set_matched_rule(eng, eng_matched_from, eng_matched_cap);
@@ -4486,6 +4697,24 @@ int main(int argc, char **argv)
         sigaction(SIGTERM, &sa, NULL);
         sigaction(SIGINT, &sa, NULL);
     }
+#else
+    int fb = -1;
+    /* the panel: a controller, through its back end. It takes every update at once, so no quiet pacing */
+    pbe = panel_open();
+    if (!pbe) return 1;
+    pbe->ops->set_content(pbe, shadow, PW);
+    caps_write(pbe->caps.name);
+    /* (two-step page turns: a fast black and white, the greys behind it) */
+    pol.has_engine = 1;
+    if (!getenv("GLASSINE_EPDD") || !strstr(getenv("GLASSINE_EPDD"), "quiet_ms=")) apply_cmd("quiet_ms=0");
+    boost_set(0);
+    boosts = 0;
+    {
+        struct sigaction sa = { .sa_handler = on_quit };
+        sigaction(SIGTERM, &sa, NULL);
+        sigaction(SIGINT, &sa, NULL);
+    }
+#endif
     actions out = {0};
     pol_recut(&pol, now_ms(), &out);
     run_actions(&out);
@@ -4513,6 +4742,7 @@ int main(int argc, char **argv)
     epd_wl_ask_swayd();
     touch_open();
     int64_t pen_input_seen = 0;
+#ifdef EPDD_ENGINE
     ink_init();
     pthread_t pen_th;
     if (pipe(pen_pipe) || fcntl(pen_pipe[0], F_SETFL, O_NONBLOCK) || fcntl(pen_pipe[1], F_SETFL, O_NONBLOCK) ||
@@ -4520,6 +4750,7 @@ int main(int argc, char **argv)
         perror("glassine-epdd-desktop: pen thread");
         return 1;
     }
+#endif
 
     boxlist pend = {0};                    /* damage not yet sent */
     boxlist tapd = {0};                    /* a debounce hold's damage near the tap: goes on at once */
@@ -4532,6 +4763,11 @@ int main(int argc, char **argv)
     main_sched_apply();
 
     for (;;) {
+        if (pbe && pbe->ops->dispatch) {   /* finished updates, what waited for them, a retry */
+            pthread_mutex_lock(&buf_mu);
+            pbe->ops->dispatch(pbe, now_ms());
+            pthread_mutex_unlock(&buf_mu);
+        }
         if (wl && epd_wl_dispatch(wl)) {       /* sway's frames: already in wlsrc */
             for (int i = 0; i < wl_dmg.n; i++) {
                 if (!pend.n) { first_dmg = now_ms(); first_dmg_t = tsec(); }
@@ -4574,6 +4810,7 @@ int main(int argc, char **argv)
         if (k > 0) {
             if (strstr(cmd, "verbose")) verbose = !verbose;
             if (strstr(cmd, "reload")) prof_mt.tv_sec = -2;
+#ifdef EPDD_ENGINE
             const char *gv = strstr(cmd, "gpu=");
             if (gv) setenv("GLASSINE_EPDD_GPU", !strncmp(gv + 4, "on", 2) ? "1" : !strncmp(gv + 4, "check", 5) ? "2" :
                                            !strncmp(gv + 4, "pad", 3) ? "3" : "0", 1);
@@ -4622,20 +4859,27 @@ int main(int argc, char **argv)
                 execv(self, argv);
                 exec_diag("reexec (the main process, after the probe passed)", self, errno);
                 if (!(wl = epd_wl_open(NULL, W, H, wl_rect, NULL))) return 1;
-                epd_wl_set_dmabuf(wl, &wl_dma_ops, NULL);
+            #ifdef EPDD_ENGINE
+    epd_wl_set_dmabuf(wl, &wl_dma_ops, NULL);
+#endif
                 epd_wl_set_grey(wl, wl_grey);
                 if (wl) epd_wl_set_hint(wl, wl_hint, NULL);
                 if (wl) epd_wl_set_luts(wl, lut, lut_lum);
                 band_push();
                 if (wl) wl_lazy_set(wl_lazy);
             }
+#endif
             const char *tv = strstr(cmd, "temp=");
             if (tv) {
                 temp_override = !strncmp(tv + 5, "auto", 4) ? -100 : atoi(tv + 5);
                 eng_temp_ms = 0;                /* the next update reads it */
                 fprintf(stderr, "glassine-epdd-desktop: waveform temperature %s\n", temp_override > -100 ? tv + 5 : "from the adapter");
             }
-            if (strstr(cmd, "state")) fprintf(stderr, "glassine-epdd-desktop: state %s\n", state_name(pol.state));
+            if (strstr(cmd, "state")) {
+                const char *why = pbe && pbe->ops->failed ? pbe->ops->failed(pbe) : NULL;
+                fprintf(stderr, "glassine-epdd-desktop: state %s%s%s\n", state_name(pol.state), why ? ", the panel failed: " : "", why ? why : "");
+            }
+#ifdef EPDD_ENGINE
             if (strstr(cmd, "sfnow") && eng) {  /* the model's shortfall right now, nothing reset (poll it during a scroll) */
                 double sfm; long sfo;
                 epd_stream_shortfall(eng, 3, &sfm, &sfo);
@@ -4680,11 +4924,13 @@ int main(int argc, char **argv)
                 memset(pol.lvl_n, 0, sizeof pol.lvl_n);
                 memset(&tm, 0, sizeof tm);
             }
+#endif
             if (strstr(cmd, "stats") && dfr.waits) {
                 fprintf(stderr, "glassine-epdd-desktop: grabs after the claim (I10): %lu waits, %lu ms total, max %lu, %lu run early\n",
                         dfr.waits, dfr.ms_sum, dfr.ms_max, dfr.forced);
                 dfr.waits = dfr.ms_sum = dfr.ms_max = dfr.forced = 0;
             }
+#ifdef EPDD_ENGINE
             if (strstr(cmd, "stats") && eng) {  /* since the last "stats"; then reset */
                 if (drive_prof == 1) epd_stream_prof_dump(eng, NULL);     /* (the summary + the frames ring as CSV) */
                 if (MP_ON) main_prof_print();
@@ -4912,6 +5158,7 @@ int main(int argc, char **argv)
                             t[k]->pay[0], t[k]->all[0], t[k]->same_pay[0], t[k]->same_all[0], t[k]->pay[1], t[k]->all[1],
                             t[k]->same_pay[1], t[k]->same_all[1], t[k]->pay[2], t[k]->all[2], t[k]->same_pay[2], t[k]->same_all[2]);
             }
+#endif
             if (strstr(cmd, "shot")) {           /* panel-order PGMs: the panel buffer + a fresh full read */
                 FILE *o = prof_out("glassine-shot-panel.pgm");
                 if (o) {
@@ -4943,16 +5190,20 @@ int main(int argc, char **argv)
                         tmw.n, tmw.px, tmw.s * 1e3, tmw.max * 1e3, tmw.px ? tmw.s * 1e9 / tmw.px : 0);
                 memset(&tmw, 0, sizeof tmw);
                 if (band_t || true_n) fprintf(stderr, "glassine-epdd-desktop: deadband=%d: %lu true frames, %lu with something to clean\n", band_t, true_n, true_changed);
-                if (said_n[CONTENT_PAGE] || said_n[CONTENT_MOTION] || !wl_hints)
-                    fprintf(stderr, "glassine-epdd-desktop: hints=%s: %lu frames said page, %lu motion\n", wl_hints ? "on" : "off", said_n[CONTENT_PAGE], said_n[CONTENT_MOTION]);
+                if (said.n[CONTENT_PAGE] || said.n[CONTENT_MOTION] || said.n[CONTENT_FLASH] || said.n[CONTENT_UI] || said.off)
+                    fprintf(stderr, "glassine-epdd-desktop: hints=%s: %lu frames said page, %lu motion, %lu flash, %lu ui\n", said.off ? "off" : "on",
+                            said.n[CONTENT_PAGE], said.n[CONTENT_MOTION], said.n[CONTENT_FLASH], said.n[CONTENT_UI]);
                 true_n = true_changed = 0;
+#ifdef EPDD_ENGINE
                 fprintf(stderr, "glassine-epdd-desktop: ingest_view=%s: %lu frames read in place (whole-buffer sync avg %.2f ms), "
                         "%lu copies back (avg %.2f ms)%s\n", ingest_view ? "on" : "off", tmv.n, tmv.n ? tmv.sync * 1e3 / tmv.n : 0,
                         tmv.own, tmv.own ? tmv.own_s * 1e3 / tmv.own : 0, wl_vh >= 0 ? "; reading in place now" : "");
                 memset(&tmv, 0, sizeof tmv);
+#endif
                 fprintf(stderr, "glassine-epdd-desktop: pointer=%s: %s, %lu paints\n", ptr_mode ? "on" : "off",
                         !ptr.img ? "no sprite" : ptr_vis ? "shown" : "hidden (pen)", ptr_paints);
                 ptr_paints = 0;
+#ifdef EPDD_ENGINE
                 unsigned long dg, dc;
                 epd_wl_dmabuf_stats(wl, &dg, &dc);
                 if (dg || dc || ing || ing_failed)
@@ -4971,6 +5222,7 @@ int main(int argc, char **argv)
                     }
                 }
                 ingapp_stats();
+#endif
                 unsigned long cn;
                 double ca, cx;
                 epd_wl_chain(wl, &cn, &ca, &cx);
@@ -4987,6 +5239,9 @@ int main(int argc, char **argv)
                 pol_banner(&pol, pill_box);
                 fprintf(stderr, "glassine-epdd-desktop: sleep: %s\n", pill_px ? "pill" : "bar");
             }
+#ifndef EPDD_ENGINE
+            panel_settings(cmd);
+#endif
             if (pol_cmd(&pol, cmd, now_ms(), &out)) {
                 /* woke: the banner goes, and whatever changed meanwhile comes in */
                 boxlist ch = {0}, ignore = {0};
@@ -5002,7 +5257,7 @@ int main(int argc, char **argv)
             if (dfr.n && (pol.state == S_ASLEEP || pol.state == S_PAUSED)) { dfr.forced++; dfr_step(1); }
             /* asleep / paused: the link fully down once the banner is out, no warm
              * idle (a suspend or another panel owner follows) */
-            if (eng) epd_stream_park(eng, pol.state == S_ASLEEP || pol.state == S_PAUSED);
+            if (pbe) pbe->ops->sleep(pbe, pol.state == S_ASLEEP || pol.state == S_PAUSED);
             /* gamma/ink (daemon side); the policy's settings are applied again: harmless */
             apply_cmd(cmd);
             live_note(cmd);
@@ -5024,8 +5279,8 @@ int main(int argc, char **argv)
             wl_check_active();
             pol_recut(&pol, now_ms(), &out);
         }
-        if (eng && epd_stream_levels_lost(eng)) {   /* the GPU hung with the engine state on it */
-            fprintf(stderr, "glassine-epdd-desktop: panel levels lost with the GPU: full flash\n");
+        if (pbe && pbe->ops->lost(pbe)) {     /* (the engine: the GPU hung with its state on it) */
+            fprintf(stderr, "glassine-epdd-desktop: the panel may not show the picture: full flash\n");
             pol.want_full = 1;
         }
         touch_recheck();
@@ -5043,7 +5298,9 @@ int main(int argc, char **argv)
             ink_new.n = 0;
             pthread_mutex_unlock(&buf_mu);
             for (int i = 0; i < nb.n; i++) pol_inked(&pol, nb.b[i], now_ms());
+#ifdef EPDD_ENGINE
             bh_sweep();                         /* brushes the strokes let go of */
+#endif
             if (pen_input_ms > pen_input_seen) { pen_input_seen = pen_input_ms; pol_input(&pol, pen_input_seen); boost(); }
         }
         int inking = pen_inking;
@@ -5113,9 +5370,15 @@ int main(int argc, char **argv)
             /* app profile (E-ink Center): the window under the largest changed
              * rect; after a touch gesture its "touch" mode wins */
             int burst_dither = -1;          /* (the app's dither=) */
-            if (in.ch.n) {
-                box big = in.ch.b[0];
-                for (int i = 1; i < in.ch.n; i++) if (box_area(in.ch.b[i]) > box_area(big)) big = in.ch.b[i];
+            /* a said flash in this read: painted even where nothing changed (the
+             * app's full refresh). Part of it held back: that read flashes */
+            box flash = epd_said_flash(&said, pend.b, pend.n);
+            int flash_held = !box_empty(epd_said_flash(&said, dfr_hold.b, dfr_hold.n)) || !box_empty(epd_said_flash(&said, dfr_holdt.b, dfr_holdt.n));
+            if (flash_held) flash = (box){0};
+            if (in.ch.n || !box_empty(flash)) {
+                box big = flash;
+                if (box_empty(big))
+                    for (int i = 0; i < in.ch.n; i++) if (box_area(in.ch.b[i]) > box_area(big)) big = in.ch.b[i];
                 const profile *pr = &defprof;
                 pr = wl_profile_at(big, &in.pwin);
                 /* the motion estimate (epd-motion): moving = a run; the app's
@@ -5136,7 +5399,13 @@ int main(int argc, char **argv)
                 in.always = pr->always;
                 in.pages = pr->pages;
                 in.content = said_at(big);
-                if (verbose && in.content) fprintf(stderr, "content: the app said %s (%d,%d-%d,%d)\n", in.content == CONTENT_PAGE ? "page" : "motion",
+                /* an app that says a flash once says them all: pages=on counts none for it (a number of the person's own stays) */
+                static char flasher[sizeof pr->match];
+                if (in.content == CONTENT_FLASH && pr->pages) memcpy(flasher, pr->match, sizeof flasher);
+                in.own_flash = pr->pages == PAGES_FLASH && *flasher && !strcmp(flasher, pr->match);
+                if (flash_held && in.content == CONTENT_FLASH) in.content = CONTENT_PAGE;
+                in.flash = flash;
+                if (verbose && in.content) fprintf(stderr, "content: the app said %s (%d,%d-%d,%d)\n", epd_said_name(in.content),
                                                    said.b.x0, said.b.y0, said.b.x1, said.b.y1);
                 if (pr == &shellprof) {         /* the bar, a shell popup: never motion */
                     in.calm = 1;
@@ -5150,7 +5419,7 @@ int main(int argc, char **argv)
                                      pr->match, tch ? " (touch)" : "", pr->always ? " (always in motion)" : pr->pages ? " (pages)" : "", pm_name(in.pm), in.pwin.x0, in.pwin.y0, in.pwin.x1, in.pwin.y1,
                                      ms == MO_MOVING ? "moving" : ms == MO_PRESS ? "press" : "still", mv, sh, sc, measured ? "" : ", not measured");
             }
-            pol.melt = __atomic_load_n(&epd_settle_melt, __ATOMIC_RELAXED);
+            pol.melt = SETTLE_MELTS;
             int how = pol_burst(&pol, &in, &out);
             double tm4 = MP_ON ? tsec() : 0;
             MADD(MF_POLICY, (tm4 - tm3) * 1e3);
@@ -5174,12 +5443,14 @@ int main(int argc, char **argv)
             pthread_mutex_unlock(&buf_mu);
             double tm7 = MP_ON || drive_prof == 1 ? tsec() : 0;
             MADD(MF_COMMIT, (tm7 - tm6) * 1e3);
+#ifdef EPDD_ENGINE
             if (drive_prof == 1) {              /* the sends below carry the end-to-end stamps */
                 double org[EPD_ORG_N] = { first_dmg_t, mo_fence_t >= first_dmg_t ? mo_fence_t : 0,
                                           mo_ing_t >= first_dmg_t ? mo_ing_t : 0, tm2, tm7 };
                 if (first_dmg_t <= 0) org[1] = org[2] = 0;
                 epd_stream_set_origin(org);
             }
+#endif
             dz_prep_drop();
             for (int i = 0; i < pend.n; i++) fbuf_put(fr[i].g);
             if (verbose && left) fprintf(stderr, "DU: %ld grey pixels deferred to the GC16 cleanup\n", left);
@@ -5190,7 +5461,9 @@ int main(int argc, char **argv)
             } else
                 run_actions(&out);
             out.n = 0;
+#ifdef EPDD_ENGINE
             if (drive_prof == 1) epd_stream_set_origin(NULL);
+#endif
             if (MP_ON) {
                 double te = tsec();
                 mcur[MF_SEND] += (float)((te - tm8) * 1e3);
@@ -5210,7 +5483,8 @@ int main(int argc, char **argv)
         } else if (st != STEP_NONE && !held) pend.n = 0;   /* held: the damage waits for the settled read */
         for (int i = 0; i < dfr_hold.n; i++) list_add(&pend, dfr_hold.b[i]);   /* (the damage held for dfr: read once its area is free) */
         for (int i = 0; i < dfr_holdt.n; i++) list_add(&tapd, dfr_holdt.b[i]);
-        if (st != STEP_NONE && !held) said.kind = 0;        /* (painted, or void: the next frames say for themselves) */
+        if (st != STEP_NONE && !held && box_empty(epd_said_flash(&said, dfr_hold.b, dfr_hold.n)))
+            epd_said_painted(&said, dfr_holdt.b, dfr_holdt.n);
         /* the pointer where it is now (after the burst: its reads had the stamp) */
         int ptr_t = wl ? ptr_step(now_ms()) : -1;
         if (wl && ptr_mode && ptr.img && !ptr_vis && !inking && pen_ago < PTR_PEN_MS) ptr_t = (int)(PTR_PEN_MS - pen_ago);
@@ -5235,7 +5509,7 @@ int main(int argc, char **argv)
             epd_wl_next(wl);
         }
 
-        struct pollfd pf[5 + ACT_MAX] = { { ctl, POLLIN, 0 }, { pen_pipe[0], POLLIN, 0 } };
+        struct pollfd pf[6 + ACT_MAX] = { { ctl, POLLIN, 0 }, { pen_pipe[0], POLLIN, 0 } };
         int npf = 2;
         if (touch_fd >= 0) pf[npf++] = (struct pollfd){ touch_fd, POLLIN, 0 };
         for (int i = 0; i < act_n; i++) pf[npf++] = (struct pollfd){ act_fd[i], POLLIN, 0 };
@@ -5243,6 +5517,7 @@ int main(int argc, char **argv)
             int wfd[2], nw = epd_wl_fds(wl, wfd);
             for (int i = 0; i < nw; i++) pf[npf++] = (struct pollfd){ wfd[i], POLLIN, 0 };
         }
+        if (pbe && pbe->ops->fd && pbe->ops->fd(pbe) >= 0) pf[npf++] = (struct pollfd){ pbe->ops->fd(pbe), POLLIN, 0 };
         if (ctl < 0) pf[0].fd = -1;
         pol_engine(&pol, eng_wait(&pend));
         /* (held damage waits for the settle: settle_timeout wakes it, not a 0 ms coalesce) */
@@ -5254,8 +5529,11 @@ int main(int argc, char **argv)
             if (rt >= 0 && (timeout < 0 || rt < timeout)) timeout = rt > COALESCE_MS ? rt : COALESCE_MS;
         }
         if (timeout < 0 || timeout > 5000) timeout = 5000;
+        int pt = pbe && pbe->ops->timeout ? pbe->ops->timeout(pbe, now_ms()) : -1;
+        if (pt >= 0 && pt < timeout) timeout = pt;
         int bt = boost_tick();
         if (bt >= 0 && bt < timeout) timeout = bt;
+#ifdef EPDD_ENGINE
         if (mixtick_r.w && eng) {           /* (mixtick=, a test) */
             int64_t t = now_ms();
             if (t >= mixtick_at) {
@@ -5264,6 +5542,7 @@ int main(int argc, char **argv)
             }
             if (mixtick_at - t < timeout) timeout = (int)(mixtick_at - t);
         }
+#endif
         int stt = settle_timeout(now_ms());
         if (stt >= 0 && stt < timeout) timeout = stt;
         if (ptr_t >= 0 && ptr_t < timeout) timeout = ptr_t;

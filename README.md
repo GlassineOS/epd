@@ -18,6 +18,9 @@ track of what the panel shows.
 | `src/epd-drm.c` | streams drive frames to the panel through DRM (mainline kernel) |
 | `src/epd-gpu.c`, `src/epd-stagger.c` | the engine's passes on the GPU (EGL / GLES compute) and the staggered fast steps |
 | `src/epd-policy.c`, `src/epd-motion.c` | the refresh policy: which mode, when to clean up, motion |
+| `src/epd-backend.h`, `src/epd-be-engine.h` | the panel back end boundary, and the engine behind it ([Back ends](#back-ends)) |
+| `src/epd-ctrl.h`, `src/epd-be-ctrl.h` | a panel with its own display controller: the device interface and the back end over it |
+| `src/epd-ctrl-mxc.h`, `src/epd-ctrl-sim.h`, `src/epd-mxc-uapi.h` | the i.MX EPDC's ioctls (a copy of GlassineOS/linux's header) and a simulated controller |
 | `src/epd-ingest.c`, `src/epd-wl.c` | frame ingest from the Wayland compositor's e-ink output backend |
 | `src/epd-brush.c` | pen preview brushes |
 | `src/epd-penstyle.c` | the user's default pen ink: the `@pen*` globals of `eink.conf` -> a brush (a brush that tapers at the start of a stroke, charcoal's mask of full-ink specks) |
@@ -48,8 +51,38 @@ and `glassine-epd-show` let `GLASSINE_EPDD_WBF` override the waveform and run on
 defaults without the file; `glassine-epdd` needs the file (`-c PATH` names another one,
 default `/etc/glassine/epd.conf`; `-s PATH` the socket, default `/dev/socket/glassine-epd`;
 it exits with 1 if the file can't be loaded: [`docs/daemon-options.md`](docs/daemon-options.md)). The engine itself is still
-built for one panel geometry (1872 × 1404, `src/epd-engine.h`); making that a runtime
-setting is open work.
+built for one panel geometry (1872 × 1404, `src/epd-engine.h`): the desktop daemon
+refuses another size with a message naming both. The engine-less build takes its size
+from the file, up to 1872 × 1404.
+
+## Back ends
+
+The desktop daemon's rules (when to update, how, when to clean up) sit above a panel
+back end ([`specs/001-panel-back-ends`](specs/001-panel-back-ends/spec.md)). `make`
+builds it with the engine; `make glassine-epdd-desktop-ctrl` builds it for a panel
+with a controller of its own, without engine, GPU or pen code, and `make install-ctrl`
+installs that one as `glassine-epdd-desktop`; `make check-ctrl` tests it.
+
+The controller build names its back end with `backend=` in `epd.conf` (`mxc-epdc`, the
+default it holds; `sim` only in test builds) and takes `rotation=ccw` or `cw` (the
+latter turned by 180 degrees). The controller drives whole updates: of the pen, the
+drive, the GPU and the ingest settings it has none, and answers each in its log
+(`...: not a setting of this panel`). `settle=melt` (default) settles a picture into
+four greys without a flash where the controller has that mode, `settle=gc16` into
+sixteen. It starts with `debounce_ms=0` (a change goes to the panel at once) and
+`a2=any` (its fastest black and white mode over greys too); `eink.conf` and the control
+FIFO can set both.
+
+## Per-app settings
+
+The per-app lines of `/etc/glassine/eink.conf` (`MATCH mode=... touch=... pages=...`)
+and their rules are the same for every back end; KOReader's window class is `luajit`.
+For example `luajit mode=auto touch=fast pages=on`. A build without the engine says
+what it can do in `/run/glassine-epdd-desktop.caps`, after `backend=NAME`: one
+`key=value,value` line per per-app key (an empty value: the panel has no such thing;
+today `ink`, `brush`, `eraser`, `paint`, `curve`), and one `@key=VALUE` line per
+`eink.conf` global it reads, VALUE being what holds without such a line. Settings shows
+no control the file doesn't list. No file means everything is there (the engine build).
 
 ## Runtime interfaces
 
@@ -61,6 +94,7 @@ Other components depend on these names; changing one is a coordinated change.
 | `/run/glassine-epd.sock` | sway's glassine-epd output backend (`src/glassine-epd-output-proto.h`); root:video 0660 (the panel group; 0600 if there is no such group or the chown to it fails), and only root, the daemon's own user or a member of that group is accepted (SO_PEERCRED; "member" by the group database: the peer's primary group, or a group listing its user, since SO_PEERCRED carries no supplementary groups). Buffer and cursor memfds must be sealable against shrinking (`F_SEAL_SHRINK`, added by the daemon if the sender allowed sealing) and at least as large as the buffer, or the buffer is refused |
 | `/run/glassine-epdd-desktop.ctl` | control FIFO of the desktop daemon (settings, shell, tests); root:video 0660 (the panel group), so its writers must be in it. The commands are in [`docs/control-fifo.md`](docs/control-fifo.md) and, in full, in the help comment at the top of `src/glassine-epdd-desktop.c` (from "FIFO commands"); the knobs' control names are in `src/epd-knobs.h` |
 | `/run/glassine-epdd-desktop.levels`, `.classes`, `-frames.csv` | status files of the desktop daemon |
+| `/run/glassine-epdd-desktop.caps` | written by the engine-less build only: what `eink.conf` can do on this panel ([Per-app settings](#per-app-settings)); for Settings |
 | `/run/glassine-epdd-prof/` | the only place a control line (`main_prof_csv=`, `drive_prof_csv=`) may write to, and where `shot` and `dcmap` put their PGMs: root-owned, 0750 the panel group, files 0640. A path outside it is refused |
 | `/etc/glassine/eink.conf` | per-application refresh profiles, and the globals; among them the default pen ink (`@pen=pen\|brush\|charcoal\|calligraphy\|default`, `@pen_width=MM`, `@pen_soft=PCT`, `@pen_density=PCT`, `@pen_nib=PCT`, `@pen_angle=DEG`; `src/epd-penstyle.h`), written by Settings' Pen page: the preview brush where neither the app nor its own profile line names one |
 | `/etc/glassine/epd.conf` | the device adapter (`panel_width_mm`, optional: the pen width's px per mm) |
@@ -72,6 +106,7 @@ Other components depend on these names; changing one is a coordinated change.
 ```sh
 make                      # the programs (C compiler, libdrm; the desktop daemon also EGL)
 make check                # host tests; GPU tests skip without a render node
+make check-ctrl           # the policy and the controller build's tests only
 WBF=panel.wbf make check  # also the tests that need a real panel's waveform
 ```
 

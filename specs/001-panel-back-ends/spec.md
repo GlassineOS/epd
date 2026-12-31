@@ -93,7 +93,18 @@ running. It tries again at a bounded rate and never leaves the panel's high volt
   a back end that can cut a drive short. The Note Air's engine MUST keep this record, and
   the repairs based on it, unchanged.
 - **FR-004c**: A back end whose controller always plays a drive to its end keeps no such
-  record. It cleans by area, and the balance rests on the maker's waveform.
+  record. It cleans by area, and the balance rests on the maker's waveform. Such a panel
+  shows a change at once and takes its time for the rest:
+  - a changed page of an app that replaces its pages (`pages=`) turns black and white at
+    once, without waiting for more changes, and over greys too where the controller can
+    push what that leaves;
+  - its greys come once no further page has turned for `page_quiet` ms, or, while leafing (pages under 0.7 s apart), for
+    the last gap and 0.25 s more: one rule for every panel, only `page_quiet` differs (0 with the engine);
+  - every Nth page (the app's `pages=N`) is followed, at that rest, by a full refresh of the
+    whole panel, and the pages count anew from that refresh.
+
+  These are the build's starting settings (`debounce_ms=0`, `a2=any`); the device's settings
+  and the control commands can change them. (Amended 2026-12-28.)
 
 ### Size and settings
 
@@ -116,6 +127,11 @@ running. It tries again at a bounded rate and never leaves the panel's high volt
 
 ### Removed
 
+- **FR-016**: A daemon with such a back end MUST say at start, in
+  `/run/glassine-epdd-desktop.caps`, which `eink.conf` settings have an effect on this panel:
+  the per-app keys with their values, and each whole-panel setting it reads as `@key=` with the
+  value that holds while `eink.conf` has no such line. Settings shows no other control. The
+  engine build writes no file.
 - **FR-012**: Reading the screen from an X11 session and the interface of the Note Air's
   original kernel are removed, with their settings, documentation and tests. A device's
   settings or a command that still names one MUST get a clear message, not silence.

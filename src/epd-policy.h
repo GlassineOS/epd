@@ -172,6 +172,10 @@ enum { BUSY_AUTO = 0, BUSY_ON = 1, BUSY_OFF = 2 };
 #define RUN_FLOOR_MS 24         /* pace=engine: bursts at least this far apart (two drive frames) */
 #define ENG_HOLD_MAX_MS 1500    /* pace=engine: a run's quiet starts when the engine is free, at most this long after the last damage */
 #define ENG_PACE_MAX_MS 1000    /* pace=engine: the engine's wait holds a read at most this long after the last one */
+#define PAGE_FAST_MS 700        /* page_turn=melt: a page this soon after the last one is leafing. Its greys (0.45 s of
+                                 * panel and more) would hold up the next page, so they wait for a rest: ... */
+#define PAGE_REST_MS 250        /* ... the gap between the last two pages and this much more */
+#define PAGE_QUIET_MS 600       /* page_quiet of a panel with its own controller */
 #define POPUP_MS 1000           /* a popup mapped or gone this recently: no debounce, no flash, black/white first (hinted) */
 #define GTW ((1404 + GTILE - 1) / GTILE)
 #define GTH ((1872 + GTILE - 1) / GTILE)
@@ -180,7 +184,7 @@ enum { BUSY_AUTO = 0, BUSY_ON = 1, BUSY_OFF = 2 };
 enum { WF_DU = 1, WF_GC16 = 2, WF_DU4 = 3 };   /* WF_DU4: engine only (motion=adaptive) */
 /* partial / full-screen flash / flash of just the area (the driver widens every
  * flashing update to the whole panel: glassine-epdd-desktop does M_AREA as two partials) */
-enum { M_PART = 0, M_SCREEN = 1, M_AREA = 2 };
+enum { M_PART = 0, M_SCREEN = 1, M_AREA = 2, M_ALL = 3 };     /* M_ALL: every pixel of the area, changed or not */
 enum { A_SEND, A_GRAB, A_GRAB_ALL, A_CUT, A_BANNER };
 /* A_GRAB: copy X's pixels of b into the panel buffer (changed ones);
  * A_GRAB_ALL: every pixel of b; A_SEND: SEND_UPDATE b with wf/mode;
@@ -290,6 +294,13 @@ typedef struct {
     int ink_clean;              /* ink_clean=damage (1, default): see INK_DEBT_PAUSE_MS; =stroke (0): a
                                  * GC16 partial after every stroke (the old behaviour) */
     int page_melt;              /* page_turn=melt|gc16 (pages= apps): 1 a cut black/white step, the melt behind it; 0 one GC16 partial */
+    int page_quiet;             /* page_quiet=MS: the greys of a page turned calmly wait this long too; 0: right behind it */
+    int page_whole;             /* a waiting page's flash takes the whole panel (a controller's M_AREA drives only what
+                                 * changed, and what pages left stands in pixels that did not, the margins too) */
+    int64_t page_t;             /* the last page's paint */
+    int page_wait, page_rest;   /* pages' greys wait, for this rest */
+    box page_box;               /* ... where those pages were */
+    int page_flash, page_all;   /* ... and end in a flash, one the app asked for: every pixel of its area (M_ALL) */
     int popup_dither;           /* fast_exact's DU: 1 dithered greys (popupdu=dither, default), 0 thresholded (popupdu=bw) */
     double du_max, flash_min;
     int adaptive;               /* motion=adaptive (engine only: has_engine) */
@@ -389,23 +400,39 @@ typedef struct {
  * calm: the shell's own surfaces (bar, popups): never motion — no press, no run,
  * no still floor; small changes a thresholded DU (cleaned later), large a GC16 partial;
  * pages: the app's pages= (see PAGES below; 0 = off);
- * content: what the app said the frames of this burst are (CONTENT_*, see below; 0 = nothing) */
-typedef struct { int64_t now; boxlist ch; box pwin; int pm; int moving; double speed; int busy; int dither; int always; int pages; int calm; int content; } burst_in;
+ * content: what the app said the frames of this burst are (CONTENT_*, see below; 0 = nothing);
+ * flash: with CONTENT_FLASH, the area that frame damaged, changed or not (else empty);
+ * own_flash: this app says its flashes itself: none after every Nth page */
+typedef struct { int64_t now; boxlist ch; box pwin; int pm; int moving; double speed; int busy; int dither; int always; int pages; int calm; int content; box flash; int own_flash; } burst_in;
 /* content hints (glassine_ink_surface_v1.set_content, through sway's FRAME): the app
  * says what a frame is, so nothing has to be found out from the frames. The policy
  * decides no UI question here: what is a page is the app's call.
- * CONTENT_PAGE the frame replaces the page and is complete: no debounce hold
- * (pol_damage_said), never a run or a press; ONE GC16 partial of what changed,
- * whatever its size, and as with pages= every Nth large one flashes (the app's
- * pages=N, else PAGES_FLASH). Inside a run's window it is the run's end picture:
- * the run's cleanup takes it (one refresh, the cleanup's rules).
+ * All of PAGE, FLASH and UI: no debounce hold (pol_damage_said), never a run or
+ * a press.
+ * CONTENT_PAGE the frame replaces the page and is complete. In a pages= app with
+ * page_turn=melt (see PAGES below) it is painted as a page nobody said anything
+ * about, whatever its size, and counts towards pages=N. With settle=melt and no
+ * pages=: black and white, then the melt. Else ONE GC16 partial of what changed,
+ * whatever its size, and every Nth large one flashes (the app's pages=N, else
+ * PAGES_FLASH). Inside a run's window it is the run's end picture: the run's
+ * cleanup takes it (one refresh, the cleanup's rules).
+ * CONTENT_FLASH a page that asks for the flash which clears earlier pages'
+ * traces: every pixel of the area it said (burst_in.flash, clipped to the window)
+ * and of what changed is driven (M_ALL), whether it changed or not; a frame that
+ * changes nothing flashes too (only this kind). Behind the cut step where pages
+ * melt; with the greys where those wait (nothing changed and no greys waiting: at
+ * once). The pages= count starts anew. Inside a run's window: the run's cleanup,
+ * then the frame with its flash.
+ * CONTENT_UI the app's controls changed: painted as the shell's calm surfaces
+ * (small: a DU; large: no flash), no page, not counted. Inside a run's window it
+ * ends the run, a finger's run too: the app says this is no motion.
  * CONTENT_MOTION a step of a movement the app drives: a run burst (the existing run:
  * the speed ladder, the stagger, its cleanup after the quiet), with no finger or
  * measured shift needed. The first burst in that run's window that is no such
  * step ends the run at once, as its end picture (no wait for the quiet).
  * Not with burst=du or a quality app (auto_paint), nor in an app forced to one paint
  * (still=range above GC16): those keep their own rule. The ink row comes first. */
-enum { CONTENT_NONE = 0, CONTENT_PAGE = 1, CONTENT_MOTION = 2 };
+enum { CONTENT_NONE = 0, CONTENT_PAGE = 1, CONTENT_MOTION = 2, CONTENT_FLASH = 3, CONTENT_UI = 4 };
 /* pages=on|N (an app's eink.conf line, default off; KOReader, from a host study
  * of its frames): an app that REPLACES its page rather than moving it. A swipe
  * page turn kept epd-motion "moving" for MO_HOLD_MS on the finger alone, and a
@@ -415,7 +442,9 @@ enum { CONTENT_NONE = 0, CONTENT_PAGE = 1, CONTENT_MOTION = 2 };
  * - a GC16 in flight or busy content (busy=auto) starts no run without a shift
  * - a large change (>= flash_min) is a GC16 partial, no flash; every Nth one
  * (pages=N, on = PAGES_FLASH) flashes, to clear the partials' ghosts
- * A pan or scroll (a measured shift) runs as before.
+ * A pan or scroll (a measured shift) runs as before. What the app says about a
+ * frame (CONTENT_* above) goes with this: a said page is such a page change,
+ * a said flash one with the flash, ui no page at all
  * page_turn=melt (the daemon's default; pol_init's is gc16): the large change
  * is shown by a cut A2 step first (~0.1 s, the text readable), the melt right
  * behind it brings the greys, as at a run's end; the Nth one's flash comes
@@ -469,7 +498,7 @@ void pol_engine(policy *p, int wait_ms);
 /* the first finger: down, and its speed in screen heights/s (0 = not moving) */
 void pol_finger(policy *p, int64_t now, int down, double v);
 void pol_damage(policy *p, int64_t now);                        /* X reported damage */
-/* damage the app said what it is (CONTENT_PAGE / CONTENT_MOTION for all of it): as
+/* damage the app said what it is (a CONTENT_* for all of it): as
  * pol_damage, but it starts no debounce hold (the app says the frame is meant) */
 void pol_damage_said(policy *p, int64_t now);
 void pol_input(policy *p, int64_t now);                         /* touch / pen / key: is active */

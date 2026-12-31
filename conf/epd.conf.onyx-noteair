@@ -6,6 +6,8 @@
 panel_width=1872
 panel_height=1404
 rotation=ccw
+# a colour panel (yes|no); read by programs that draw, not by the daemons yet
+panel_color=no
 # the panel's waveform: the device seed's copy (glassine-device-seed, in glassine-deploy)
 waveform=/run/glassine/device/waveform.wbf
 # the panel temperature: the battery's, in tenths of a degree (no sensor at the panel)
