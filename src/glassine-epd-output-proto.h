@@ -112,6 +112,7 @@
 #define GLASSINE_EPD_HINT_MOTION 2u              /* a step of a movement the app drives: a run */
 #define GLASSINE_EPD_HINT_FLASH 3u               /* a page, and the full refresh that clears earlier pages' traces */
 #define GLASSINE_EPD_HINT_UI 4u                  /* the app's controls changed: no page, no motion, no full refresh */
+#define GLASSINE_EPD_HINT_FOLLOW 5u              /* a step of what follows the hand: a run that stays fast at any speed */
 /* CURSOR_IMG's format: the frames' layout the sprite and positions are in */
 #define GLASSINE_EPD_CUR_PORTRAIT 0u             /* XRGB frames: portrait */
 #define GLASSINE_EPD_CUR_PANEL 1u                /* the grey output: R8 frames in panel order */

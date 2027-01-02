@@ -35,6 +35,7 @@ static void beng_update(epd_backend *b, const epd_be_update *u)
                (melt ? EPD_MODE_A2LEN(EPD_MELT, rail_n) | (u->flags & EPD_UPD_CALM ? EPD_MODE_DIRECT : 0) : EPD_GC16) :
                u->cut == EPD_CUT_DIRECT ? EPD_DU | EPD_MODE_DIRECT :
                e->a2 || u->cut ? EPD_MODE_A2LEN(EPD_A2_OR_DU, u->cut) : EPD_DU;
+    if (u->wave == EPD_WAVE_FAST && (u->flags & EPD_UPD_GREYINK)) mode = EPD_GREYINK;
     /* EPD_FULL_CHANGED: a flash of just the pixels that need one (epd_submit full 2) */
     epd_rect r = beng_rect(u->a);
     int full = u->full == EPD_FULL_CHANGED ? 2 : u->full == EPD_FULL_ALL;

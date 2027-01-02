@@ -303,6 +303,8 @@
  * MS ms (default 1000; a GC16 on the panel takes ~0.9 s, so at 1 s the
  * engine is rarely idle: 3000 leaves it gaps) (an exact update that drives every pixel of it, the
  * content unchanged; beside a scroll it makes mixed frames). Default off; not kept by a reexec
+ * stagger_keep=on|off a grey pixel that stays grey is left alone when something moves beside it: the
+ * fast steps know only black and white, and turned every grey of a changed box to dots (default on; live, from the next line that joins)
  * lane_par_lines=N the stagger's target phase in parts on the worker pool when it
  * places N lines or more (16-px lines with WANT, fresh arms and
  * new targets; default 2048; 0 = one part always; live). The
@@ -582,6 +584,7 @@
 #include "epd-brush.h"
 #include "epd-penstyle.h"
 #include "epd-inkarea.h"
+#include "epd-greyink.h"
 #endif
 #include "epd-profpath.h"
 #include "epd-group.h"
@@ -730,6 +733,7 @@ static int dz_reuse;                    /* dizzy_reuse (see dz_take) */
 static uint8_t *dz_pg, *dz_pd;
 #ifdef EPDD_ENGINE
 static void ink_halo_set(int on);
+static void ink_grey_set(int on);   /* 0 off, 1 on, 2 tone */
 #endif
 static int dz_set_threads(int n);      /* (dizzy_threads=, after dzj below) */
 /* main_nice= / main_slice=: the main loop's weight and slice (see the list above).
@@ -1030,6 +1034,9 @@ static void apply_cmd(const char *cmd)
     if (strstr(cmd, "ink=apps")) ink_mode = 1;
     if (strstr(cmd, "ink_halo=on")) ink_halo_set(1);
     if (strstr(cmd, "ink_halo=off")) ink_halo_set(0);
+    if (strstr(cmd, "ink_grey=on")) ink_grey_set(1);
+    if (strstr(cmd, "ink_grey=off")) ink_grey_set(0);
+    if (strstr(cmd, "ink_grey=tone")) ink_grey_set(2);
     if (strstr(cmd, "ingest_view=on")) ingest_view = 1;
     if (strstr(cmd, "ingest_view=off")) { ingest_view = 0; wl_view_off(); }
     if (strstr(cmd, "ingwait=on")) ingest_wait = 1;
@@ -1229,7 +1236,7 @@ static int eng_wait_box(box b)
 static int send_a2len;          /* send: the A2 cut of the update being sent (0 = none) */
 static int send_gcf;            /* send: a GC16's SEND_* bits (epd-policy.h) */
 static int send_sleep;          /* send: the sleep screen's full refresh (epd_submit full 3: dc_pay_sleep) */
-static __thread int send_ink;   /* send: a pen piece (the engine's ink first: epd_stream_submit_ink) */
+static __thread int send_ink;   /* send: a pen piece (the engine's ink first: epd_stream_submit_ink); 2: in greys */
 static epd_wl *wl;                 /* (defined with the wl source below) */
 /* ahead=predict: ms until sway should be answered (<= 0: now) — the next read
  * minus how long sway likely takes to deliver after DONE */
@@ -1263,7 +1270,7 @@ static void be_update(const struct panel_update *u)
         .cut = send_a2len,
         .full = u->update_mode == 2 ? EPD_FULL_CHANGED : u->update_mode == 1 ? EPD_FULL_ALL : EPD_FULL_NONE,
         .flags = (send_gcf & SEND_MELT ? EPD_UPD_SETTLE : 0) | (send_gcf & SEND_CALM ? EPD_UPD_CALM : 0) |
-                 (send_gcf & SEND_WFLASH ? EPD_UPD_WFLASH : 0) | (send_ink ? EPD_UPD_INK : 0) | (send_sleep ? EPD_UPD_SLEEP : 0),
+                 (send_gcf & SEND_WFLASH ? EPD_UPD_WFLASH : 0) | (send_ink ? EPD_UPD_INK : 0) | (send_ink == 2 ? EPD_UPD_GREYINK : 0) | (send_sleep ? EPD_UPD_SLEEP : 0),
     };
     pbe->ops->update(pbe, &n);
     tm.submit += tsec() - t0;
@@ -1309,9 +1316,9 @@ static void send(box b, int wf, int mode, int n)
 }
 /* the pen thread's ink: a DU marked as a pen piece */
 #ifdef EPDD_ENGINE
-static void ink_send(box b)
+static void ink_send(box b, int greys)
 {
-    send_ink = 1;
+    send_ink = greys ? 2 : 1;
     send(b, WF_DU, M_PART, 0);
     send_ink = 0;
 }
@@ -2581,7 +2588,8 @@ typedef struct {
 static inkbh ink_bh[INK_NBH], ink_disc_h[2];   /* [0] pen, [1] eraser */
 /* one pen end of a mask slot: the brush (NULL: no preview) + the line's
  * diameter range / pressure exponent. Immutable once in a slot. */
-typedef struct { inkbh *h; float dmin, dmax, exp; int gate; } inkend;   /* gate: INK_START_* px (0 = INK_START_PX) */
+typedef struct { inkbh *h; float dmin, dmax, exp; int gate; inkbh *g; int gx, gy; } inkend;   /* gate: INK_START_* px (0 = INK_START_PX);
+                                                                * g: the canvas's paper (NULL: none), gx, gy: where it lies (epd-brush.h) */
 typedef struct { inkend tip, rub; } inkslot;
 static int brush_id_ok(const char *s)
 {
@@ -2590,6 +2598,8 @@ static int brush_id_ok(const char *s)
 }
 static void bh_hold(inkbh *h) { if (h && !h->perm) __atomic_add_fetch(&h->refs, 1, __ATOMIC_ACQ_REL); }
 static void bh_drop(inkbh *h) { if (h && !h->perm) __atomic_sub_fetch(&h->refs, 1, __ATOMIC_ACQ_REL); }
+static void end_hold(const inkend *e) { bh_hold(e->h); bh_hold(e->g); }
+static void end_drop(const inkend *e) { bh_drop(e->h); bh_drop(e->g); }
 /* free what nobody holds any more (main thread) */
 static void bh_sweep(void)
 {
@@ -2653,15 +2663,17 @@ static inkbh *bh_put(const char *id, const uint8_t *buf, size_t len, float taper
 /* the brush file of a valid id: cached, else read + prepared (main thread
  * only, at "ink end"); NULL when missing or bad (that id then falls back to
  * the line's disc, logged once while it stays cached) */
-static inkbh *bh_get(const char *id)
+static void ink_acc_need(const epd_brush *b);
+static inkbh *bh_get(const char *id, int grain)
 {
     int64_t now = now_ms();
     inkbh *hit, *fr;
     if (bh_find(id, now, &hit, &fr)) return hit;
     if (!fr) { vlog("ink brush %s: no free handle, disc\n", id); return NULL; }
     char path[64], err[96] = "";
-    snprintf(path, sizeof path, NB_DIR "/%s.brush", id);
-    static uint8_t buf[NB_HDR + NB_MAXTIP * NB_MAXTIP * NB_MAXVAR];
+    snprintf(path, sizeof path, NB_DIR "/%s.%s", id, grain ? "grain" : "brush");
+    static uint8_t buf[NB_GHDR + NB_MAXGRAIN * NB_MAXGRAIN];     /* (the larger of the two kinds) */
+    _Static_assert(sizeof buf >= NB_MAXFILE, "a brush file fits");
     size_t len = 0;
     struct stat st;
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
@@ -2682,9 +2694,9 @@ static inkbh *bh_get(const char *id)
         char got[17];
         epdb_id(buf, len, got);
         if (strcmp(got, id)) snprintf(err, sizeof err, "content id %s", got);
-        else b = epdb_load(buf, len, err, sizeof err);
+        else b = grain ? epdb_load_grain(buf, len, err, sizeof err) : epdb_load(buf, len, err, sizeof err);
     }
-    if (!b) vlog("ink brush %s: %s (the line's disc instead)\n", id, err[0] ? err : "rejected");
+    if (!b) vlog("ink %s %s: %s (%s)\n", grain ? "grain" : "brush", id, err[0] ? err : "rejected", grain ? "no paper" : "the line's disc instead");
     else vlog("ink brush %s: loaded (%zu bytes, kind %d)\n", id, len, epdb_kind(b));
     return bh_fill(fr, id, b, now);
 }
@@ -2730,7 +2742,7 @@ static int npens;
 
 static void pen_scan(void)
 {
-    for (int i = 0; i < npens; i++) { close(pens[i].fd); bh_drop(pens[i].br.h); pens[i].br.h = NULL; }
+    for (int i = 0; i < npens; i++) { close(pens[i].fd); end_drop(&pens[i].br); pens[i].br = (inkend){ 0 }; }
     npens = 0;
     DIR *d = opendir("/dev/input");
     if (!d) return;
@@ -3070,7 +3082,7 @@ static void wl_check_active(void)
 static ia_block ink_blk, ink_nblk;     /* the areas in force / being received */
 #define INK_MAXB 32
 /* sway's brushes, 1-based: the v2 numbers + the v3 brush file ids ("" none) */
-typedef struct { inkbrush v; char tip[17], rub[17]; } swbrush;
+typedef struct { inkbrush v; char tip[17], rub[17], grain[17]; int gx, gy; } swbrush;
 static swbrush ink_b[INK_MAXB + 1], ink_nb[INK_MAXB + 1];
 static int ink_nn = -1;                 /* receiving a block (-1: none) */
 static uint8_t ink_mask[2][INK_CW * INK_CH];   /* a brush slot per cell, 0 = no ink */
@@ -3109,7 +3121,7 @@ static brush user_pen_tip(char id[17])
     ps_build(&user_pen, (float)epd_adapter_px_per_mm(&adapter), panel_rot(), &pb);
     id[0] = 0;
     if (pb.custom) {
-        static uint8_t buf[NB_HDR + 64 * 64 * 16];
+        static uint8_t buf[NB_MAXFILE];
         size_t n = epdb_encode(&pb.desc, buf);
         if (n) {
             /* the id names the file; a taper is not in the file, so it goes into the hash (an app's
@@ -3152,13 +3164,13 @@ static inkbrush ink_brush_for(int sbr, const char *app, const char **tid, const 
 static inkend ink_end(brush v, const char *id)
 {
     if (id[0]) {
-        inkbh *h = bh_get(id);
-        if (h) return epdb_kind(h->b) == NB_NONE ? (inkend){ 0 } : (inkend){ h, v.wmin, v.wmax, v.exp };
+        inkbh *h = bh_get(id, 0);
+        if (h && epdb_kind(h->b) != NB_GRAIN) return epdb_kind(h->b) == NB_NONE ? (inkend){ 0 } : (inkend){ h, v.wmin, v.wmax, v.exp };
     }
     if (v.kind == BR_PEN || v.kind == BR_ERASE) return (inkend){ &ink_disc_h[v.kind == BR_ERASE], v.wmin, v.wmax, v.exp };
     return (inkend){ 0 };
 }
-static int inkend_eq(inkend a, inkend b) { return a.h == b.h && a.dmin == b.dmin && a.dmax == b.dmax && a.exp == b.exp && a.gate == b.gate; }
+static int inkend_eq(inkend a, inkend b) { return a.h == b.h && a.dmin == b.dmin && a.dmax == b.dmax && a.exp == b.exp && a.gate == b.gate && a.g == b.g && a.gx == b.gx && a.gy == b.gy; }
 
 /* does a rect ink: the app's own areas and regions (S 1/2), per-app ones with ink=on */
 static int ink_rect_inks(const ia_rect *r, void *data)
@@ -3175,7 +3187,7 @@ static void ink_rebuild(void)
     while (__atomic_load_n(&ink_hz, __ATOMIC_SEQ_CST) == nb + 1) sched_yield();   /* (ns: one slot read) */
     uint8_t *m = ink_mask[nb];
     inkslot *sl = ink_slot[nb];
-    for (int k = 1; k < ink_ns[nb]; k++) { bh_drop(sl[k].tip.h); bh_drop(sl[k].rub.h); }
+    for (int k = 1; k < ink_ns[nb]; k++) { end_drop(&sl[k].tip); end_drop(&sl[k].rub); }
     memset(m, 0, sizeof ink_mask[0]);
     int cells = 0, ns = 1;
     ia_owners(&ink_blk, ink_own[nb], INK_CW, INK_CH, ink_rect_inks, NULL);
@@ -3186,12 +3198,20 @@ static void ink_rebuild(void)
         const char *tid, *rid;
         inkbrush br = ink_brush_for(ir->br, ir->app, &tid, &rid);
         inkslot e = { ink_end(br.tip, tid), ink_end(br.rub, rid) };
+        if (ir->br > 0 && ir->br <= INK_MAXB && ink_b[ir->br].grain[0]) {
+            const swbrush *sw = &ink_b[ir->br];
+            inkbh *g = bh_get(sw->grain, 1);
+            if (g && epdb_kind(g->b) == NB_GRAIN) {
+                if (e.tip.h) e.tip.g = g, e.tip.gx = sw->gx, e.tip.gy = sw->gy, ink_acc_need(e.tip.h->b);
+                if (e.rub.h) e.rub.g = g, e.rub.gx = sw->gx, e.rub.gy = sw->gy, ink_acc_need(e.rub.h->b);
+            }
+        }
         if (ir->sdk) e.tip.gate = e.rub.gate = INK_START_SDK;   /* (an app's canvas: no buttons) */
         int k = 1;
         while (k < ns && !(inkend_eq(sl[k].tip, e.tip) && inkend_eq(sl[k].rub, e.rub))) k++;
         if (k == ns) {
             if (ns == 256) k = 1;       /* (never: <= INK_MAXR rects, 255 slots) */
-            else { sl[ns++] = e; bh_hold(e.tip.h); bh_hold(e.rub.h); }
+            else { sl[ns++] = e; end_hold(&e.tip); end_hold(&e.rub); }
         }
         box b = ir->b;
         vlog("  ink %s %d,%d %dx%d %s owner %d brush %d: %s %.1f-%.1f^%.2f eraser %s %.1f-%.1f^%.2f\n",
@@ -3220,7 +3240,7 @@ static void ink_release(void) { __atomic_store_n(&ink_hz, 0, __ATOMIC_RELEASE); 
 
 /* a contact's first report at portrait (px,py): does its stroke ink, and whose is it
  * (epd-inkarea.h: the start decides)? *e: the brush there for that end of the pen,
- * with a ref the caller drops (bh_drop) */
+ * with refs the caller drops (end_drop) */
 static int ink_start(int px, int py, int rubber, inkend *e, ia_owner *ow)
 {
     *e = (inkend){ 0 };
@@ -3236,7 +3256,7 @@ static int ink_start(int px, int py, int rubber, inkend *e, ia_owner *ow)
     int k = ink_mask[c][o], in = ia_start((uint8_t)k, ink_own[c][o], ink_okey[c], ow);
     if (in) {
         *e = rubber ? ink_slot[c][k].rub : ink_slot[c][k].tip;
-        bh_hold(e->h);
+        end_hold(e);
     }
     ink_release();
     return in;
@@ -3274,11 +3294,18 @@ static void ink_line_cmd(const char *l)
         if (sscanf(l, "ink brush %d %d %f %f %f %d %f %f %f%n", &k, &tk, &t0, &t1, &te, &rk, &r0, &r1, &re, &n) == 9 &&
             k > 0 && k <= INK_MAXB) {
             swbrush *sb = &ink_nb[k];
-            *sb = (swbrush){ { { (uint8_t)(tk & 3), t0, t1, te }, { (uint8_t)(rk & 3), r0, r1, re } }, "", "" };
-            /* v3: [tip=<id>] [rub=<id>] (anything else: ignored) */
+            *sb = (swbrush){ { { (uint8_t)(tk & 3), t0, t1, te }, { (uint8_t)(rk & 3), r0, r1, re } }, .tip = "" };
+            /* v3: [tip=<id>] [rub=<id>], v6: [grain=<id>,<ox>,<oy>] (anything else: ignored) */
             for (const char *t = l + n; *t; ) {
                 while (*t == ' ') t++;
                 size_t len = strcspn(t, " ");
+                char gid[17];
+                int gx, gy, ge = 0;
+                if (sscanf(t, "grain=%16[0-9a-f],%d,%d%n", gid, &gx, &gy, &ge) == 3 && (size_t)ge == len && brush_id_ok(gid) &&
+                    gx >= 0 && gy >= 0 && gx < NB_MAXGRAIN && gy < NB_MAXGRAIN) {
+                    memcpy(sb->grain, gid, 17);
+                    sb->gx = gx; sb->gy = gy;
+                }
                 char *dst = !strncmp(t, "tip=", 4) ? sb->tip : !strncmp(t, "rub=", 4) ? sb->rub : NULL;
                 if (dst && len == 20) {
                     memcpy(dst, t + 4, 16);
@@ -3599,6 +3626,27 @@ static void pen_dither(void)
  * goes out at once). Pen thread: halo_pend (panel px) since halo_t. */
 #define INK_HALO_MS 12                  /* ~one 85 Hz frame */
 static int ink_halo;                    /* atomic; halo_plane is set before it turns on */
+/* ink_grey=tone|on|off (ctl): a brush that epdb_greys() takes draws live in real greys (epd-greyink.h),
+ * its pieces sent as EPD_UPD_GREYINK: with tone (the default) only one whose app gave a tone table
+ * for it. Needs the engine */
+enum { GREY_OFF, GREY_ON, GREY_TONE };
+static int ink_grey = GREY_TONE;        /* atomic */
+static uint8_t gi_grey[256];            /* darkness -> the grey written (epdb_target.greys); filled at the start */
+static void ink_grey_init(void)         /* (main, before the pen thread) */
+{
+    for (int d = 0; d < 256; d++) gi_grey[d] = epd_gi_grey(d);
+}
+static void ink_grey_set(int on)        /* (main) */
+{
+    __atomic_store_n(&ink_grey, on, __ATOMIC_RELEASE);
+    fprintf(stderr, "glassine-epdd-desktop: ink_grey=%s\n", on == GREY_TONE ? "tone" : on ? "on" : "off");
+}
+static int greys_wanted(const epd_brush *b, int grain)  /* (pen thread) */
+{
+    const int m = __atomic_load_n(&ink_grey, __ATOMIC_ACQUIRE);
+    return m && (m == GREY_ON || epdb_toned(b)) && epdb_greys(b, grain);
+}
+static box grey_new;                    /* (pen thread) the grey pieces drawn since they were sent */
 static uint8_t *halo_plane;             /* PW x PH, allocated once (main) */
 static epdb_box halo_pend;
 static double halo_t;
@@ -3607,6 +3655,26 @@ static void ink_halo_set(int on)         /* (main) */
     if (on && !halo_plane && !(halo_plane = calloc((size_t)PW * PH, 1))) on = 0;
     __atomic_store_n(&ink_halo, on, __ATOMIC_RELEASE);
     fprintf(stderr, "glassine-epdd-desktop: ink_halo=%s\n", on ? "on" : "off");
+}
+/* What each pixel got in the running stroke, for brushes that build up (epdb_target.acc): PW x PH,
+ * made by main when the first such brush is selected. The pen thread zeroes what the last stroke
+ * wrote before the next */
+static uint16_t *ink_acc;               /* atomic */
+static epdb_box ink_acc_box;            /* (pen thread) */
+static void ink_acc_need(const epd_brush *b)     /* (main) */
+{
+    if (!epdb_builds(b) || ink_acc) return;
+    uint16_t *a = calloc((size_t)PW * PH, sizeof *a);
+    if (a) memset(a, 0, (size_t)PW * PH * sizeof *a);      /* (its pages now, not under the pen) */
+    __atomic_store_n(&ink_acc, a, __ATOMIC_RELEASE);
+}
+static void ink_acc_clear(void)
+{
+    uint16_t *a = __atomic_load_n(&ink_acc, __ATOMIC_ACQUIRE);
+    epdb_box b = ink_acc_box;
+    if (a && b.x0 < b.x1)
+        for (int y = b.y0; y < b.y1; y++) memset(a + (size_t)y * PW + b.x0, 0, (size_t)(b.x1 - b.x0) * sizeof *a);
+    ink_acc_box = (epdb_box){ 0, 0, 0, 0 };
 }
 /* pen-thread time in epdb_segment ("stats"; under buf_mu) */
 static struct { unsigned long n, halo_n; double us, max_us; } pst;
@@ -3625,12 +3693,33 @@ static box pbox(epdb_box w)
 static box ink_seg(const inkend *e, epdb_stroke *st, const epdb_point *pt, int halo)
 {
     epdb_target t = pen_target(halo);
+    if (e->g && (t.grain = epdb_grain(e->g->b, &t.gsize))) { t.gx = e->gx; t.gy = e->gy; }
+    int builds = t.grain && epdb_builds(e->h->b);
+    if (builds) t.acc = __atomic_load_n(&ink_acc, __ATOMIC_ACQUIRE);
+    if (eng && greys_wanted(e->h->b, t.grain != NULL))
+        t.greys = gi_grey, t.thresh = NULL, t.halo = NULL, halo = 0;
     epdb_box hb = { 0, 0, 0, 0 };
+    float x0 = st->lx, y0 = st->ly;
     double t0 = tsec();
     epdb_box w = epdb_segment(e->h->b, e->dmin, e->dmax, e->exp, st, pt, &t, &hb);
+    if (builds) {       /* what the dabs can have reached: more than w, which is what turned black */
+        float r = e->dmax * 1.5f + 2;
+        epdb_box a = { (int)(fminf(x0, pt->x) - r), (int)(fminf(y0, pt->y) - r), (int)(fmaxf(x0, pt->x) + r) + 1, (int)(fmaxf(y0, pt->y) + r) + 1 };
+        a.x0 = a.x0 < 0 ? 0 : a.x0; a.y0 = a.y0 < 0 ? 0 : a.y0; a.x1 = a.x1 > PW ? PW : a.x1; a.y1 = a.y1 > PH ? PH : a.y1;
+        if (a.x0 < a.x1 && a.y0 < a.y1) {
+            if (ink_acc_box.x0 >= ink_acc_box.x1) ink_acc_box = a;
+            else {
+                if (a.x0 < ink_acc_box.x0) ink_acc_box.x0 = a.x0;
+                if (a.y0 < ink_acc_box.y0) ink_acc_box.y0 = a.y0;
+                if (a.x1 > ink_acc_box.x1) ink_acc_box.x1 = a.x1;
+                if (a.y1 > ink_acc_box.y1) ink_acc_box.y1 = a.y1;
+            }
+        }
+    }
     double us = (tsec() - t0) * 1e6;
     pst.n++; pst.us += us;
     if (us > pst.max_us) pst.max_us = us;
+    if (t.greys) { grey_new = box_union(grey_new, pbox(w)); w = (epdb_box){ 0, 0, 0, 0 }; }
     if (halo && hb.x0 < hb.x1 && hb.y0 < hb.y1) {
         if (halo_pend.x0 >= halo_pend.x1) { halo_pend = hb; halo_t = tsec(); }
         else {
@@ -3664,7 +3753,7 @@ static void pen_pause(struct pen *p)
 static int pen_end(struct pen *p)
 {
     int had = p->br.h != NULL;
-    bh_drop(p->br.h);
+    end_drop(&p->br);
     p->br = (inkend){ 0 };
     p->own = p->drew = 0;
     pen_pause(p);
@@ -3728,6 +3817,7 @@ static box pen_read(struct pen *p, int *lost, int *dropped)
                 int halo = __atomic_load_n(&ink_halo, __ATOMIC_ACQUIRE) && halo_plane;
                 if (!p->drawing) {
                     pen_dither();
+                    ink_acc_clear();
                     memset(&p->st, 0, sizeof p->st);
                     epdb_stroke_begin(&p->st, &p->sp, (uint32_t)(tsec() * 1e6) | 1);
                 }
@@ -3815,7 +3905,7 @@ static void *pen_bench(void *arg)
         pt.x = x0 + (float)(x1 - x0) * i / n; pt.y = y0 + (float)(y1 - y0) * i / n; pt.t = tsec();
         pthread_mutex_lock(&buf_mu);
         box b = ink_seg(&disc, &st, &pt, 0);
-        ink_send(b);
+        ink_send(b, 0);
         ink_note(b);
         pthread_mutex_unlock(&buf_mu);
         pen_notify();
@@ -3860,7 +3950,16 @@ static void *pen_thread(void *arg)
             if (!box_empty(b) && pen_ok) {
                 pthread_mutex_lock(&buf_mu);
                 ink_note(b);
-                ink_send(b);
+                ink_send(b, 0);
+                pthread_mutex_unlock(&buf_mu);
+                inked = 1;
+            }
+            box g = grey_new;
+            grey_new = (box){0};
+            if (!box_empty(g) && pen_ok) {
+                pthread_mutex_lock(&buf_mu);
+                ink_note(g);
+                ink_send(g, 1);
                 pthread_mutex_unlock(&buf_mu);
                 inked = 1;
             }
@@ -3879,7 +3978,7 @@ static void *pen_thread(void *arg)
             if (!box_empty(hb) && pen_ok) {
                 pthread_mutex_lock(&buf_mu);
                 ink_note(hb);
-                ink_send(hb);
+                ink_send(hb, 0);
                 pthread_mutex_unlock(&buf_mu);
                 inked = 1;
             }
@@ -4584,6 +4683,9 @@ static epd_backend *panel_open(void)
 
 int main(int argc, char **argv)
 {
+#ifdef EPDD_ENGINE
+    ink_grey_init();
+#endif
     if (getenv("GLASSINE_EPDD_EXECPROBE")) return 0;     /* (exec_probe's child: the exec worked) */
     main_th = pthread_self();
     verbose = argc > 1 && !strcmp(argv[1], "-v");
@@ -5194,9 +5296,9 @@ int main(int argc, char **argv)
                         tmw.n, tmw.px, tmw.s * 1e3, tmw.max * 1e3, tmw.px ? tmw.s * 1e9 / tmw.px : 0);
                 memset(&tmw, 0, sizeof tmw);
                 if (band_t || true_n) fprintf(stderr, "glassine-epdd-desktop: deadband=%d: %lu true frames, %lu with something to clean\n", band_t, true_n, true_changed);
-                if (said.n[CONTENT_PAGE] || said.n[CONTENT_MOTION] || said.n[CONTENT_FLASH] || said.n[CONTENT_UI] || said.off)
-                    fprintf(stderr, "glassine-epdd-desktop: hints=%s: %lu frames said page, %lu motion, %lu flash, %lu ui\n", said.off ? "off" : "on",
-                            said.n[CONTENT_PAGE], said.n[CONTENT_MOTION], said.n[CONTENT_FLASH], said.n[CONTENT_UI]);
+                if (said.n[CONTENT_PAGE] || said.n[CONTENT_MOTION] || said.n[CONTENT_FLASH] || said.n[CONTENT_UI] || said.n[CONTENT_FOLLOW] || said.off)
+                    fprintf(stderr, "glassine-epdd-desktop: hints=%s: %lu frames said page, %lu motion, %lu flash, %lu ui, %lu follow\n", said.off ? "off" : "on",
+                            said.n[CONTENT_PAGE], said.n[CONTENT_MOTION], said.n[CONTENT_FLASH], said.n[CONTENT_UI], said.n[CONTENT_FOLLOW]);
                 true_n = true_changed = 0;
 #ifdef EPDD_ENGINE
                 fprintf(stderr, "glassine-epdd-desktop: ingest_view=%s: %lu frames read in place (whole-buffer sync avg %.2f ms), "
@@ -5524,6 +5626,9 @@ int main(int argc, char **argv)
         if (pbe && pbe->ops->fd && pbe->ops->fd(pbe) >= 0) pf[npf++] = (struct pollfd){ pbe->ops->fd(pbe), POLLIN, 0 };
         if (ctl < 0) pf[0].fd = -1;
         pol_engine(&pol, eng_wait(&pend));
+#ifdef EPDD_ENGINE
+        pol.steps_whole = eng && epd_stream_steps_whole(eng);
+#endif
         /* (held damage waits for the settle: settle_timeout wakes it, not a 0 ms coalesce) */
         int timeout = pol_timeout(&pol, now_ms(), inking, settling ? 0 : pend.n);
         if (tapd.n && (timeout < 0 || timeout > COALESCE_MS)) timeout = COALESCE_MS;

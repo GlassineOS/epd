@@ -28,6 +28,7 @@ enum { EPD_FULL_NONE,           /* what changed */
 #define EPD_UPD_INK     4       /* a piece of the pen's ink: goes first */
 #define EPD_UPD_SLEEP   8       /* the sleep screen's full refresh */
 #define EPD_UPD_WFLASH  16      /* a flash of the window being repainted */
+#define EPD_UPD_GREYINK 32      /* a pen piece in greys (with EPD_UPD_INK): partial one-way drives, only darker */
 #define EPD_CUT_DIRECT  16      /* cut: the direct black/white step (the policy's DU_DIRECT) */
 
 typedef struct {

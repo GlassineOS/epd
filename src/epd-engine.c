@@ -11,6 +11,7 @@
 #include <string.h>
 #include <time.h>
 #include "epd-engine.h"
+#include "epd-greyink.h"
 #include "epd-melt.h"
 #ifdef __linux__                                /* (W as a dma-buf) */
 #include <fcntl.h>
@@ -871,7 +872,10 @@ const uint8_t *epd_claim_tgf(const epd_claim_plan *pl, int y, uint8_t *buf, cons
     if (!fit) return buf;
     for (int x = 0; x < W; x++) {
         uint8_t t = buf[x];
-        if (epd_fit(fit, t)) continue;
+        if (fit == 3) {             /* (grey ink: by where the pixel is, not the level alone) */
+            if (b[x]) { if (t >= et[x] || !epd_gi_fits(et[x], t)) buf[x] = et[x]; continue; }
+            if (t == lv[x] || epd_gi_fits(lv[x], t)) continue;
+        } else if (epd_fit(fit, t)) continue;
         if (nf) nf[x] = 1;
         if (b[x]) buf[x] = et[x];
         else {
@@ -892,7 +896,10 @@ static const uint8_t *claim_tgf_pk(const epd_claim_plan *pl, int y, epd_claim_ba
     if (!fit) return buf;
     for (int x = 0; x < W; x++) {
         uint8_t g = buf[x];
-        if (epd_fit(fit, g)) continue;
+        if (fit == 3) {             /* (as epd_claim_tgf) */
+            const int o = EPD_PK_ISIDLE(w[x]) ? epd_pk_lev(d[x], w[x], t[x]) : t[x] & 31;
+            if (g == o || epd_gi_fits(o, g)) continue;
+        } else if (epd_fit(fit, g)) continue;
         if (!EPD_PK_ISIDLE(w[x])) buf[x] = t[x] & 31;
         else {
             uint8_t l = (uint8_t)epd_pk_lev(d[x], w[x], t[x]);
@@ -1125,6 +1132,7 @@ static uint32_t submit_x(epd_engine *e, epd_rect r, int mode, int full, int ink)
     for (int i = e->npend - 1; i >= 0; i--) {
         epd_pend *q = &e->pend[i];
         if (q->mode != mode || q->job || q->ink != ink || q->runend != runend || q->full != full || q->flash != flash || q->sleep != sleep || q->wflash != wflash || passes(q, r, 0)) continue;
+        if (q->kept && EPD_MODE_BASE(mode) == EPD_GREYINK) continue;    /* (grey pieces meet their own busy pixels: the new one starts at once) */
         epd_rect g = { q->r.x - EPD_MERGE_GAP, q->r.y - EPD_MERGE_GAP,
                        q->r.w + 2 * EPD_MERGE_GAP, q->r.h + 2 * EPD_MERGE_GAP };
         if (!overlap(g, r)) continue;
@@ -1143,7 +1151,7 @@ static uint32_t submit_x(epd_engine *e, epd_rect r, int mode, int full, int ink)
     epd_pend *p = &e->pend[e->npend++];
     p->r = r; p->mode = mode; p->full = full; p->id = e->next_id++;
     p->kept = 0; p->flash = flash; p->sleep = sleep; p->wflash = wflash; p->bvalid = 0; p->job = 0; p->ink = ink; p->runend = runend;
-    p->lw = e->lines_busy && !epd_bw_partial(mode, full) && e->lines_busy(e->lines_busy_ctx, r, 1, NULL);
+    p->lw = e->lines_busy && !epd_goes_first(mode, full) && e->lines_busy(e->lines_busy_ctx, r, 1, NULL);
     if (!e->next_id) e->next_id = 1;
     return p->id;
 }
@@ -1166,6 +1174,15 @@ static const uint8_t *lut(epd_engine *e, int full, int mode, int a2len, int *nfr
     const int direct = a2len & EPD_LEN_DIRECT && (mode == EPD_DU || mode == EPD_MELT);      /* (EPD_MODE_DIRECT) */
     if (direct) a2len &= ~EPD_LEN_DIRECT;
     if (mode < 0 || mode >= 16 || t < 0 || t >= 64) return NULL;
+    if (mode == EPD_GREYINK) {          /* (no temperature in it: the curve is one) */
+        if (!e->lutcache[full][mode][t][0]) {
+            int na, n;
+            if (!lut(e, full, EPD_A2, 0, &na) || !(e->lutcache[full][mode][t][0] = epd_gi_table(na, &n))) return NULL;
+            e->lutframes[full][mode][t][0] = n;
+        }
+        *nframes = e->lutframes[full][mode][t][0];
+        return e->lutcache[full][mode][t][0];
+    }
     if (direct && mode == EPD_DU) {
         uint8_t **q = &e->lutcache[full][EPD_DU_DIRECT_SLOT][t][0];
         if (!*q) {
@@ -1775,7 +1792,7 @@ static int claim_plan(epd_engine *e, epd_pend *p, int sa, int ma, int sd, int md
     pl->r = p->r; pl->g = g_row(e, p->r.y, p->r.x); pl->gs = e->gs;
     pl->fm = p->flash ? 2 : p->full ? 1 : 0;
     pl->split = split;
-    pl->fit = split || ma == EPD_DU || ma == EPD_A2 ? 1 : ma == EPD_DU4 ? 2 : 0;
+    pl->fit = split || ma == EPD_DU || ma == EPD_A2 ? 1 : ma == EPD_DU4 ? 2 : ma == EPD_GREYINK ? 3 : 0;
     net_of(la, nfa, pl->neta);
     if (ld) net_of(ld, nfd, pl->netd);
     pl->oa = (uint8_t)(sa + 1); pl->od = sd >= 0 ? (uint8_t)(sd + 1) : 0;
@@ -1826,7 +1843,7 @@ static int claim_plan(epd_engine *e, epd_pend *p, int sa, int ma, int sd, int md
     if (hmax > 8) hmax = 8;
     /* epd_set_snap: a full waveform starts from the model's rail; the heal run
      * tops up what the snapped (and other idle) pixels are short of */
-    pl->snp = e->snap && pl->opm && !split && ma != EPD_A2 && ma != EPD_INIT;
+    pl->snp = e->snap && pl->opm && !split && ma != EPD_A2 && ma != EPD_INIT && ma != EPD_GREYINK;
     int hmin = e->heal_min;
     if (pl->snp) { hmax = (R + 1) / 2 > 8 ? 8 : (R + 1) / 2; hmin = 1; }    /* (a snapped pixel is <= R / 2 short) */
     const uint8_t *hlut = NULL;
@@ -4899,7 +4916,7 @@ int epd_schedule(epd_engine *e)
     for (int i = 0; i < e->npend;) {
         epd_pend *p = &e->pend[i];
         int ok = 1, slot = -1;
-        const int bw = epd_bw_partial(p->mode, p->full);
+        const int bw = epd_goes_first(p->mode, p->full);
         for (int j = 0; j < i && ok && !p->ink; j++)    /* never overtake an overlapping earlier one (a pen piece may: ink first; fast first) */
             if (overlap(e->pend[j].r, p->r) && !passes(&e->pend[j], p->r, bw)) { ok = 0; e->wait_order++; }
         /* a pixel still in flight only blocks if it heads somewhere else: one

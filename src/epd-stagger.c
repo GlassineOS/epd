@@ -604,12 +604,15 @@ static inline unsigned ln_armed_line(uint8_t *t, const uint8_t *gp, unsigned *lo
 
 /* A PARKED line's look before it arms: PS_EV (a word in an evict's box), PS_BUSY (a LUT update runs
  * here), PS_FIN (a FIN word), PS_FIT (a black or white pixel's level differs: it arms); *n, *lo, *hi
- * the owed greys; nt the 16 target bytes it would take (I9: a grey of the plane never a target; the
+ * the owed greys; keep: a pixel that is grey in the plane isn't asked in (no ARM): the lanes would drive it to
+ * black or white, and a box around something moving would show as dots in what doesn't. The GPU arms pixel by
+ * pixel, so its lane stays parked in an armed line, until a black or white target arms it (ln_armed_line);
+ * nt the 16 target bytes it would take (I9: a grey of the plane never a target; the
  * pixel's own level, its rail on the lane, the takeover's WANT gives the grey back). With PS_EV or
  * PS_BUSY the rest is not set. */
 enum { PS_EV = 1, PS_BUSY = 2, PS_FIN = 4, PS_FIT = 8 };
 #ifdef EPD_LN_VEC
-static inline unsigned ln_parked_scan(const uint8_t *t, const uint16_t *w, const uint32_t *d, const uint8_t *gp, uint8_t *nt, unsigned *lo, unsigned *hi, unsigned *n)
+static inline unsigned ln_parked_scan(const uint8_t *t, const uint16_t *w, const uint32_t *d, const uint8_t *gp, int keep, uint8_t *nt, unsigned *lo, unsigned *hi, unsigned *n)
 {
     ln_v tv, g;
     memcpy(&tv, t, 16);
@@ -622,13 +625,13 @@ static inline unsigned ln_parked_scan(const uint8_t *t, const uint16_t *w, const
     ln_v gl = (g >> 3) & ln_k(0x1E);
     ln_v diff = (ln_v)(gl != lv);
     ln_v bw = (ln_v)(gl == ln_k(0)) | (ln_v)(gl == ln_k(30));
-    ln_v ntv = ((gl & bw) | (lv & ~bw)) | ln_k(EPD_PK_ARM);
+    ln_v ntv = ((gl & bw) | (lv & ~bw)) | (ln_k(EPD_PK_ARM) & (bw | ln_k(keep ? 0 : 0xFF)));
     memcpy(nt, &ntv, 16);
     *n = ln_scan(diff & ~bw, lo, hi);
     return (ln_any(fin) ? PS_FIN : 0) | (ln_any(diff & bw) ? PS_FIT : 0);
 }
 #else
-static inline unsigned ln_parked_scan(const uint8_t *t, const uint16_t *w, const uint32_t *d, const uint8_t *gp, uint8_t *nt, unsigned *lo, unsigned *hi, unsigned *n)
+static inline unsigned ln_parked_scan(const uint8_t *t, const uint16_t *w, const uint32_t *d, const uint8_t *gp, int keep, uint8_t *nt, unsigned *lo, unsigned *hi, unsigned *n)
 {
     int busy = 0, fin = 0, fit = 0, ev = 0;
     for (int i = 0; i < EPD_LN_PX; i++) {
@@ -642,7 +645,7 @@ static inline unsigned ln_parked_scan(const uint8_t *t, const uint16_t *w, const
     for (int i = 0; i < EPD_LN_PX; i++) {
         unsigned gl = ln_lev(gp[i]), lv = (unsigned)epd_pk_lev(d[i], w[i], t[i]);
         int bw = gl == 0 || gl == 30;
-        nt[i] = (uint8_t)((bw ? gl : lv) | EPD_PK_ARM);
+        nt[i] = (uint8_t)((bw ? gl : lv) | (bw || !keep ? EPD_PK_ARM : 0));
         fit |= bw && gl != lv;
         if (!bw && gl != lv) { if (!c) *lo = (unsigned)i; *hi = (unsigned)i; c++; }
     }
@@ -701,7 +704,7 @@ void epd_line_place(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_r
             uint16_t *w = k->W + q + x0;
             uint32_t *d = k->D + q + x0;
             uint8_t nt[EPD_LN_PX];
-            unsigned lo, hi, n = 0, ps = ln_parked_scan(t, w, d, gp, nt, &lo, &hi, &n);
+            unsigned lo, hi, n = 0, ps = ln_parked_scan(t, w, d, gp, L->keep, nt, &lo, &hi, &n);
             if ((ps & PS_BUSY) && epd_runend_on(e)) {
                 uint8_t pl[EPD_LN_PX];
                 for (int i = 0; i < EPD_LN_PX; i++) pl[i] = (uint8_t)ln_lev(gp[i]);
@@ -709,7 +712,7 @@ void epd_line_place(epd_engine *e, epd_lines *L, const uint8_t *g, int gs, epd_r
                     o->wrote_w = 1;
                     if (!o->cut_y1 || y < o->cut_y0) o->cut_y0 = y;
                     if (y + 1 > o->cut_y1) o->cut_y1 = y + 1;
-                    ps = ln_parked_scan(t, w, d, gp, nt, &lo, &hi, &n);
+                    ps = ln_parked_scan(t, w, d, gp, L->keep, nt, &lo, &hi, &n);
                 }
             }
             if (ps & PS_EV) {                   /* (in an evict's box, its words not acked yet: an arm would clear the request, the word never acks; placed after the takeover) */

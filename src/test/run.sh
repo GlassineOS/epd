@@ -205,6 +205,13 @@ for m in arrays packed check; do
     GLASSINE_CLAIM_STATE=$m $B/epd-meltseq-test "$WBF" > "$V/mseq.log" 2>&1 || { grep FAIL "$V/mseq.log"; echo "epd-meltseq ($m): FAIL"; false; }
 done
 echo "epd-meltseq: $(grep -c '^ok' "$V/mseq.log") checks ok (arrays, packed, check state); the pure counts = the tables of the build before melt_seq, the shipped melt_seq frozen"
+# ink_grey (the pen's live ink in greys): greys land on their levels, only darker, the DC record, the exact repaint from
+# the grey reached, the brush's greys and, with greys off, the bytes of the build before it
+c -I.. -o $B/epd-greyink-test ../epd-engine.c ../epd-brush.c epd-greyink-test.c -lpthread -lm
+for m in arrays packed check; do
+    GLASSINE_CLAIM_STATE=$m $B/epd-greyink-test "$WBF" > "$V/gi.log" 2>&1 || { grep FAIL "$V/gi.log"; echo "epd-greyink ($m): FAIL"; false; }
+done
+echo "epd-greyink: $(grep -c '^ok' "$V/gi.log") checks ok (arrays, packed, check state)"
 # run_end_preempt: a motion step takes the pixels of a run end's runs (melt, GC16 run end) and of the idle payback at the next
 # frame boundary: no wait, the content reached, the DC record = the frames driven, the model = the saturating walk, three claim states
 c -I.. -o $B/epd-runend-test ../epd-engine.c epd-runend-test.c -lpthread -lm
@@ -247,6 +254,7 @@ c -o $B/epd-stagger-test ../epd-engine.c ../epd-stagger.c epd-stagger-test.c -lp
 $B/epd-stagger-test "$WBF" > "$V/stagger-cpu.log" && tail -1 "$V/stagger-cpu.log" || { tail -20 "$V/stagger-cpu.log"; false; }
 c -o $B/epd-line-test ../epd-engine.c ../epd-stagger.c epd-line-test.c
 $B/epd-line-test "$WBF" > "$V/line.log" && tail -1 "$V/line.log" || { tail -20 "$V/line.log"; false; }
+LT_KEEP=1 $B/epd-line-test "$WBF" > "$V/line.log" && tail -1 "$V/line.log" || { tail -20 "$V/line.log"; false; }   # (stagger_keep)
 # the blind panel test (glassine-epdlab): raw frames == the engine's own frames, the programs (the dc suite's
 # included), the plans, judging, and a dry run on the fake DRM device; needs a GC16 with a black stretch (shake)
 c -DEPD_HOST -I/usr/include/libdrm -o $B/epdlab-test epdlab-test.c ../epd-engine.c ../epd-drm.c -lm -lpthread

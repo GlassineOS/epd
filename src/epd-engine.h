@@ -56,7 +56,12 @@ enum { EPD_INIT = 0, EPD_DU = 1, EPD_GC16 = 2, EPD_GL16 = 3, EPD_A2 = 6, EPD_DU4
         * n frames into their own rail. DC payback: dc_pay_melt (epd-melt.h, epd_melt_pay_cell).
         * Frames: epd_melt_table_r */
        EPD_MELT = 8,
-       EPD_DU_DIRECT_SLOT = 9, EPD_MELT_DIRECT_SLOT = 10 };     /* (cache slots only: the direct variants' tables) */
+       EPD_DU_DIRECT_SLOT = 9, EPD_MELT_DIRECT_SLOT = 10,       /* (cache slots only: the direct variants' tables) */
+       /* pseudo-mode: a pen piece in greys (epd-greyink.h): black frames by how much darker the
+        * target is, never lighter. It claims what it can show; the rest of the rect that differs is
+        * owed a GC16 (as for a black/white mode). Goes first as a black/white partial does, but not
+        * to the lanes */
+       EPD_GREYINK = 11 };
 /* pseudo-mode: decided when the update starts (the old levels are known then):
  * A2 (10 frames at 24 C, the WBF's real A2, not slot
  * 22) if every pixel goes black/white -> black/white, else DU. A2 leaves more
@@ -789,6 +794,8 @@ void epd_advance(epd_engine *e, void (*done)(uint32_t id, void *arg), void *arg)
 int epd_idle(const epd_engine *e);          /* nothing running or pending */
 void epd_pend_drop(epd_engine *e, int i);   /* pending update i removed (its content goes another way) */
 int epd_bw_partial(int mode, int full);     /* a partial A2, DU or A2_OR_DU */
+/* what goes first (never waits for quiet lines): those, and a grey pen piece */
+static inline int epd_goes_first(int mode, int full) { return epd_bw_partial(mode, full) || (!full && EPD_MODE_BASE(mode) == EPD_GREYINK); }
 /* drive frames until no update over r is in flight or queued (0 = free now):
  * an update submitted over r now waits about this long before it starts.
  * Pending updates count with an estimate of their length. */

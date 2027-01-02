@@ -109,7 +109,7 @@ static inline int shell_owns(box r, box s)
  * the pen has rested INK_DEBT_PAUSE_MS and the debt is worth it: the ghost
  * tiles (GTILE) the pen touched since then, INK_DEBT_AREA of the screen's (the
  * tiles, not the strokes' boxes: one diagonal stroke's box is 15 % of the
- * screen, its tiles ~2 %), or a tile of it DU'd INK_DEBT_GHOST times since its
+ * screen, its tiles ~2 %; not for a commit that says ui), or a tile of it DU'd INK_DEBT_GHOST times since its
  * last flash (strokes over strokes, erasing). Any other GC16 over it (a page
  * turn, a window change) clears it for free */
 #define INK_DEBT_PAUSE_MS 3000
@@ -305,6 +305,7 @@ typedef struct {
     double du_max, flash_min;
     int adaptive;               /* motion=adaptive (engine only: has_engine) */
     int has_engine;             /* the caller has the mainline engine (WF_DU4, A2 cuts) */
+    int steps_whole;            /* the engine's cut steps end black or white all the same (staggered): follow may use them */
     int whole;                  /* damage arrives as whole frames (sway): no coalesce wait in a run */
     double lad[LV_N - 1];       /* step thresholds, screens/s */
     int a2len[4];               /* frames of the four cut steps (steps=a,b,c[,d]; 2..10, falling) */
@@ -424,15 +425,22 @@ typedef struct { int64_t now; boxlist ch; box pwin; int pm; int moving; double s
  * once). The pages= count starts anew. Inside a run's window: the run's cleanup,
  * then the frame with its flash.
  * CONTENT_UI the app's controls changed: painted as the shell's calm surfaces
- * (small: a DU; large: no flash), no page, not counted. Inside a run's window it
+ * (small: a DU; large: no flash), no page, not counted. Over fresh pen ink too, where
+ * the app's re-render would leave its greys as ink debt: a DU however large, all its greys
+ * at the pause (a drawing: its shading is grey, not the edges of letters). Inside a run's window it
  * ends the run, a finger's run too: the app says this is no motion.
  * CONTENT_MOTION a step of a movement the app drives: a run burst (the existing run:
  * the speed ladder, the stagger, its cleanup after the quiet), with no finger or
  * measured shift needed. The first burst in that run's window that is no such
  * step ends the run at once, as its end picture (no wait for the quiet).
+ * CONTENT_FOLLOW a motion right under a finger or the pen (a smudge): one fast step whatever
+ * the speed (the ladder's slow end holds a pixel for half a second, and fresh pen ink
+ * counts as still there), and its end never flashes. Where cut steps are staggered and
+ * reach black and white all the same (steps_whole) it is a cut one: ~40 pictures a second.
+ * Else the whole A2, ~8: a cut one would need the flash.
  * Not with burst=du or a quality app (auto_paint), nor in an app forced to one paint
  * (still=range above GC16): those keep their own rule. The ink row comes first. */
-enum { CONTENT_NONE = 0, CONTENT_PAGE = 1, CONTENT_MOTION = 2, CONTENT_FLASH = 3, CONTENT_UI = 4 };
+enum { CONTENT_NONE = 0, CONTENT_PAGE = 1, CONTENT_MOTION = 2, CONTENT_FLASH = 3, CONTENT_UI = 4, CONTENT_FOLLOW = 5 };
 /* pages=on|N (an app's eink.conf line, default off; KOReader, from a host study
  * of its frames): an app that REPLACES its page rather than moving it. A swipe
  * page turn kept epd-motion "moving" for MO_HOLD_MS on the finger alone, and a

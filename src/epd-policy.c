@@ -96,6 +96,15 @@ static void ghost_note(policy *p, box b, int du)
         }
 }
 
+/* the DU just noted doesn't count */
+static void ghost_back(policy *p, box b)
+{
+    if (box_empty(b)) return;
+    for (int ty = b.y0 / GTILE; ty <= (b.y1 - 1) / GTILE && ty < GTH; ty++)
+        for (int tx = b.x0 / GTILE; tx <= (b.x1 - 1) / GTILE && tx < GTW; tx++)
+            if (p->ghost[ty * GTW + tx]) p->ghost[ty * GTW + tx]--;
+}
+
 /* drop the boxes of l inside b (a flash drove every pixel there) */
 static void list_drop_inside(boxlist *l, box b)
 {
@@ -1161,6 +1170,7 @@ static int said(const policy *p, const burst_in *in, int kind)
 {
     return in->content == kind && !in->calm && auto_paint(p, in->pm) && !still_floor(p);
 }
+static int moves(const burst_in *in) { return in->content == CONTENT_MOTION || in->content == CONTENT_FOLLOW; }
 static int in_run_win(const policy *p, const boxlist *ch)
 {
     for (int i = 0; i < ch->n; i++) if (!box_empty(box_clip(ch->b[i], p->run_win))) return 1;
@@ -1189,7 +1199,9 @@ static int classify(const policy *p, const burst_in *in, const boxlist *ch, cons
      * the one GC16 partial after the last re-render (Rnote GC16
      * partial, its second re-render under it started a run = cut A2, run-end
      * flash: 3 refreshes per stroke) */
-    if (p->ink_redraw && auto_paint(p, pm) && pm != PM_FAST && !said(p, in, CONTENT_FLASH) &&
+    /* (not where the app said ui: its picture settles whole, greys too, at the next
+     * pause, and leaves no ink debt: a drawing's greys are the drawing) */
+    if (p->ink_redraw && auto_paint(p, pm) && pm != PM_FAST && !said(p, in, CONTENT_FLASH) && !f->ui &&
         !engaged(p, in, t) && t - p->c.ink_t < POST_INK_MS && in_ink(p, ch)) return R_INK_RE;
     /* calm (the shell's bar and popups, "all interaction
      * here should be Calm"): a tap's highlight was a press = dithered DU or the
@@ -1199,7 +1211,7 @@ static int classify(const policy *p, const burst_in *in, const boxlist *ch, cons
      * a flash or ui, which the app said are no motion) */
     if (p->state == S_RUN && in_run_win(p, ch) && !single(p) &&
         (f->ui || said(p, in, CONTENT_PAGE) || said(p, in, CONTENT_FLASH) ||
-         (p->run_said && in->content != CONTENT_MOTION && !in->calm && auto_paint(p, pm)))) return R_SAID_END;
+         (p->run_said && !moves(in) && !in->calm && auto_paint(p, pm)))) return R_SAID_END;
     if (said(p, in, CONTENT_FLASH)) return R_FLASH;
     if (said(p, in, CONTENT_PAGE)) {
         /* a reader's page: the same fast paint as one nobody said anything about, whatever its size */
@@ -1207,7 +1219,7 @@ static int classify(const policy *p, const burst_in *in, const boxlist *ch, cons
         return calm_melt(p, in) ? (f->flash || f->wide ? R_CALM_LARGE : R_DU) : R_SAID_PAGE;
     }
     if (!in->calm && auto_paint(p, pm) &&
-        (in->always || pm == PM_FAST || p->c.drag || in->moving || said(p, in, CONTENT_MOTION) ||
+        (in->always || pm == PM_FAST || p->c.drag || in->moving || said(p, in, CONTENT_MOTION) || said(p, in, CONTENT_FOLLOW) ||
          (!restacked(p, t) && !(p->melt && p->state != S_RUN && hinted(p, t)) &&       /* (a popup opened or closed over a melt still going: no motion) */
           (((f->gc16_busy || f->busy) && !f->tail) || p->state == S_RUN)))) return R_RUN;
     /* finger down: fast like a run, so the first scroll step shows at once —
@@ -1219,6 +1231,9 @@ static int classify(const policy *p, const burst_in *in, const boxlist *ch, cons
      * that one mode for everything never DUs) */
     if (!in->calm && p->still_range && p->adaptive && p->has_engine && auto_paint(p, pm) &&
         (p->m_min != LV_GC16 || (single(p) && !f->flash))) return R_STILL_FLOOR;
+    /* over fresh pen ink: black and white however large, the greys at the pause. A grey update
+     * takes its pixels for half a second, and the pen may well go on there */
+    if (f->ui && t - p->c.ink_t < POST_INK_MS && in_ink(p, ch)) return R_DU;
     if (calm_melt(p, in)) return f->flash || f->wide ? R_CALM_LARGE : R_DU;
     if (p->burst_auto && f->flash && f->tail) return R_TAIL_LARGE;       /* the run end just flashed: no second flash */
     if (p->burst_auto && f->flash && in->pages && (p->pages_n + 1) % (unsigned)pages_every(in)) return R_PAGE;   /* a page change, no flash */
@@ -1453,6 +1468,13 @@ static int burst(policy *p, const burst_in *in, actions *out)
                 pending(p);
             }
         }
+    /* the said picture replaces the pen's ink under it: no cleanup of its own, no debt */
+    if (f.ui && row != R_NONE)
+        for (int i = 0; i < ch.n; i++) {
+            list_drop_inside(&p->inked, ch.b[i]);
+            list_drop_inside(&p->inkd, ch.b[i]);
+            list_drop_inside(&p->inkr, ch.b[i]);
+        }
     if (f.tail && (f.gc16_busy || f.busy) && row != R_NONE && row != R_INK_RE && row != R_RUN && p->log) p->log("run tail: no run (the end GC16 is ours)\n");
     /* a page the app said counts whatever its size (not under a popup, as any page) */
     int said_page = said(p, in, CONTENT_PAGE) && page_melts(p, in) && !hinted(p, t);
@@ -1517,20 +1539,24 @@ static int burst(policy *p, const burst_in *in, actions *out)
              * union span panel..Firefox, terminal between included; DUs
              * elsewhere are cleaned by the partial GC16 of `dirty` */
         if (box_empty(p->run_win)) p->run_win = in->pwin;
-        for (int i = 0; i < ch.n; i++) p->run_box = box_union(p->run_box, box_clip(ch.b[i], p->run_win));
-        if (t - p->c.ink_t > POST_INK_MS) p->run_bursts++;
+        /* follow: what it left is cleaned as DUs are, box by box and without a flash */
+        int follow = said(p, in, CONTENT_FOLLOW);
+        for (int i = 0; i < ch.n && !follow; i++) p->run_box = box_union(p->run_box, box_clip(ch.b[i], p->run_win));
+        if (t - p->c.ink_t > POST_INK_MS && !follow) p->run_bursts++;
         if (in->always) p->run_always = 1;
-        if (in->content == CONTENT_MOTION) p->run_said = 1;
+        if (moves(in)) p->run_said = 1;
         if (p->cut_auto) cut(p, out, 5, t);
         if (p->adaptive && p->has_engine) {
             int lv = motion_step(p, t, in->speed);
             if (!p->m_curve || in->always) lv = top_step(p);    /* curve=off, motion=always: the fast end */
+            if (follow) lv = p->steps_whole ? LV_A2_4 : LV_A2;
             p->lvl_n[lv]++;
             list_fold(&ch, p->run_fold);
             for (int i = 0; i < ch.n; i++) {
                 if (lv == LV_GC16) { send_gc16(p, out, ch.b[i], M_PART, G_NONE, t); continue; }   /* exact: nothing to clean */
                 send_n(p, out, ch.b[i], lv == LV_DU4 ? WF_DU4 : WF_DU, M_PART, a2n(p, lv), t);
-                if (a2n(p, lv)) { ghost_note(p, ch.b[i], 1); p->run_cut = 1; }   /* cuts ghost twice as fast */
+                if (follow) ghost_back(p, ch.b[i]);     /* 60 of them a second: a smudge would end in a clearing flash each time */
+                if (a2n(p, lv) && !follow) { ghost_note(p, ch.b[i], 1); p->run_cut = 1; }   /* cuts ghost twice as fast */
                 list_add(&p->dirty, ch.b[i]);
             }
             pending(p);

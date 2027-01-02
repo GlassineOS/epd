@@ -34,12 +34,15 @@ struct epd_brush {
     uint8_t kind, blend, ink, angle_mode, scatter, curves, tsize, tvar;
     int op256;                          /* opacity 0..256 */
     int round_hard;                     /* hard disc: the span path when round */
+    int build, build_max;               /* x 1/8 per pass, 0..255 */
     float hardness, spacing, elong, angle;  /* angle in radians */
     float pj, sj, oj;
     float taper;                        /* start taper, in widths of dmax (0: none; not in the file) */
     uint8_t curve[NB_NCURVE][16];
     uint16_t prof[NPROF];               /* disc coverage 0..256 */
-    uint8_t *tip;                       /* tsize^2 * tvar (NULL: disc) */
+    uint8_t *tone;                      /* [ink depth / 4][paper height / 4] -> darkness (NULL: none) */
+    uint8_t *tip;                       /* tsize^2 * tvar (NULL: disc); a grain's heights */
+    int gsize;                          /* NB_GRAIN: its size */
 };
 
 /* test hook (not in the header): dabs stamped since start */
@@ -97,10 +100,17 @@ size_t epdb_encode(const epdb_desc *d, uint8_t *out)
     out[26] = d->curves_present & ((1 << NB_NCURVE) - 1);
     for (int c = 0; c < NB_NCURVE; c++)
         if (out[26] >> c & 1) memcpy(out + 28 + 16 * c, d->curve[c], 16);
+    out[27] = d->build;
+    out[94] = d->build ? d->build_max : 0;
     out[92] = (uint8_t)ts;
     out[93] = (uint8_t)tv;
     size_t n = (size_t)ts * ts * tv;
     if (n) memcpy(out + NB_HDR, d->tip, n);
+    if (d->tone) {
+        out[95] = 1;
+        memcpy(out + NB_HDR + n, d->tone, NB_TONE);
+        n += NB_TONE;
+    }
     return NB_HDR + n;
 }
 
@@ -176,6 +186,7 @@ static void prep_profile(epd_brush *b)
 }
 
 #define BAD(...) do { if (err && errlen) snprintf(err, errlen, __VA_ARGS__); return NULL; } while (0)
+int epdb_builds(const epd_brush *b) { return b && b->build && b->kind == NB_INK && b->blend == NB_DARKEN; }
 epd_brush *epdb_load(const uint8_t *f, size_t len, char *err, size_t errlen)
 {
     if (!f || len < NB_HDR) BAD("short file (%zu bytes)", len);
@@ -190,7 +201,6 @@ epd_brush *epdb_load(const uint8_t *f, size_t len, char *err, size_t errlen)
     if (el < 3276) BAD("elongation %u/65535", el);
     if (pj > 2048) BAD("position jitter %u/1024", pj);
     if (f[26] >> NB_NCURVE) BAD("curves present 0x%02x", f[26]);
-    if (f[27]) BAD("reserved byte 27");
     for (int c = 0; c < NB_NCURVE; c++)
         if (!(f[26] >> c & 1))
             for (int i = 0; i < 16; i++)
@@ -198,8 +208,8 @@ epd_brush *epdb_load(const uint8_t *f, size_t len, char *err, size_t errlen)
     unsigned ts = f[92], tv = f[93];
     if (ts > NB_MAXTIP) BAD("tip size %u", ts);
     if (ts ? tv < 1 || tv > NB_MAXVAR : tv != 1) BAD("tip variants %u", tv);
-    if (f[94] || f[95]) BAD("reserved bytes 94-95");
-    size_t want = NB_HDR + (size_t)ts * ts * tv;
+    if ((f[94] && !f[27]) || f[95] > 1) BAD("reserved bytes 94-95");
+    size_t want = NB_HDR + (size_t)ts * ts * tv + (f[95] ? NB_TONE : 0);
     if (len != want) BAD("length %zu, want %zu", len, want);
 
     epd_brush *b = calloc(1, sizeof *b);
@@ -219,6 +229,8 @@ epd_brush *epdb_load(const uint8_t *f, size_t len, char *err, size_t errlen)
     b->sj = get16(f + 22) / 65535.0f;
     b->oj = get16(f + 24) / 65535.0f;
     b->curves = f[26];
+    b->build = f[27];
+    b->build_max = f[94];
     memcpy(b->curve, f + 28, sizeof b->curve);
     b->tsize = (uint8_t)ts;
     b->tvar = (uint8_t)tv;
@@ -227,9 +239,45 @@ epd_brush *epdb_load(const uint8_t *f, size_t len, char *err, size_t errlen)
         if (!b->tip) { free(b); BAD("out of memory"); }
         memcpy(b->tip, f + NB_HDR, (size_t)ts * ts * tv);
     }
+    if (f[95]) {                        /* the table, finer: a lookup per pixel then does */
+        const uint8_t *q = f + want - NB_TONE;
+        b->tone = malloc(64 * 64);
+        if (!b->tone) { free(b->tip); free(b); BAD("out of memory"); }
+        for (int v = 0; v < 64; v++)
+            for (int h = 0; h < 64; h++) {
+                int y = v * 15, x = h * 15, i = y / 63, j = x / 63, fy = y % 63, fx = x % 63;
+                int i1 = i < 15 ? i + 1 : i, j1 = j < 15 ? j + 1 : j;
+                int a = q[i * 16 + j] * (63 - fx) + q[i * 16 + j1] * fx, c = q[i1 * 16 + j] * (63 - fx) + q[i1 * 16 + j1] * fx;
+                b->tone[v * 64 + h] = (uint8_t)((a * (63 - fy) + c * fy + 63 * 63 / 2) / (63 * 63));
+            }
+    }
     b->round_hard = !ts && b->hardness >= 0.9999f;
     prep_profile(b);
     return b;
+}
+
+epd_brush *epdb_load_grain(const uint8_t *f, size_t len, char *err, size_t errlen)
+{
+    if (!f || len < NB_GHDR) BAD("short file (%zu bytes)", len);
+    if (memcmp(f, NB_GMAGIC, 4)) BAD("bad magic");
+    if (get16(f + 4) != 1) BAD("version %u", get16(f + 4));
+    unsigned n = get16(f + 6);
+    if (n < NB_MINGRAIN || n > NB_MAXGRAIN || (n & (n - 1))) BAD("grain size %u", n);
+    if (len != NB_GHDR + (size_t)n * n) BAD("length %zu, want %zu", len, NB_GHDR + (size_t)n * n);
+    epd_brush *b = calloc(1, sizeof *b);
+    if (!b) BAD("out of memory");
+    if (!(b->tip = malloc((size_t)n * n))) { free(b); BAD("out of memory"); }
+    b->refs = 1;
+    b->kind = NB_GRAIN;
+    b->gsize = (int)n;
+    for (size_t i = 0; i < (size_t)n * n; i++) b->tip[i] = f[NB_GHDR + i] > 254 ? 254 : f[NB_GHDR + i];
+    return b;
+}
+const uint8_t *epdb_grain(const epd_brush *b, int *size)
+{
+    if (!b || b->kind != NB_GRAIN) return NULL;
+    *size = b->gsize;
+    return b->tip;
 }
 
 epd_brush *epdb_disc(int erase)
@@ -252,11 +300,19 @@ void epdb_unref(epd_brush *b)
 {
     if (b && __atomic_sub_fetch(&b->refs, 1, __ATOMIC_ACQ_REL) == 0) {
         free(b->tip);
+        free(b->tone);
         free(b);
     }
 }
 
 int epdb_kind(const epd_brush *b) { return b ? b->kind : NB_NONE; }
+
+int epdb_toned(const epd_brush *b) { return b && b->tone; }
+int epdb_greys(const epd_brush *b, int grain)
+{
+    return b && b->kind == NB_INK && b->blend == NB_DARKEN &&
+           (grain || b->op256 < 256 || b->ink > 0 || (b->curves >> NB_CURVE_P_OPACITY & 1));
+}
 
 /* ---- stamping ----------------------------------------------------------------
  * A dab goes row by row, each row in chunks of up to CHUNK px: the coverage
@@ -266,7 +322,10 @@ int epdb_kind(const epd_brush *b) { return b ? b->kind : NB_NONE; }
 #define CHUNK 256
 typedef struct {
     const epdb_target *t;
-    int ink, blend;
+    int ink, blend, grain;              /* grain: the target's paper is used */
+    const uint8_t *tone;                /* live greys on paper: the brush's own table (NULL: grey_tone) */
+    const uint8_t *greys;               /* live greys: ink depth -> the grey to write (NULL: off) */
+    int kb, lim;                        /* build-up: a dab's share x 1/256 (0: none), limit x 256 */
     epdb_box box, hbox;
 } ctx;
 
@@ -278,6 +337,14 @@ static void box_add(epdb_box *b, int x0, int y0, int x1, int y1)
     if (y0 < b->y0) b->y0 = y0;
     if (x1 > b->x1) b->x1 = x1;
     if (y1 > b->y1) b->y1 = y1;
+}
+
+/* the darkness a pixel wants: its ink depth v (0..255); on paper (h: the height here, -1: none)
+ * scaled by the tooth, 0..2x: peaks take more, valleys less, the mean stays about v */
+static inline int grey_tone(int v, int h)
+{
+    int d = h < 0 ? v : (v * (h + 1)) >> 7;
+    return d > 255 ? 255 : d;
 }
 
 static inline int blend_px(int o, int ink, int blend)
@@ -354,12 +421,114 @@ static void write_row(uint8_t *restrict g, uint32_t *restrict xr, const uint8_t 
     }
 }
 
+/* the new levels nl of pixels [x0, x0+n) of row y: what changed is written and boxed */
+static void put_row(ctx *c, int y, int x0, int n, const uint8_t *nl)
+{
+    const epdb_target *t = c->t;
+    size_t r = (size_t)y * t->stride + x0;
+    uint8_t *g = t->grey + r;
+    int f = 0, l = n - 1;
+    while (f < n && nl[f] == g[f]) f++;
+    if (f == n) return;
+    while (nl[l] == g[l]) l--;
+    if (t->xrgb) write_row(g + f, t->xrgb + r + f, nl + f, l - f + 1);
+    else memcpy(g + f, nl + f, (size_t)(l - f + 1));
+    box_add(&c->box, x0 + f, y, x0 + l + 1, y + 1);
+}
+
+/* ink on paper: the ink's own level over white, black where that is no lighter than the
+ * paper is high (gr: the grain's row, from column xi), else g stays */
+static void grain_row(uint8_t *restrict nl, const uint8_t *restrict g, const uint16_t *restrict cov, int a, int n,
+                      int ink, const uint8_t *restrict gr, int size, int xi)
+{
+    /* alpha and grey in one factor, <= 255: cov * f stays in 16 bits, eight pixels to a vector */
+    uint16_t f = (uint16_t)((a * (255 - ink) + 128) >> 8);
+    while (n > 0) {
+        int k = size - xi < n ? size - xi : n;
+        const uint8_t *restrict h = gr + xi;
+        if (cov) {
+            for (int i = 0; i < k; i++) {
+                uint8_t v = (uint8_t)(255 - ((uint16_t)(cov[i] * f + 128) >> 8));
+                nl[i] = g[i] & (uint8_t)-(v > h[i]);
+            }
+            cov += k;
+        } else {
+            uint8_t v = (uint8_t)(255 - f);
+            for (int i = 0; i < k; i++) nl[i] = g[i] & (uint8_t)-(v > h[i]);
+        }
+        nl += k; g += k; n -= k; xi = 0;
+    }
+}
+
+/* grain_row for a brush that builds up: acc is the ink each pixel got so far (x 1/256). The first
+ * pass reaches as deep as its own ink, what comes on top adds to that up to lim */
+static void build_row(uint8_t *restrict nl, const uint8_t *restrict g, const uint16_t *restrict cov, int a, int n, int ink,
+                      const uint8_t *restrict gr, int size, int xi, uint16_t *restrict acc, int kb, int lim)
+{
+    uint16_t f = (uint16_t)((a * (255 - ink) + 128) >> 8);
+    while (n > 0) {
+        int k = size - xi < n ? size - xi : n;
+        const uint8_t *restrict h = gr + xi;
+        for (int i = 0; i < k; i++) {
+            uint32_t v = ((uint32_t)(cov ? cov[i] : 256) * f + 128) >> 8, A = acc[i], top = v << 8;
+            uint32_t miss = A < (uint32_t)lim ? (uint32_t)lim - A : 0;
+            uint32_t more = (miss * (v * (uint32_t)kb >> 4)) >> 12;      /* (miss < 2^16, kb < 2^12: 32 bits hold it) */
+            more = more < miss ? more : miss;
+            A = A + more > top ? A + more : top;
+            acc[i] = (uint16_t)A;
+            nl[i] = g[i] & (uint8_t)-((255 - (A >> 8)) > h[i]);
+        }
+        if (cov) cov += k;
+        nl += k; g += k; acc += k; n -= k; xi = 0;
+    }
+}
+
+/* live greys: the ink's depth at each pixel (the build-up's, where the brush builds up) with
+ * the paper's tooth on it, as the grey of its level; darker than g, else g stays */
+static void grey_row(ctx *c, uint8_t *restrict nl, const uint8_t *restrict g, const uint16_t *restrict cov, int a, int n,
+                     int x0, int y, size_t r)
+{
+    const epdb_target *t = c->t;
+    const int f = (a * (255 - c->ink) + 128) >> 8;
+    const uint8_t *gr = c->grain ? t->grain + (size_t)((y + t->gy) & (t->gsize - 1)) * t->gsize : NULL;
+    for (int i = 0; i < n; i++) {
+        uint32_t v = ((uint32_t)(cov ? cov[i] : 256) * (unsigned)f + 128) >> 8;
+        if (c->kb) {                    /* (build_row's rule) */
+            uint32_t A = t->acc[r + i], top = v << 8, miss = A < (uint32_t)c->lim ? (uint32_t)c->lim - A : 0;
+            uint32_t more = (miss * (v * (uint32_t)c->kb >> 4)) >> 12;
+            more = more < miss ? more : miss;
+            A = A + more > top ? A + more : top;
+            t->acc[r + i] = (uint16_t)A;
+            v = A >> 8;
+        }
+        const int h = gr ? gr[(x0 + i + t->gx) & (t->gsize - 1)] : -1;
+        uint8_t q = c->greys[c->tone && h >= 0 ? c->tone[(v > 255 ? 63 : v >> 2) << 6 | h >> 2] : grey_tone((int)v, h)];
+        nl[i] = q < g[i] ? q : g[i];
+    }
+}
+
 /* pixels [x0, x0+n) of row y (n <= CHUNK), coverage cov (NULL: full) x alpha a */
 static void apply_row(ctx *c, int y, int x0, int n, const uint16_t *cov, int a)
 {
     const epdb_target *t = c->t;
     size_t r = (size_t)y * t->stride + x0;
     uint8_t *g = t->grey + r;
+    if (c->greys) {
+        uint8_t nl[CHUNK];
+        grey_row(c, nl, g, cov, a, n, x0, y, r);
+        put_row(c, y, x0, n, nl);
+        return;
+    }
+    if (c->grain) {
+        uint8_t nl[CHUNK];
+        int m = t->gsize - 1;
+        if (c->kb) build_row(nl, g, cov, a, n, c->ink, t->grain + (size_t)((y + t->gy) & m) * t->gsize, t->gsize, (x0 + t->gx) & m,
+                             t->acc + r, c->kb, c->lim);
+        else grain_row(nl, g, cov, a, n, c->ink, t->grain + (size_t)((y + t->gy) & m) * t->gsize, t->gsize, (x0 + t->gx) & m);
+        if (t->halo) for (int i = 0; i < n; i++) if (!nl[i]) t->halo[r + i] = 0;    /* (the ink supersedes a pending level) */
+        put_row(c, y, x0, n, nl);
+        return;
+    }
     if (t->halo) {
         for (int i = 0; i < n; i++) put_halo(c, x0 + i, y, r + i, cov ? cov[i] : 256, a);
         return;
@@ -380,13 +549,7 @@ static void apply_row(ctx *c, int y, int x0, int n, const uint16_t *cov, int a)
         if (c->blend == NB_DARKEN) for (int i = 0; i < n; i++) nl[i] = nl[i] < g[i] ? nl[i] : g[i];
         else if (c->blend == NB_LIGHTEN) for (int i = 0; i < n; i++) nl[i] = nl[i] > g[i] ? nl[i] : g[i];
     }
-    int f = 0, l = n - 1;
-    while (f < n && nl[f] == g[f]) f++;
-    if (f == n) return;
-    while (nl[l] == g[l]) l--;
-    if (t->xrgb) write_row(g + f, t->xrgb + r + f, nl + f, l - f + 1);
-    else memcpy(g + f, nl + f, (size_t)(l - f + 1));
-    box_add(&c->box, x0 + f, y, x0 + l + 1, y + 1);
+    put_row(c, y, x0, n, nl);
 }
 
 /* floor / ceil to int without libm calls (x86-64 baseline has no roundss) */
@@ -537,7 +700,7 @@ epdb_box epdb_segment(const epd_brush *b, float dmin, float dmax, float pexp,
                       epdb_stroke *s, const epdb_point *p, const epdb_target *t,
                       epdb_box *halo_box)
 {
-    ctx c = { t, 0, 0, {0, 0, 0, 0}, {0, 0, 0, 0} };
+    ctx c = { .t = t };
     if (halo_box) *halo_box = c.hbox;
     if (!(fabsf(p->x) < 1e6f && fabsf(p->y) < 1e6f)) return c.box;    /* (NaN, garbage: ignored) */
     float dx = p->x - s->lx, dy = p->y - s->ly, L = sqrtf(dx * dx + dy * dy);
@@ -553,9 +716,11 @@ epdb_box epdb_segment(const epd_brush *b, float dmin, float dmax, float pexp,
     if (L < 1e5f) s->run += L;
     s->lx = p->x; s->ly = p->y; s->lt = p->t;
     if (s->n < 1 << 30) s->n++;
-    if (!b || b->kind == NB_NONE || !t || !t->grey) return c.box;
+    if (!b || b->kind >= NB_NONE || !t || !t->grey) return c.box;
     c.ink = b->ink;
     c.blend = b->blend;
+    c.grain = t->grain && b->kind == NB_INK && b->blend == NB_DARKEN;
+    if (t->greys && epdb_greys(b, c.grain)) c.greys = t->greys, c.tone = b->tone;
 
     /* dynamics at this report */
     float pr = clampf(p->pressure, 0, 1), ps;
@@ -588,6 +753,11 @@ epdb_box epdb_segment(const epd_brush *b, float dmin, float dmax, float pexp,
         if (st2 > step) step = st2;
     }
 
+    if (c.grain && t->acc && b->build) {
+        float kb = b->build * 32 * step / D;
+        c.kb = kb < 1 ? 1 : kb > 4095 ? 4095 : (int)(kb + .5f);
+        c.lim = b->build_max << 8;
+    }
     dab k = { 0, 0, D, ang, (int)op, 0 };
     float pos = 0;
     for (int fi = first;; fi = 0) {

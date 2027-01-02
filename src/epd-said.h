@@ -20,14 +20,14 @@ typedef struct {
     int kind;                   /* 0: nothing said */
     box b;                      /* where it holds (the app's surface) */
     box flash;                  /* CONTENT_FLASH: the damage of its frames, inside b */
-    unsigned long n[5];         /* frames said, by kind (stats) */
+    unsigned long n[6];         /* frames said, by kind (stats) */
 } epd_said;
 
-static inline int epd_said_rank(int kind) { return kind == CONTENT_FLASH ? 4 : kind == CONTENT_PAGE ? 3 : kind == CONTENT_MOTION ? 2 : 1; }
+static inline int epd_said_rank(int kind) { return kind == CONTENT_FLASH ? 5 : kind == CONTENT_PAGE ? 4 : kind == CONTENT_FOLLOW ? 3 : kind == CONTENT_MOTION ? 2 : 1; }
 
 static inline const char *epd_said_name(int kind)
 {
-    static const char *const n[] = { "nothing", "page", "motion", "flash", "ui" };
+    static const char *const n[] = { "nothing", "page", "motion", "flash", "ui", "follow" };
     return n[kind];
 }
 
@@ -42,7 +42,7 @@ static inline void epd_said_cmd(epd_said *s, const char *cmd)
 static inline void epd_said_frame(epd_said *s, int kind, box hr, const box *r, int n)
 {
     if (s->off) return;
-    if (kind < CONTENT_PAGE || kind > CONTENT_UI) {
+    if (kind < CONTENT_PAGE || kind > CONTENT_FOLLOW) {
         for (int k = 0; k < n && s->kind; k++)
             if (!box_empty(box_clip(r[k], s->b))) s->kind = 0;
         return;

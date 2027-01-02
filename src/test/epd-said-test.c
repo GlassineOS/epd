@@ -13,12 +13,12 @@ static int same(box a, box b) { return a.x0 == b.x0 && a.y0 == b.y0 && a.x1 == b
 
 int main(void)
 {
-    static const int kinds[] = { CONTENT_UI, CONTENT_MOTION, CONTENT_PAGE, CONTENT_FLASH };  /* weakest first */
+    static const int kinds[] = { CONTENT_UI, CONTENT_MOTION, CONTENT_FOLLOW, CONTENT_PAGE, CONTENT_FLASH };  /* weakest first */
     const box win = { 0, 100, 1000, 900 }, body = { 0, 100, 1000, 800 }, foot = { 0, 860, 1000, 900 }, other = { 1100, 0, 1400, 90 };
 
     /* every pair, over each other: the stronger stays, whichever came first */
-    for (int i = 0; i < 4; i++)
-        for (int k = 0; k < 4; k++) {
+    for (int i = 0; i < 5; i++)
+        for (int k = 0; k < 5; k++) {
             epd_said s = {0};
             epd_said_frame(&s, kinds[i], win, &body, 1);
             epd_said_frame(&s, kinds[k], win, &foot, 1);
@@ -26,7 +26,7 @@ int main(void)
             CHECK(epd_said_at(&s, body) == want, "%s then %s: %s", epd_said_name(kinds[i]), epd_said_name(kinds[k]), epd_said_name(s.kind));
         }
     /* apart from each other: the newest */
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         epd_said s = {0};
         epd_said_frame(&s, CONTENT_FLASH, win, &body, 1);
         epd_said_frame(&s, kinds[i], other, &other, 1);
@@ -63,7 +63,7 @@ int main(void)
     epd_said_frame(&s, CONTENT_PAGE, win, &body, 1);
     epd_said_cmd(&s, "@hints=off\n");
     CHECK(!epd_said_at(&s, body), "hints=off: a said frame stayed");
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         epd_said_frame(&s, kinds[i], win, &body, 1);
         CHECK(!epd_said_at(&s, body) && box_empty(epd_said_flash(&s, &body, 1)), "hints=off: %s taken", epd_said_name(kinds[i]));
     }

@@ -184,9 +184,9 @@ static void t_file(void)
     struct { int off; uint8_t v; const char *what; } bad[] = {
         { 0, 'X', "magic" }, { 4, 2, "version" }, { 5, 1, "version hi" }, { 6, 3, "kind" }, { 7, 3, "blend" },
         { 10, 3, "angle mode" }, { 11, 9, "scatter" }, { 14, 19, "spacing low" }, { 15, 16, "spacing high" },
-        { 17, 0, "elongation" }, { 21, 8, "pos jitter" }, { 26, 0x10, "curves present" }, { 27, 1, "reserved 27" },
+        { 17, 0, "elongation" }, { 21, 8, "pos jitter" }, { 26, 0x10, "curves present" },
         { 28 + 32 + 5, 1, "absent curve set" }, { 92, 65, "tip size" }, { 93, 0, "variants 0" },
-        { 93, 17, "variants 17" }, { 94, 1, "reserved 94" }, { 95, 1, "reserved 95" },
+        { 93, 17, "variants 17" }, { 94, 1, "a limit without a rate" }, { 95, 1, "reserved 95" },
     };
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
         memcpy(buf2, buf, n);
@@ -712,9 +712,165 @@ static double now(void)
 }
 
 /* us per dab: an ink dab, then the same dab erasing it (every dab changes its pixels) */
+/* paper grain: against a per-pixel reference, and what it must leave alone */
+static uint8_t gfile[NB_GHDR + 64 * 64];
+static epd_brush *mk_grain(void)
+{
+    memcpy(gfile, "EPGR\1\0\100\0", 8);
+    for (int i = 0; i < 64 * 64; i++) gfile[NB_GHDR + i] = (uint8_t)(rand() & 255);
+    char err[96] = "";
+    epd_brush *g = epdb_load_grain(gfile, sizeof gfile, err, sizeof err);
+    CHECK(g, "grain: %s", err);
+    return g;
+}
+static void t_grain(void)
+{
+    epd_brush *g = mk_grain();
+    int gs = 0;
+    const uint8_t *gr = epdb_grain(g, &gs);
+    CHECK(gr && gs == 64 && epdb_kind(g) == NB_GRAIN, "a grain's heights");
+    /* bad files */
+    char err[96];
+    CHECK(!epdb_load_grain(gfile, sizeof gfile - 1, err, sizeof err), "a short grain");
+    CHECK(!epdb_load(gfile, sizeof gfile, err, sizeof err), "a grain is no brush");
+    gfile[6] = 48;
+    CHECK(!epdb_load_grain(gfile, NB_GHDR + 48 * 48, err, sizeof err), "a size that is no power of two");
+    gfile[6] = 0; gfile[7] = 4;
+    CHECK(!epdb_load_grain(gfile, sizeof gfile, err, sizeof err), "too large");
+    static uint8_t alpha[W * H], base[W * H];
+    static uint8_t tip[32 * 32];
+    for (size_t i = 0; i < sizeof tip; i++) tip[i] = (uint8_t)(i * 97 % 256);
+    for (int k = 0; k < 4; k++) {               /* disc, soft disc, grey ellipse, mask */
+        epdb_desc d;
+        epdb_desc_default(&d);
+        d.opacity = 150;
+        if (k == 1) d.hardness = 0.2f;
+        if (k == 2) { d.elongation = 0.3f; d.angle_deg = 30; d.grey = 90; }
+        if (k == 3) { d.tip = tip; d.tip_size = 32; d.angle_deg = 20; }
+        epd_brush *b = mk(&d);
+        for (int gx = 0; gx < 64; gx += 21) {
+            /* one dab without grain or dither on white: the ink's own level per pixel */
+            epdb_stroke s;
+            epdb_point p = pt(303.3f, 201.8f, 1, 0);
+            epdb_target t = tgt(0, 0);
+            clear(255);
+            epdb_stroke_begin(&s, &p, 1);
+            epdb_segment(b, 40, 40, 1, &s, &p, &t, NULL);
+            memcpy(alpha, grey, sizeof grey);
+            /* the same dab on a page with greys, on paper; the halo on makes no difference */
+            for (int hal = 0; hal < 2; hal++) {
+                clear(255);
+                for (int i = 0; i < W * H; i++) { grey[i] = base[i] = (uint8_t)(i * 31 % 256); xrgb[i] = 0xFF000000u | base[i] * 0x010101u; }
+                t = tgt(1, hal);
+                t.grain = gr; t.gsize = gs; t.gx = gx; t.gy = 63 - gx;
+                epdb_box hb, w;
+                epdb_stroke_begin(&s, &p, 1);
+                w = epdb_segment(b, 40, 40, 1, &s, &p, &t, &hb);
+                int bad = 0, out = 0, inked = 0;
+                for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+                    int i = y * W + x, h = gr[((y + 63 - gx) & 63) * 64 + ((x + gx) & 63)], want = alpha[i] > h ? base[i] : 0;
+                    /* (alpha x grey is rounded once here, twice above: a level apart at most) */
+                    int near = abs(alpha[i] - h) <= 1 && alpha[i] < 255 && (grey[i] == base[i] || !grey[i]);
+                    bad += (grey[i] != want && !near) || xrgb[i] != (0xFF000000u | (uint32_t)grey[i] * 0x010101u);
+                    out += grey[i] != base[i] && (x < w.x0 || x >= w.x1 || y < w.y0 || y >= w.y1);
+                    inked += grey[i] != base[i];
+                }
+                CHECK(!bad && !out && inked > 50, "brush %d at %d, halo %d: %d wrong, %d outside the box, %d inked", k, gx, hal, bad, out, inked);
+                CHECK(hb.x0 >= hb.x1, "no halo on paper");
+            }
+        }
+        epdb_unref(b);
+    }
+    /* the same spot twice: the same peaks; an eraser and a lighten brush ignore the paper */
+    epdb_desc d;
+    epdb_desc_default(&d);
+    for (int k = 0; k < 2; k++) {
+        d.kind = k ? NB_INK : NB_ERASE; d.blend = k ? NB_LIGHTEN : NB_REPLACE; d.grey = 255; d.hardness = 0.5f;
+        epd_brush *b = mk(&d);
+        epdb_point p[2] = { pt(100, 100, 1, 0), pt(300, 180, 1, 0.01) };
+        epdb_target t = tgt(1, 0);
+        clear(0);
+        stroke(b, 20, 20, 1, p, 2, 5, &t, NULL);
+        memcpy(base, grey, sizeof grey);
+        t.grain = gr; t.gsize = gs;
+        clear(0);
+        stroke(b, 20, 20, 1, p, 2, 5, &t, NULL);
+        CHECK(!memcmp(base, grey, sizeof grey), "kind %d changed by the paper", d.kind);
+        epdb_unref(b);
+    }
+    epdb_desc_default(&d);
+    d.opacity = 128;
+    epd_brush *b = mk(&d);
+    epdb_point p[2] = { pt(100, 100, 1, 0), pt(300, 180, 1, 0.01) };
+    epdb_target t = tgt(1, 0);
+    t.grain = gr; t.gsize = gs;
+    clear(255);
+    stroke(b, 20, 20, 1, p, 2, 5, &t, NULL);
+    memcpy(base, grey, sizeof grey);
+    for (int i = 0; i < 5; i++) stroke(b, 20, 20, 1, p, 2, 99 + (uint32_t)i, &t, NULL);
+    CHECK(!memcmp(base, grey, sizeof grey), "going over it again finds other peaks");
+    epdb_unref(b);
+    epdb_unref(g);
+}
+
+/* build-up: going over a spot again reaches deeper, up to the limit, in one stroke; without a rate
+ * or an acc everything is as before */
+static long t_passes(epd_brush *b, const uint8_t *gr, int gs, uint16_t *acc, int passes, uint8_t *px, int w, int h)
+{
+    memset(px, 255, (size_t)w * h);
+    if (acc) memset(acc, 0, (size_t)w * h * sizeof *acc);
+    epdb_target t = { px, NULL, w, h, w, NULL, NULL, 0, 0 };
+    t.grain = gr; t.gsize = gs; t.acc = acc;
+    epdb_stroke st;
+    epdb_point p = { 40, 40, 1, 0, 0, 0, 1 };
+    epdb_stroke_begin(&st, &p, 1);
+    for (int i = 0; i < passes; i++)
+        for (int k = 1; k <= 20; k++) {
+            p.x = i & 1 ? 160 - k * 6 : 40 + k * 6;
+            p.t += .004;
+            epdb_segment(b, 20, 20, 1, &st, &p, &t, NULL);
+        }
+    long n = 0;
+    for (int y = 36; y < 44; y++) for (int x = 60; x < 140; x++) n += px[y * w + x] == 0;
+    return n * 100 / (8 * 80);
+}
+static void t_build(void)
+{
+    enum { TW = 200, TH = 80 };
+    static uint8_t px[TW * TH], plain[TW * TH], f[NB_HDR];
+    static uint16_t acc[TW * TH];
+    char err[80];
+    int gs;
+    epd_brush *g = mk_grain();
+    const uint8_t *gr = epdb_grain(g, &gs);
+    epdb_desc d;
+    epdb_desc_default(&d);
+    d.opacity = 60;
+    epd_brush *b0 = epdb_load(f, epdb_encode(&d, f), err, sizeof err);
+    d.build = 4; d.build_max = 180;
+    epd_brush *b = epdb_load(f, epdb_encode(&d, f), err, sizeof err);
+    CHECK(b0 && b && !epdb_builds(b0) && epdb_builds(b), "a brush that builds up: %s", err);
+    long one = t_passes(b, gr, gs, acc, 1, px, TW, TH), four = t_passes(b, gr, gs, acc, 4, px, TW, TH), many = t_passes(b, gr, gs, acc, 80, px, TW, TH);
+    CHECK(one >= 20 && one < four && four < many, "passes darken: %ld %ld %ld %%", one, four, many);
+    CHECK(many > 60 && many <= 75, "up to the limit: %ld %%", many);
+    long p1 = t_passes(b0, gr, gs, acc, 1, plain, TW, TH), p9 = t_passes(b0, gr, gs, acc, 9, px, TW, TH);
+    CHECK(p1 == p9, "no rate, no build-up: %ld %ld", p1, p9);
+    for (int i = 0; i < TW * TH; i++) if (acc[i]) { CHECK(0, "a brush without a rate wrote acc"); break; }
+    t_passes(b, gr, gs, NULL, 1, px, TW, TH);
+    CHECK(!memcmp(px, plain, sizeof px), "without an acc: as without a rate");
+    f[27] = 0;
+    CHECK(!epdb_load(f, NB_HDR, err, sizeof err), "a limit without a rate");
+    d.build = 255; d.build_max = 255; d.opacity = 255;
+    epd_brush *x = epdb_load(f, epdb_encode(&d, f), err, sizeof err);
+    CHECK(x && t_passes(x, gr, gs, acc, 9, px, TW, TH) == 100, "the strongest covers all");
+    epdb_unref(x); epdb_unref(b); epdb_unref(b0); epdb_unref(g);
+}
+
+static const uint8_t *bench_grain;
 static void bench_one(const char *name, epd_brush *b, epd_brush *e, float d, int dither)
 {
     epdb_target t = tgt(dither, 0);
+    if (dither == 2) { t.grain = bench_grain; t.gsize = 64; t.gx = 13; }
     int reps = (int)(2e6 / (d * d)) + 200;
     clear(255);
     epdb_stroke s;
@@ -729,7 +885,7 @@ static void bench_one(const char *name, epd_brush *b, epd_brush *e, float d, int
     }
     double dt = now() - t0;
     long nd = epdb_stats_dabs - d0;
-    printf("  %-20s d %2.0f %s: %6.2f us/dab\n", name, d, dither ? "dither" : "      ", dt * 1e6 / nd);
+    printf("  %-20s d %2.0f %s: %6.2f us/dab\n", name, d, dither == 2 ? "grain " : dither ? "dither" : "      ", dt * 1e6 / nd);
 }
 
 static void pair(epdb_desc *d, epd_brush **b, epd_brush **e)
@@ -758,14 +914,63 @@ static void bench(void)
     d.tip = tip; d.tip_size = 32; d.tip_variants = 4; d.angle_deg = 20;
     pair(&d, &b[3], &e[3]);
     printf("bench:\n");
-    for (int dither = 0; dither < 2; dither++)
+    epd_brush *g = mk_grain();
+    int gs;
+    bench_grain = epdb_grain(g, &gs);
+    for (int dither = 0; dither < 3; dither++)
         for (int k = 0; k < 4; k++)
             for (int sz = 8; sz <= 64; sz *= 2) bench_one(nm[k], b[k], e[k], (float)sz, dither);
     for (int k = 0; k < 4; k++) { epdb_unref(b[k]); epdb_unref(e[k]); }
 }
 
+/* a tone table: kept by the file, used for greys on paper only, exact at its own points */
+static void test_tone(void)
+{
+    static uint8_t f[NB_MAXFILE], f2[NB_MAXFILE], tone[NB_TONE], grain[8 + 16 * 16], id[256], px[64 * 64], no[64 * 64];
+    char err[99] = "";
+    int gs;
+    for (int i = 0; i < 256; i++) tone[i] = (uint8_t)((i >> 4) * 17 * (i & 15) / 15), id[i] = (uint8_t)(255 - i);
+    memcpy(grain, "EPGR\1\0\20\0", 8);
+    for (int i = 0; i < 256; i++) grain[8 + i] = (uint8_t)((i & 15) * 17);
+    epd_brush *g = epdb_load_grain(grain, sizeof grain, err, sizeof err);
+    CHECK(g, "tone: grain: %s", err);
+    epdb_desc d;
+    epdb_desc_default(&d);
+    size_t n0 = epdb_encode(&d, f2);
+    d.tone = tone;
+    size_t n = epdb_encode(&d, f);
+    CHECK(n == n0 + NB_TONE && !memcmp(f + n0, tone, NB_TONE), "tone: the file's length and table");
+    epd_brush *b = epdb_load(f, n, err, sizeof err), *b0 = epdb_load(f2, n0, err, sizeof err);
+    CHECK(b && epdb_toned(b) && b0 && !epdb_toned(b0), "tone: loaded: %s", err);
+    CHECK(!epdb_load(f, n - 1, err, sizeof err) && !epdb_load(f, n0, err, sizeof err), "tone: a short file");
+    f[95] = 2;
+    CHECK(!epdb_load(f, n, err, sizeof err), "tone: an unknown flag");
+    static const uint8_t thr[64 * 64];
+    for (int greys = 1; greys >= 0; greys--) {
+        long off = 0, seen = 0;
+        for (int k = 0; k < 2; k++) {
+            uint8_t *o = k ? no : px;
+            memset(o, 255, sizeof px);
+            epdb_target t = { .grey = o, .w = 64, .h = 64, .stride = 64, .thresh = greys ? NULL : thr, .tw = 64, .th = 64,
+                              .grain = epdb_grain(g, &gs), .gsize = 16, .greys = greys ? id : NULL };
+            epdb_stroke st;
+            epdb_point q = { 32, 32, 1, 0, 0, 1, 0 };
+            epdb_stroke_begin(&st, &q, 7);
+            epdb_segment(k ? b0 : b, 30, 30, 1, &st, &q, &t, 0);
+        }
+        for (int x = 24; x < 40; x++) {
+            int h = (x & 15) * 17, got = 255 - px[32 * 64 + x];
+            seen++;
+            off += greys ? abs(got - h) > 5 : got != 255 - no[32 * 64 + x];
+        }
+        CHECK(seen == 16 && !off, "tone: %s: %ld of %ld off", greys ? "greys follow the table" : "dots as without it", off, seen);
+    }
+    epdb_unref(b); epdb_unref(b0); epdb_unref(g);
+}
+
 int main(int argc, char **argv)
 {
+    test_tone();
     srand(1);
     for (int i = 0; i < 64 * 64; i++) thr[i] = (uint8_t)(rand() % 255);
     t_file();
@@ -777,6 +982,8 @@ int main(int argc, char **argv)
     t_scatter();
     t_cap();
     t_clip();
+    t_grain();
+    t_build();
     if (argc > 1 && !strcmp(argv[1], "bench")) bench();
     printf(fails ? "epd-brush: %d FAILED\n" : "epd-brush: ok\n", fails);
     return fails != 0;
