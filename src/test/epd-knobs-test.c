@@ -54,6 +54,8 @@ static void ref_apply(const char *cmd, epd_stream *eng)
         int ms = atoi(v + 10);
         __atomic_store_n(&epd_stream_link_warm_ms, ms < 0 ? 0 : ms, __ATOMIC_RELAXED);
     }
+    if (strstr(cmd, "stagger_keep=on")) epd_stream_stag_keep = 1;     /* (added with the table) */
+    if (strstr(cmd, "stagger_keep=off")) epd_stream_stag_keep = 0;
     if ((v = strstr(cmd, "lane_par_lines="))) {        /* (added with the table: an int, 0..) */
         int n = atoi(v + 15);
         __atomic_store_n(&epd_stream_lane_par_lines, n < 0 ? 0 : n, __ATOMIC_RELAXED);

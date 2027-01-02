@@ -3722,6 +3722,84 @@ static void scenario_pointer(void)
     }
 }
 
+/* a drawing: the app says ui for the picture that takes over from the pen's ink. Black and white at
+ * once, however large, then all of its greys at the pause; no ink debt. Said nothing: as handwriting */
+static void scenario_said_ink(void)
+{
+    static const int size[][2] = { { 200, 100 }, { 500, 400 }, { 900, 800 } };
+    for (int k = 0; k < 6; k++) {
+        int w = size[k / 2][0], h = size[k / 2][1], ui = k & 1;
+        policy p;
+        pol_init(&p, W, H);
+        actions o = { 0 };
+        int64_t t = 20000;
+        pol_step(&p, t - 5000, 0, 0, 0, &o);
+        for (int i = 0; i < 100; i++, t += 5) {
+            o.n = 0;
+            pol_ink(&p, (box){ 300, 300 + h * i / 100, 300 + w, 320 + h * i / 100 }, t, &o);
+            pol_step(&p, t, 1, 0, 0, &o);
+        }
+        burst_in in = { .now = t += 15, .pwin = { 0, 0, W, H }, .content = ui ? CONTENT_UI : CONTENT_NONE };
+        list_add(&in.ch, (box){ 300, 300, 300 + w, 320 + h });
+        o.n = 0;
+        pol_burst(&p, &in, &o);
+        int du = 0, grey = 0, late = 0;
+        for (int i = 0; i < o.n; i++) if (o.a[i].kind == A_SEND) { du += o.a[i].wf == WF_DU; grey += o.a[i].wf != WF_DU; }
+        CHECK(du == 1 && !grey, "said ink %d: %d fast, %d greys at once", k, du, grey);
+        int64_t t0 = t, at = 0;
+        for (; t < t0 + 9000; t += 5) {
+            o.n = 0;
+            pol_step(&p, t, 0, 0, 0, &o);
+            for (int i = 0; i < o.n; i++) if (o.a[i].kind == A_SEND) { if (!late++) at = t - t0; grey += o.a[i].wf != WF_DU; }
+        }
+        if (ui) CHECK(late == 1 && grey == 1 && at <= 600, "said ink %d: %d updates after, first at %d ms", k, late, (int)at);
+        else CHECK(!late || at > 2500, "handwriting %d: greys at %d ms", k, (int)at);
+    }
+}
+
+/* CONTENT_FOLLOW: a finger smudges, slow or fast, right after pen ink or not: every step is the same
+ * fast one (cut only where cut steps end black or white too), and its end picture brings the greys at once, without a flash */
+static void scenario_follow(void)
+{
+    static const double speed[] = { 0, 0.05, 0.3, 2 };
+    for (int k = 0; k < 32; k++) {
+        policy p;
+        pol_init(&p, W, H);
+        pol_config(&p, "motion=adaptive idle_ms=400 quiet_ms=0");
+        p.has_engine = 1;
+        p.steps_whole = k >> 4;
+        actions o = { 0 };
+        int64_t t = 20000;
+        int r = k & 4 ? 200 : 40, slow = 0, cuts = 0, n = 0, grey = 0, flash = 0, late = 0;
+        pol_step(&p, t - 5000, 0, 0, 0, &o);
+        if (k & 8) { pol_ink(&p, (box){ 300, 300, 700, 700 }, t, &o); pol_step(&p, t, 1, 0, 0, &o); t += 100; }
+        for (int i = 0; i < 400; i++, t += 17) {
+            int x = 300 + i % 100 * 3;
+            pol_finger(&p, t, 1, speed[k & 3]);
+            burst_in in = { .now = t, .pwin = { 0, 0, W, H }, .content = CONTENT_FOLLOW };
+            list_add(&in.ch, (box){ x - r, 500 - r, x + r, 500 + r });
+            pol_damage_said(&p, t);
+            o.n = 0;
+            pol_burst(&p, &in, &o);
+            for (int q = 2; q < 17; q += 5) pol_step(&p, t + q, 0, 0, 0, &o);
+            for (int j = 0; j < o.n; j++) if (o.a[j].kind == A_SEND) { n++; slow += o.a[j].wf != WF_DU; cuts += o.a[j].wf == WF_DU && o.a[j].n > 0; }
+        }
+        CHECK(n >= 400 && !slow && cuts == (k >> 4 ? n : 0), "follow %d: of %d steps %d slow, %d cut", k, n, slow, cuts);
+        pol_finger(&p, t, 0, 0);
+        burst_in end = { .now = t, .pwin = { 0, 0, W, H }, .content = CONTENT_UI };
+        list_add(&end.ch, (box){ 300 - r, 500 - r, 600 + r, 500 + r });
+        pol_damage_said(&p, t);
+        o.n = 0;
+        pol_burst(&p, &end, &o);
+        for (int64_t t0 = t; t < t0 + 5000; t += 5) {
+            for (int j = 0; j < o.n; j++) if (o.a[j].kind == A_SEND) { grey += o.a[j].wf == WF_GC16; flash += o.a[j].mode == M_AREA || o.a[j].mode == M_SCREEN; late += t - t0 > 600; }
+            o.n = 0;
+            pol_step(&p, t, 0, 0, 0, &o);
+        }
+        CHECK(grey >= 1 && !flash && !late, "follow %d: its end: %d greys, %d flashes, %d late", k, grey, flash, late);
+    }
+}
+
 int main(void)
 {
     for (unsigned seed = 1; seed <= 200 && fails < 5; seed++) parity(seed, 5000);
@@ -3733,6 +3811,8 @@ int main(void)
     scenario_page_melt(0);
     scenario_page_melt(1);
     scenario_content();
+    scenario_said_ink();
+    scenario_follow();
     for (int hold = 0; hold < 2; hold++) { scenario_said_page(hold, 0); scenario_said_page(hold, 1); }
     for (int k = 0; k < 8; k++) scenario_leafing(k >> 2, k & 1, k & 2 ? CONTENT_PAGE : CONTENT_NONE);
     scenario_said_kinds(0);

@@ -45,22 +45,38 @@
  * 22 2 scatter size jitter x 1/65535 (0..1)
  * 24 2 scatter opacity jitter x 1/65535 (0..1)
  * 26 1 curves present: bit c = curve c (NB_CURVE_*) below is valid
- * 27 1 reserved 0
+ * 27 1 build-up x 1/8 (0: none; the most a pass adds, see epdb_target.acc)
  * 28 64 curves[4][16] uint8 (see glassine_ink_v1 set_curve)
  * 92 1 tip size 0..64 (0 = the disc)
  * 93 1 tip variants 1..16 (1 for the disc)
- * 94 2 reserved 0
+ * 94 1 build-up limit 0..255 (0 without build-up)
+ * 95 1 1: a tone table follows the tip masks (0: none)
  * 96 - tip masks: size*size*variants bytes, 255 = full ink
- * total = 96 + size*size*variants (<= 96 + 64 KiB) */
+ * then, with a tone table, 256 bytes: [ink depth / 17][paper height / 17] = how dark that is
+ * (0 white .. 255 black); it is for live greys on paper (epdb_target.greys), else unused
+ * total = 96 + size*size*variants (<= 96 + 64 KiB) + 256 with a tone table */
 #define NB_MAGIC "EPDB"
 #define NB_VERSION 1
 #define NB_HDR 96
+#define NB_TONE 256
+#define NB_MAXFILE (NB_HDR + 64 * 64 * 16 + NB_TONE)
 #define NB_MAXTIP 64
 #define NB_MAXVAR 16
 #define NB_DIR "/run/glassine-ink"
-enum { NB_INK, NB_ERASE, NB_NONE };
+enum { NB_INK, NB_ERASE, NB_NONE, NB_GRAIN };   /* NB_GRAIN: not a brush, a grain file (below) */
 enum { NB_DARKEN, NB_LIGHTEN, NB_REPLACE };
 enum { NB_ANG_FIXED, NB_ANG_DIRECTION, NB_ANG_TILT };
+/* ---- the grain file: a canvas's paper (glassine_ink_v1 v6 set_grain) ----
+ * /run/glassine-ink/<id>.grain, id as a brush file's; named on the brush line as
+ * grain=<id>,<ox>,<oy>: panel buffer pixel (x, y) has the height at column
+ * (x + ox) mod size, row (y + oy) mod size.
+ * 0 4 magic "EPGR", 4 2 version (1), 6 2 size (a power of two, 16..512),
+ * 8 size*size heights, 0 the lowest .. 255 the highest, which takes ink first.
+ * The compositor has turned it to the panel buffer's axes. */
+#define NB_GMAGIC "EPGR"
+#define NB_GHDR 8
+#define NB_MINGRAIN 16
+#define NB_MAXGRAIN 512
 enum { NB_CURVE_P_SIZE, NB_CURVE_P_OPACITY, NB_CURVE_V_SIZE, NB_CURVE_T_SIZE, NB_NCURVE };
 
 /* the decoded settings (also what sway fills before epdb_encode) */
@@ -70,14 +86,16 @@ typedef struct {
     float pos_jitter, size_jitter, op_jitter;
     uint8_t curves_present;
     uint8_t curve[NB_NCURVE][16];
+    uint8_t build, build_max;           /* build-up: rate x 1/8, limit; 0: none */
     uint8_t tip_size, tip_variants;
     const uint8_t *tip;                 /* tip_size^2 * tip_variants bytes (NULL: disc) */
+    const uint8_t *tone;                /* NB_TONE bytes (NULL: none) */
 } epdb_desc;
 
 /* the default: a hard black disc, spacing 0.25 (= today's brush) */
 void epdb_desc_default(epdb_desc *d);
 /* the file bytes for d (clamped to the ranges above); returns the length,
- * 0 on error; out must hold NB_HDR + 64*64*16 bytes */
+ * 0 on error; out must hold NB_MAXFILE bytes */
 size_t epdb_encode(const epdb_desc *d, uint8_t *out);
 /* the 16-hex id of file bytes (SHA-256's first 8 bytes) */
 void epdb_id(const uint8_t *file, size_t len, char id[17]);
@@ -91,7 +109,12 @@ epd_brush *epdb_load(const uint8_t *file, size_t len, char *err, size_t errlen);
 epd_brush *epdb_disc(int erase);
 epd_brush *epdb_ref(epd_brush *b);
 void epdb_unref(epd_brush *b);
-int epdb_kind(const epd_brush *b);     /* NB_INK / NB_ERASE / NB_NONE */
+int epdb_builds(const epd_brush *b);   /* it builds up: give it an acc */
+int epdb_kind(const epd_brush *b);     /* NB_INK / NB_ERASE / NB_NONE / NB_GRAIN */
+/* a grain file's bytes, prepared (epdb_load for grains; epdb_unref frees it) */
+epd_brush *epdb_load_grain(const uint8_t *file, size_t len, char *err, size_t errlen);
+/* its heights (0..254: blank paper never inks) and size; NULL when b is no grain */
+const uint8_t *epdb_grain(const epd_brush *b, int *size);
 /* The start taper of a brush made here (the user's default pen; not part of the file, a brush
  * from an app has none): the first dabs of a stroke are a fine point that grows to the size the
  * pressure gives over `widths` x the line's dmax of path, along epdb_taper_gain. 0 = none. Set
@@ -139,7 +162,28 @@ typedef struct {
     uint8_t *halo;
     const uint8_t *thresh;
     int tw, th;
+    /* the paper under a darkening ink brush (NULL: none, everything as above): a pixel turns
+     * black where the ink reaches down to its height, else it keeps what it shows. No halo and
+     * no dither then; other blends and erasers ignore it. gsize: a power of two; gx, gy >= 0 */
+    const uint8_t *grain;
+    int gsize, gx, gy;
+    /* how much ink each pixel got in this stroke, x 1/256 (w x h, stride px; NULL: none). Only for
+     * a brush that builds up, on paper: a dab adds rate x step / diameter x its own ink of what is
+     * missing to the limit, so a second pass reaches deeper. The caller zeroes it where the last
+     * stroke wrote (epdb_builds) before a new one */
+    uint16_t *acc;
+    /* live greys (ink_grey): 256 entries, a wanted darkness (0 white .. 255) -> the grey to
+     * write (epd-greyink.h). A brush that epdb_greys() takes writes its ink depth through it, with
+     * no dither and no halo, and only ever darkens: a pixel gets the deepest of the dabs over it,
+     * or what the build-up adds up to. NULL: everything as above */
+    const uint8_t *greys;
 } epdb_target;
+
+/* does this brush write greys (grain: there is paper under it)? Darkening ink that is not a
+ * solid black: paper, opacity below full, a grey ink or a pressure-opacity curve */
+int epdb_greys(const epd_brush *b, int grain);
+/* it brings a tone table: its app wants it in greys */
+int epdb_toned(const epd_brush *b);
 
 typedef struct { int x0, y0, x1, y1; } epdb_box;    /* panel px, half-open; empty: x0 >= x1 */
 

@@ -414,7 +414,11 @@ enum { EPD_LN_PARKED = 0, EPD_LN_ARMED = 1, EPD_LN_EVICTING = 2 };   /* (3: unus
 #define EPD_LN_AGEMAX 31u
 _Static_assert(EPD_LN_NB <= 32, "the band masks (epd_ln_evict_bands) are 32 bits");
 typedef struct { int armed[EPD_LN_NB], evicting[EPD_LN_NB], want[EPD_LN_NB]; } epd_ln_count;
-typedef struct { uint8_t *l; epd_ln_count c; } epd_lines;
+typedef struct {
+    uint8_t *l;
+    epd_ln_count c;
+    int keep;                           /* a pixel the plane wants grey stays parked when its line arms (stagger_keep): it keeps its grey */
+} epd_lines;
 int epd_lines_init(epd_lines *L);   /* 0 / -1 (no memory); every line PARKED */
 void epd_lines_free(epd_lines *L);
 void epd_lines_reset(epd_lines *L);

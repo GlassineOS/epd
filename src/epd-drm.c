@@ -2460,6 +2460,7 @@ static void lane_place(epd_stream *s, epd_rect pr, int mark)
      * side by side: a part's resolve then only writes W, and the END below
      * pairs this START; one part opens them itself, row by row) */
     if (fr && nj > 1) epd_pk_w_rows(e, pr.y, pr.y + pr.h);
+    s->stg.L.keep = __atomic_load_n(&epd_stream_stag_keep, __ATOMIC_RELAXED);
     lane_pj.pr = pr; lane_pj.mark = mark; lane_pj.wopen = fr && nj > 1; lane_pj.all = epd_ln_evict_bands(&s->stg.L); lane_pj.want = epd_ln_want_bands(&s->stg.L); lane_pj.n = nj;
     if (nj > 1) {
         pool_run_n(s, lane_job, nj);
@@ -2530,7 +2531,7 @@ static int lane_pend_ready(epd_stream *s)
 {
     for (int i = 0; i < s->e.npend; i++) {
         const epd_pend *p = &s->e.pend[i];
-        if (!lines_busy(s, p->r, !epd_bw_partial(p->mode, p->full), NULL)) return 1;
+        if (!lines_busy(s, p->r, !epd_goes_first(p->mode, p->full), NULL)) return 1;
     }
     return 0;
 }
@@ -2715,7 +2716,7 @@ static void lane_rest(epd_stream *s)
     }
     for (int i = 0; mixed && i < s->e.npend && max > 0; i++) {
         const epd_pend *p = &s->e.pend[i];
-        if (!epd_bw_partial(p->mode, p->full) && !epd_line_cut(&s->stg.L, p->r, age, EPD_LN_WANT | EPD_LN_YOUNG, &c))
+        if (!epd_goes_first(p->mode, p->full) && !epd_line_cut(&s->stg.L, p->r, age, EPD_LN_WANT | EPD_LN_YOUNG, &c))
             lane_rest_evict(s, c, age, &max);
     }
     if (s->st.stag_rest_evicts + s->st.stag_rest_taken != w0) acc(&s->st.stag_rest_ms_sum, &s->st.stag_rest_ms_max, (now() - t0) * 1e3);
@@ -4294,6 +4295,15 @@ void epd_stream_set_content(epd_stream *s, const uint8_t *grey, int stride)
 
 static uint32_t stream_submit(epd_stream *s, epd_rect r, int mode, int full, int ink);
 uint32_t epd_stream_submit(epd_stream *s, epd_rect r, int mode, int full) { return stream_submit(s, r, mode, full, 0); }
+int epd_stream_steps_whole(epd_stream *s)
+{
+#ifdef EPD_GPU
+    return epd_stream_stagger && epd_stream_stag_ctl >= 1 && s->gpu && __atomic_load_n(&s->stg.gl, __ATOMIC_RELAXED) > 0;
+#else
+    (void)s;
+    return 0;
+#endif
+}
 uint32_t epd_stream_submit_ink(epd_stream *s, epd_rect r, int mode, int full) { return stream_submit(s, r, mode, full, 1); }
 uint32_t epd_stream_submit_runend(epd_stream *s, epd_rect r, int mode, int full) { return stream_submit(s, r, mode, full, 2); }
 #define FLASH_PAD 16     /* px (stream_submit, full 2) */

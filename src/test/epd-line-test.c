@@ -325,8 +325,8 @@ static void place(epd_rect r, int mark, int np, const char *what)
                 fin |= E.pk->W[pq(lx * 16 + i, y)] == EPD_PK_FIN;
                 grey |= gl != 0 && gl != 30;
                 ALV[px] = pl[px];
-                if (E.pk->T[pq(lx * 16 + i, y)] != (uint8_t)(want | EPD_PK_ARM))
-                    FAIL("%s: line %d,%d armed with T %02x, not the plane's black/white level or the pixel's own | ARM", what, lx * 16, y, E.pk->T[pq(lx * 16 + i, y)]);
+                if (E.pk->T[pq(lx * 16 + i, y)] != (uint8_t)(want | (L.keep && gl != 0 && gl != 30 ? 0 : EPD_PK_ARM)))
+                    FAIL("%s: line %d,%d armed with T %02x, not the plane's black/white level or the pixel's own | ARM (keep: a grey one without ARM)", what, lx * 16, y, E.pk->T[pq(lx * 16 + i, y)]);
             }
             n_greyarm += grey;
             if (fin) FAIL("%s: I4: line %d,%d armed with a FIN word", what, lx * 16, y);
@@ -737,7 +737,8 @@ static void part1(int steps)
                 size_t q = pq(x, y);
                 if (fresh && Wr[q] == EPD_PK_FIN) { Dr[q] = (Dr[q] & ~31u) | (Tr[q] & 31u); Wr[q] = EPD_PK_IDLE; }
                 unsigned gl = lev(G[(size_t)y * EPD_W + x]);
-                Tr[q] = (uint8_t)((in_rect(r, x, y) && (gl == 0 || gl == 30) ? gl : Tr[q] & 31u) | EPD_PK_ARM);
+                Tr[q] = (uint8_t)((in_rect(r, x, y) && (gl == 0 || gl == 30) ? gl : Tr[q] & 31u) |
+                                   (L.keep && gl != 0 && gl != 30 ? Tr[q] & EPD_PK_ARM : EPD_PK_ARM));
                 ld[(size_t)y * EPD_W + x] = 1;
             }
             if (fresh) { if (y < dy0) dy0 = y; dy1 = y + 1; }
@@ -847,6 +848,42 @@ static void dband_test(void)
     printf("epd-line: dbands: the D rows to clean are the fresh arms' and the bands asked for, nothing else\n");
 }
 
+/* stagger_keep: something black is drawn into a page of greys and moves on; the greys around it, in the
+ * same 16-px lines too, are never driven. Without it they all are (so the case is reached) */
+static void keep_test(void)
+{
+    const int was = L.keep;
+    static uint8_t lv0[EPD_NPX];
+    long moved[2] = { 0, 0 }, shown = 0;
+    run_end("keep: what the case before left");
+    for (int keep = 0; keep < 2; keep++) {
+        L.keep = keep;
+        for (size_t i = 0; i < EPD_NPX; i++) G[i] = (uint8_t)(0x20 + 0x10 * ((i % EPD_W / 7 + i / EPD_W / 5) % 12));
+        epd_submit(&E, (epd_rect){ 0, 0, EPD_W, EPD_H }, EPD_GC16, 1);
+        engine_run();
+        for (size_t i = 0; i < EPD_NPX; i++) lv0[i] = (uint8_t)epd_px_level(&E, i);
+        for (int s = 0; s < 6; s++) {
+            epd_rect b = { 100 + 24 * s, 200, 60, 60 }, pr = epd_stag_lane_pad(b);
+            for (int y = b.y; y < b.y + b.h; y++) memset(G + (size_t)y * EPD_W + b.x + (y & 7), 0, 40);
+            epd_line_mark(&L, b);
+            place(pr, 0, 1, "keep: placed");
+            for (int f = 0; f < 12; f++) frame();
+        }
+        epd_rect all = { 0, 0, EPD_W, EPD_H };      /* (what the lanes left, before the run's end gives the greys back) */
+        evict(all);
+        wait_acks(all, 0, "keep");
+        takeover(all, "keep: taken over");
+        for (size_t i = 0; i < EPD_NPX; i++) {
+            if (G[i]) moved[keep] += epd_px_level(&E, i) != lv0[i];
+            else shown += keep && epd_px_level(&E, i) == 0;
+        }
+        run_end("keep: the run's end");
+    }
+    L.keep = was;
+    if (moved[1] || !moved[0] || !shown) FAIL("keep: %ld greys driven (%ld without it), %ld black pixels shown", moved[1], moved[0], shown);
+    else printf("epd-line: keep: no grey beside the change driven (%ld without it), %ld black pixels shown\n", moved[0], shown);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) { fprintf(stderr, "usage: %s <eink_waveform.wbf> [steps] [seed]\n", argv[0]); return 2; }
@@ -867,6 +904,7 @@ int main(int argc, char **argv)
     if (epd_lines_init(&L) || bp4_alloc(&C4) || bp_masks_make(&M4, &P) || !(L0 = malloc(EPD_LN_N)) ||
         !(D0 = malloc((size_t)EPD_PK_S * EPD_H * 4)) || !(T0 = malloc((size_t)EPD_PK_S * EPD_H))) return 2;
     C4.kidle = 1;
+    L.keep = getenv("LT_KEEP") != NULL;
     bp4_lane_park(&C4);
     memset(ACK, 1, sizeof ACK);
     memcpy(WD, E.tpl, sizeof WD);
@@ -922,6 +960,7 @@ int main(int argc, char **argv)
     else printf("epd-line: the target phase in parts on threads == one part, bit for bit (T, D, W, L, counters): %ld places\n", n_band);
     bound_test();
     dband_test();
+    keep_test();
     printf("epd-line: %s (%ld failures)\n", bad ? "FAILED" : "ok", bad);
     return bad ? 1 : 0;
 }

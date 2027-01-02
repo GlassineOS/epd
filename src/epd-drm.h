@@ -127,6 +127,8 @@ uint32_t epd_stream_submit(epd_stream *s, epd_rect r, int mode, int full);
 /* a pen piece (the pen thread's DU): epd_submit_ink's rules (ink first: it
  * waits behind no other update's rect, never folds with one); on
  * the lanes' lines it rides them as any black/white partial */
+/* 1: cut steps are staggered now, and each pixel is driven until it is black or white (stagger_ctl >= 1) */
+int epd_stream_steps_whole(epd_stream *s);
 uint32_t epd_stream_submit_ink(epd_stream *s, epd_rect r, int mode, int full);
 /* the update that ends a motion run (epd_submit_runend): preemptible by a new step while run_end_preempt is on */
 uint32_t epd_stream_submit_runend(epd_stream *s, epd_rect r, int mode, int full);

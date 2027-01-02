@@ -547,7 +547,7 @@ static int on_frame(epd_wl *s, const struct glassine_epd_msg *m)
     /* what the app said the frame is: FRAME's stride, and one rect after the damage
      * (an older backend: 0, as the message is zeroed; a kind we don't know: nothing said) */
     if (!tr && s->hint) {
-        int kind = m->stride <= GLASSINE_EPD_HINT_UI ? (int)m->stride : 0;
+        int kind = m->stride <= GLASSINE_EPD_HINT_FOLLOW ? (int)m->stride : 0;
         epd_wl_rect hr = { 0, 0, 0, 0 };
         if (kind && !(nr < GLASSINE_EPD_MAXRECT && clip(s, grey, m->rect[nr], &hr))) kind = 0;
         s->hint(s->hint_ctx, kind, hr, rc, n);

@@ -698,11 +698,11 @@ int main(void)
         paint(1, d, 0x505050);
         frame_said(h, 2, 5, 1, &d, GLASSINE_EPD_HINT_PAGE, off);
         CHECK(hint.calls == 5 && hint.kind == 0, "a place outside the buffer: kind %d", hint.kind);
-        static const uint32_t kinds[] = { GLASSINE_EPD_HINT_FLASH, GLASSINE_EPD_HINT_UI, GLASSINE_EPD_HINT_UI + 1 };
-        for (int i = 0; i < 3; i++) {
+        static const uint32_t kinds[] = { GLASSINE_EPD_HINT_FLASH, GLASSINE_EPD_HINT_UI, GLASSINE_EPD_HINT_FOLLOW, GLASSINE_EPD_HINT_FOLLOW + 1 };
+        for (int i = 0; i < 4; i++) {
             paint((1 + i) % 3, d, 0x606060 + 0x101010 * i);
             frame_said(h, (1 + i) % 3 + 1, 6 + i, 1, &d, kinds[i], where);
-            CHECK(hint.calls == 6 + i && hint.kind == (i < 2 ? (int)kinds[i] : 0), "kind %u: %d", kinds[i], hint.kind);
+            CHECK(hint.calls == 6 + i && hint.kind == (i < 3 ? (int)kinds[i] : 0), "kind %u: %d", kinds[i], hint.kind);
         }
         epd_wl_done(h);
         CHECK(memcmp(img, pic, sizeof img) == 0, "said frames: the picture read differs");

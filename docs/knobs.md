@@ -528,3 +528,29 @@ melt_seq=26w:BBWBWW,24w:BBWBW,22b:W0WWWW,20b:WWWW,18b:WWWW,16b:W0WW,14b:WW0W,12b
 
 Levels not in the table (2..8, 28) keep the own-curve counts. `melt_seq=counts` is the pure counts for every level.
 `src/test/epd-meltseq-test.c` freezes both hashes (the counts, and the engine's table with nothing set).
+
+## `ink_grey=tone|on|off`: the pen's live ink in greys
+
+Default `tone`: only for a brush whose app gave it a tone table (`set_tone` of `glassine_ink_brush_v1`, version 7:
+how dark each ink depth leaves each paper height, used here instead of the 0..2x rule below). `on`: every brush
+it can apply to. **Seen on a panel, not measured there:** the levels are computed from the own curve (`src/epd-melt.h`,
+photo-measured at 24 C for other uses), not measured for pen pieces.
+
+A daemon knob like `ink_halo` (a control line, `GLASSINE_EPDD`, or `@ink_grey=on` in `eink.conf`), not a row of
+`epd-knobs.h`. It needs the engine back end.
+
+- **Which strokes.** A darkening ink brush that is not solid black: the canvas has paper (grain), or the brush
+  has an opacity below full, a grey ink or a pressure-opacity curve (`epdb_greys`). Solid black ink is drawn
+  and driven as with the knob off.
+- **What the brush writes.** No dither, no halo. A dab's ink depth (coverage x opacity x ink; the build-up's
+  total where the brush builds up), scaled on paper by the tooth's height (0..2x), becomes the nearest of the
+  levels 26, 22, 16, 14, 10, 8, 6 and 0 (30 = white); below about half of level 26's darkness nothing is
+  written. A pixel only gets darker: overlapping dabs and strokes give the deepest of them, not their sum.
+- **How it is driven.** The piece goes out as `EPD_GREYINK` (`epd-greyink.h`): 2 to 8 black frames from white
+  for levels 26 to 6, the A2's frames for 0; from a grey, the difference. It takes no pixel that should get
+  lighter or is at a level it cannot reach: those are owed a GC16, as with the black/white modes.
+- **DC and the repaint.** The DC record moves by the frames driven, the pixel's level is the grey reached,
+  and it is marked stale (a flash drives it). The app's exact picture starts its waveform from that level.
+  A pixel whose final level equals the live one is not driven again by a partial update.
+- **Not modelled.** Temperature (the frame counts are 24 C's), a second drive on a grey adding up to the
+  curve, the pen's own timing, and how the panel's GC16 behaves from these greys.
